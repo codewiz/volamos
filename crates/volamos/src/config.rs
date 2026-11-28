@@ -68,6 +68,10 @@ pub(crate) struct Overrides {
     /// `READ_ONLY`/`--read-only`: volume and assign names the guest may
     /// not change (issue #455). Repeatable; every source's names apply.
     pub(crate) read_only: Vec<String>,
+    /// `TIMEOUT`/`--timeout` (seconds of host time) and
+    /// `MAX_INSTRUCTIONS`/`--max-instructions`: run limits (issue #453).
+    pub(crate) timeout: Option<f64>,
+    pub(crate) max_instructions: Option<u64>,
     pub(crate) cwd: Option<String>,
     pub(crate) auto_assign_root: Option<PathBuf>,
     pub(crate) stack_size: Option<u32>,
@@ -216,6 +220,13 @@ pub(crate) fn parse(source: &str) -> Result<Overrides, String> {
                     .vars
                     .push((name.to_string(), var_value.trim_start().to_string()));
             }
+            "TIMEOUT" => {
+                overrides.timeout = Some(parse_timeout("TIMEOUT", value).map_err(with_line)?);
+            }
+            "MAX_INSTRUCTIONS" => {
+                overrides.max_instructions =
+                    Some(parse_instruction_count("MAX_INSTRUCTIONS", value).map_err(with_line)?);
+            }
             "CWD" => overrides.cwd = Some(value.to_string()),
             "AUTO_ASSIGN" => overrides.auto_assign_root = Some(PathBuf::from(value)),
             "STACK" => {
@@ -326,6 +337,8 @@ pub(crate) fn merge(higher: Overrides, lower: Overrides) -> Overrides {
             .into_iter()
             .chain(higher.read_only)
             .collect(),
+        timeout: higher.timeout.or(lower.timeout),
+        max_instructions: higher.max_instructions.or(lower.max_instructions),
         cwd: higher.cwd.or(lower.cwd),
         auto_assign_root: higher.auto_assign_root.or(lower.auto_assign_root),
         stack_size: higher.stack_size.or(lower.stack_size),
@@ -606,6 +619,43 @@ pub(crate) fn built_in_defaults(volumes_dir: Option<PathBuf>) -> Overrides {
     overrides
 }
 
+/// Parses a `TIMEOUT`/`--timeout` value (`key` names it in errors): a
+/// positive number of seconds, fractions allowed (`30`, `0.5`).
+pub(crate) fn parse_timeout(key: &str, value: &str) -> Result<f64, String> {
+    match value.trim().parse::<f64>() {
+        Ok(secs) if secs.is_finite() && secs > 0.0 && secs <= 1e9 => Ok(secs),
+        _ => Err(format!(
+            "{key} expects a positive number of seconds, got {value:?}"
+        )),
+    }
+}
+
+/// Parses a `MAX_INSTRUCTIONS`/`--max-instructions` value (`key` names
+/// it in errors): a positive count, optionally with a decimal `K`, `M`
+/// or `G` suffix (thousand, million, billion), as in `500M`.
+pub(crate) fn parse_instruction_count(key: &str, value: &str) -> Result<u64, String> {
+    let error =
+        || format!("{key} expects a positive instruction count such as 500M, got {value:?}");
+    let value = value.trim();
+    let (digits, scale) = match value.as_bytes().last() {
+        Some(b'k' | b'K') => (&value[..value.len() - 1], 1_000),
+        Some(b'm' | b'M') => (&value[..value.len() - 1], 1_000_000),
+        Some(b'g' | b'G') => (&value[..value.len() - 1], 1_000_000_000),
+        _ => (value, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(error());
+    }
+    match digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+    {
+        Some(n) if n > 0 => Ok(n),
+        _ => Err(error()),
+    }
+}
+
 /// A `READ_ONLY`/`--read-only` value: a volume or assign name, with or
 /// without its trailing `:` (`SRC` and `SRC:` are the same).
 pub(crate) fn read_only_name(value: &str) -> Result<String, String> {
@@ -621,6 +671,35 @@ pub(crate) fn read_only_name(value: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_limit_keys_parse_and_the_higher_source_wins() {
+        let file = parse("TIMEOUT=2.5\nMAX_INSTRUCTIONS=500M\n").unwrap();
+        assert_eq!(file.timeout, Some(2.5));
+        assert_eq!(file.max_instructions, Some(500_000_000));
+        let cli = Overrides {
+            max_instructions: Some(7),
+            ..Default::default()
+        };
+        let merged = merge(cli, file);
+        assert_eq!(merged.timeout, Some(2.5));
+        assert_eq!(merged.max_instructions, Some(7));
+    }
+
+    #[test]
+    fn run_limit_values_must_be_positive_and_well_formed() {
+        assert_eq!(parse_instruction_count("K", "12k"), Ok(12_000));
+        assert_eq!(parse_instruction_count("K", "3G"), Ok(3_000_000_000));
+        assert_eq!(parse_instruction_count("K", "42"), Ok(42));
+        for bad in ["", "0", "M", "-5", "1.5M", "12x", "99999999999G"] {
+            assert!(parse_instruction_count("K", bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse_timeout("T", "0.25"), Ok(0.25));
+        for bad in ["", "0", "-1", "inf", "NaN", "soon"] {
+            assert!(parse_timeout("T", bad).is_err(), "{bad:?}");
+        }
+        assert!(parse("TIMEOUT=0").unwrap_err().contains("TIMEOUT"));
+    }
 
     #[test]
     fn empty_source_yields_no_overrides() {

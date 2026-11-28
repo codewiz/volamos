@@ -1316,6 +1316,21 @@ python3 fixtures/gen_looper.py
 
 No `vasm` form is given here -- there is no `.s` source to assemble.
 
+## issue #453 fixture: `nullspin`
+
+Generator: `gen_nullspin.py`. `looper` (above) with a single
+`CLR.W $0.W` in front of the loop: one NULL-pointer write that
+`--sanitize-lowmem` reports, then a spin with no library calls. Used by
+`crates/volamos/tests/run_limits_e2e.rs` to show that a run stopped by
+`--max-instructions` exits 97 even though the sanitizer, which would
+otherwise make it 99, found something.
+
+### Regenerating
+
+```sh
+python3 fixtures/gen_nullspin.py
+```
+
 ## issue #345 fixture: `wbtest`
 
 Takes the Workbench path of the C runtimes' startup code by hand, to

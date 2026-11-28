@@ -7,8 +7,8 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--cwd AMIGAPATH] [--auto-assign HOSTDIR] [--defaults|--no-defaults]
         [--volumes-dir HOSTDIR] [--stack SIZE] [--ram SIZE] [--chip SIZE] [--fast SIZE]
         [--slow SIZE] [--accel SIZE] [--z3 SIZE] [--cpu MODEL]
-        [--fpu|--no-fpu] [--fpsp] [--cpu-library FILE] [--jit|--no-jit]
-        [--clock-mhz N] [--sanitize]
+        [--fpu|--no-fpu] [--fpsp] [--cpu-library FILE] [--timeout SECONDS]
+        [--max-instructions N] [--jit|--no-jit] [--clock-mhz N] [--sanitize]
         [--sanitize-uninit] [--sanitize-lowmem] [--sanitize-wild]
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
         [--emu68-debug] [--stack-report] [--net] [--workbench] [--shell] <program> [args...]
@@ -52,6 +52,8 @@ its own `rts`:
 - **`2`** — a command-line parse error (an unknown or malformed flag, a
   bad `-V`/`-a` value, a missing `<program>`), the conventional
   usage-error code.
+- **`97`** — [`--timeout` or `--max-instructions`](#-timeout-seconds-max-instructions-n)
+  stopped the run before the program finished.
 - **`98`** — the command line parsed, but volamos couldn't carry the
   run through: the program path couldn't be read, didn't parse as a
   valid hunk executable, a config file was malformed, or the run died
@@ -672,6 +674,40 @@ where the built-in emulation also raises underflow.
 
 CLI-only, like `--fpsp`: running unvalidated 68k code is not
 something a stale `~/.volamos` should switch on.
+
+## `--timeout SECONDS`, `--max-instructions N`
+
+Stop a run that goes on too long, for test harnesses and CI jobs that
+would otherwise wrap every invocation in their own timeout:
+
+- `--timeout SECONDS` stops it after that much host (wall-clock) time;
+  fractions are allowed (`0.5`).
+- `--max-instructions N` stops it after `N` guest instructions. `K`,
+  `M` and `G` count in thousands, millions and billions (`500M`). The
+  count covers the program and everything it runs with `System()` or
+  `Execute()`, and doesn't depend on the host's speed or load: the
+  same program with the same input stops at the same instruction every
+  time, with or without `--jit` or `--clock-mhz`.
+
+Either one stops a program that never calls a library at all, such as
+one stuck in a loop. volamos then prints how many instructions ran and
+where the program was, with a source location when the executable has
+debug information, and exits **`97`**:
+
+```console
+$ volamos --max-instructions 2M fixtures/looper
+volamos: fixtures/looper: instruction limit reached (2000000 instructions), at 0x00003404
+$ echo $?
+97
+```
+
+A program blocked inside a library call that waits on the host, such
+as reading the console or waiting on a socket, isn't running
+instructions. `--timeout` ends it one second after the deadline,
+without a guest location
+(`timed out after 5s, while blocked in a library call waiting on the
+host`). The terminal is restored and the temporary `RAM:` is removed
+either way. The config keys are `TIMEOUT` and `MAX_INSTRUCTIONS`.
 
 ## `--jit`, `--no-jit`
 

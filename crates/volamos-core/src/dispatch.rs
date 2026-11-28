@@ -2444,6 +2444,14 @@ pub enum RuntimeError {
     /// `BKPT #n`, or an illegal instruction executed outside the jump
     /// table, or the backend halting itself, e.g. via `STOP`).
     UnexpectedStop { reason: String, pc: u32 },
+    /// A [`crate::cpu::RunLimits`] limit stopped the run (issue #453):
+    /// `pc` is the next instruction the guest would have run, and
+    /// `instructions` how many the whole run had retired.
+    LimitReached {
+        kind: crate::cpu::LimitKind,
+        pc: u32,
+        instructions: u64,
+    },
 }
 
 impl fmt::Display for RuntimeError {
@@ -2453,6 +2461,22 @@ impl fmt::Display for RuntimeError {
             RuntimeError::UnexpectedStop { reason, pc } => {
                 write!(f, "unexpected CPU stop at {pc:#010x}: {reason}")
             }
+            RuntimeError::LimitReached {
+                kind,
+                pc,
+                instructions,
+            } => match kind {
+                crate::cpu::LimitKind::Instructions => write!(
+                    f,
+                    "instruction limit reached after {instructions} instructions, at {pc:#010x}"
+                ),
+                crate::cpu::LimitKind::Stopped => {
+                    write!(
+                        f,
+                        "stopped after {instructions} instructions, at {pc:#010x}"
+                    )
+                }
+            },
         }
     }
 }
@@ -2637,6 +2661,9 @@ pub struct Runtime<C: Cpu> {
     /// default: it costs a `BTreeMap` lookup per dispatched library call,
     /// which every run that doesn't want the report shouldn't pay for.
     stack_report_enabled: bool,
+    /// `--timeout`/`--max-instructions` (issue #453), shared with the
+    /// CPU: see [`Self::set_run_limits`].
+    run_limits: crate::cpu::RunLimits,
     /// Per-stack-region high-water-mark tracking for `--stack-report`
     /// (issue #(TBD)), keyed by `sp_lower` -- a stack's own heap
     /// allocation address, not the owning task -- because a single task
@@ -3520,6 +3547,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             timers: exectask::PendingTimers::new(),
             host_break_folding: false,
             stack_report_enabled: false,
+            run_limits: crate::cpu::RunLimits::default(),
             stack_usage: BTreeMap::new(),
             top_seglist: 0,
             wb_message: 0,
@@ -3640,6 +3668,18 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// when unset.
     pub fn enable_stack_report(&mut self) {
         self.stack_report_enabled = true;
+    }
+
+    /// Stops [`Self::run`] with [`RuntimeError::LimitReached`] once
+    /// `limits`' instruction budget is spent or its stop flag is raised
+    /// (issue #453). The CPU checks between batches of at most about a
+    /// million instructions, so this also stops a guest that never makes
+    /// a library call. A guest blocked inside a host call (a console
+    /// `Read`, `WaitSelect`) isn't running instructions and so isn't
+    /// stopped by the flag; the caller's watchdog has to deal with that.
+    pub fn set_run_limits(&mut self, limits: crate::cpu::RunLimits) {
+        self.cpu.set_run_limits(limits.clone());
+        self.run_limits = limits;
     }
 
     /// Updates [`Self::stack_usage`] for the stack region `task` is
@@ -4722,6 +4762,16 @@ impl<C: Cpu + 'static> Runtime<C> {
                                  (likely a JSR/JMP through a bad address register)"
                             .to_string(),
                         pc,
+                    });
+                }
+                StopReason::LimitReached(kind) => {
+                    return Err(RuntimeError::LimitReached {
+                        kind,
+                        pc: self.cpu.pc(),
+                        instructions: self
+                            .run_limits
+                            .used
+                            .load(std::sync::atomic::Ordering::Relaxed),
                     });
                 }
                 StopReason::Trap(info) => {

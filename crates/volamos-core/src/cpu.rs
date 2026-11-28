@@ -106,6 +106,45 @@ pub enum StopReason {
         /// The out-of-range program counter value.
         pc: u32,
     },
+    /// A limit set with [`Cpu::set_run_limits`] was reached: the
+    /// instruction budget is spent, or the stop flag was raised (by
+    /// `--timeout`'s watchdog). The CPU stopped between instructions, so
+    /// [`Cpu::pc`] is the next one it would have run.
+    LimitReached(LimitKind),
+}
+
+/// Which of [`RunLimits`]'s limits stopped [`Cpu::run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitKind {
+    /// [`RunLimits::max_instructions`] instructions have run.
+    Instructions,
+    /// [`RunLimits::stop`] was raised.
+    Stopped,
+}
+
+/// Limits on how long [`Cpu::run`] may go on (issue #453), so a guest
+/// spinning in a loop that never calls a library is still stopped. Both
+/// are shared, not per CPU: every `Runtime` of one run -- the program's,
+/// and each `System()`/`Execute()` child's -- holds a clone, so the
+/// budget covers the whole run and one stop flag stops all of it.
+#[derive(Debug, Clone, Default)]
+pub struct RunLimits {
+    /// Guest instructions the whole run may retire, counted in
+    /// [`Self::used`]; `None` is unlimited.
+    pub max_instructions: Option<u64>,
+    /// Instructions retired so far, across every CPU sharing these
+    /// limits.
+    pub used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Raised from another thread (`--timeout`'s watchdog) to stop the
+    /// run at the next check; `None` when nothing will raise it.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl RunLimits {
+    /// Whether these limits can ever stop a run.
+    pub fn active(&self) -> bool {
+        self.max_instructions.is_some() || self.stop.is_some()
+    }
 }
 
 /// A minimal abstraction over an m68k CPU core.
@@ -124,6 +163,10 @@ pub trait Cpu {
     /// (normally [`StopReason::Step`], but a trap or halt can also occur
     /// on the very first instruction).
     fn step(&mut self, mem: &mut Self::Memory) -> StopReason;
+
+    /// Installs [`RunLimits`] for later [`Cpu::run`] calls. A backend
+    /// that can't honour them ignores them (the default).
+    fn set_run_limits(&mut self, _limits: RunLimits) {}
 
     /// Runs instructions until a trap or halt occurs. A naive
     /// implementation may simply loop over [`Cpu::step`]; a faster

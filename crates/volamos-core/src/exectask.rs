@@ -686,6 +686,26 @@ pub fn register_exit_cleanup_dirs(dirs: Vec<std::path::PathBuf>) {
     *EXIT_CLEANUP_DIRS.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
 }
 
+/// Ends the process now with `code`, from an ordinary thread rather
+/// than a signal handler: puts the terminal back, removes the
+/// directories [`register_exit_cleanup_dirs`] registered, and exits
+/// without unwinding the thread that is still running the guest. For
+/// `--timeout` when the guest is blocked in a host call and so never
+/// reaches the CPU's limit check (issue #453).
+pub fn exit_now(code: i32) -> ! {
+    crate::hostterm::restore_stdin_mode();
+    let dirs = std::mem::take(&mut *EXIT_CLEANUP_DIRS.lock().unwrap_or_else(|e| e.into_inner()));
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[cfg(unix)]
+    unsafe {
+        _exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
 /// Terminates the process because of `signum`. Called from a signal
 /// handler, where only async-signal-safe calls are allowed -- deleting
 /// directories is not -- so when the cleanup thread exists this just
