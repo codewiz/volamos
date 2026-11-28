@@ -251,6 +251,9 @@ pub fn map_vfs_error(err: &VfsError) -> i32 {
         // bucket as UnknownVolume rather than inventing a new code.
         VfsError::AssignLoop { .. } => ERROR_OBJECT_NOT_FOUND,
         VfsError::InvalidPath { .. } => ERROR_INVALID_COMPONENT_NAME,
+        // A read-only volume (issue #455) behaves as a write-protected
+        // disk.
+        VfsError::ReadOnly { .. } => ERROR_DISK_WRITE_PROTECTED,
         VfsError::Io { .. } => ERROR_ACTION_NOT_KNOWN,
     }
 }
@@ -263,7 +266,33 @@ pub fn map_vfs_error(err: &VfsError) -> i32 {
 /// #186) -- both need the exact same "how do I actually open this
 /// host file for this access mode" decision, just with a different
 /// caller-supplied `FileHandle` to register the result into.
-fn open_host_file_for_mode(host_path: &std::path::Path, access_mode: i32) -> Result<File, i32> {
+///
+/// On a read-only volume (`vfs`'s [`Vfs::is_read_only`], issue #455)
+/// this behaves as Kickstart 3.1's FFS does on a write-protected floppy
+/// (checked under Copperline): `MODE_NEWFILE` fails with
+/// [`ERROR_DISK_WRITE_PROTECTED`] before anything is created or
+/// truncated, and so does `MODE_READWRITE` on a file that doesn't exist
+/// yet; `MODE_OLDFILE`, and `MODE_READWRITE` on an existing file, open
+/// it for reading only, so a later `Write` fails with that error (see
+/// [`DosState::write`]).
+fn open_host_file_for_mode(
+    vfs: &Vfs,
+    host_path: &std::path::Path,
+    access_mode: i32,
+) -> Result<File, i32> {
+    let read_only = vfs.is_read_only(host_path);
+    if read_only {
+        if access_mode == MODE_NEWFILE || (access_mode == MODE_READWRITE && !host_path.exists()) {
+            return Err(ERROR_DISK_WRITE_PROTECTED);
+        }
+        if host_path.is_dir() {
+            return Err(ERROR_OBJECT_WRONG_TYPE);
+        }
+        return OpenOptions::new()
+            .read(true)
+            .open(host_path)
+            .map_err(|e| map_io_error(&e));
+    }
     if access_mode == MODE_NEWFILE {
         OpenOptions::new()
             .read(true)
@@ -301,6 +330,18 @@ fn open_host_file_for_mode(host_path: &std::path::Path, access_mode: i32) -> Res
             .open(host_path)
             .or_else(|_| OpenOptions::new().read(true).open(host_path))
             .map_err(|e| map_io_error(&e))
+    }
+}
+
+/// The `IoErr()` for a failed write to (or resize of) the host file at
+/// `host_path`: [`ERROR_DISK_WRITE_PROTECTED`] when it is on a read-only
+/// volume, where [`open_host_file_for_mode`] opened it for reading only
+/// (issue #455), otherwise [`map_io_error`]'s.
+fn write_error(vfs: Option<&Vfs>, host_path: &std::path::Path, err: &std::io::Error) -> i32 {
+    if vfs.is_some_and(|vfs| vfs.is_read_only(host_path)) {
+        ERROR_DISK_WRITE_PROTECTED
+    } else {
+        map_io_error(err)
     }
 }
 
@@ -556,6 +597,10 @@ pub struct DosState {
     /// `DoPkt` uses this (in reverse) to tell which volume a packet's
     /// destination `port` identifies.
     pub(crate) volume_task_ids: HashMap<String, u32>,
+    /// Each volume's persistent `DosList` node, by uppercased name, for
+    /// `InfoData`'s `id_VolumeNode` -- see
+    /// `crate::dosdevlist::volume_node`.
+    pub(crate) volume_nodes: HashMap<String, u32>,
     /// The pretend filesystem cache-buffer count `AddBuffers` reports
     /// (see `crate::dosdevlist::add_buffers_handler`) -- one global
     /// count, not per-device (this runtime's VFS has no real cache to
@@ -640,6 +685,7 @@ impl DosState {
             last_getc: HashMap::new(),
             dos_list_active: Vec::new(),
             volume_task_ids: HashMap::new(),
+            volume_nodes: HashMap::new(),
             fs_buffers: 30,
             dos_object_filehandles: HashSet::new(),
             pipes: HashMap::new(),
@@ -830,7 +876,8 @@ impl DosState {
         amiga_path: String,
         access_mode: i32,
     ) -> Result<u32, i32> {
-        let file = open_host_file_for_mode(&host_path, access_mode)?;
+        let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
+        let file = open_host_file_for_mode(vfs, &host_path, access_mode)?;
         let addr = self.alloc_file_handle(heap, mem, false)?;
         self.handles
             .insert(addr, HostHandle::HostFile(file, amiga_path, host_path));
@@ -958,7 +1005,7 @@ impl DosState {
         let resolved = vfs
             .resolve_with_amiga_path(&combined, resolve_mode)
             .map_err(|e| map_vfs_error(&e))?;
-        let file = open_host_file_for_mode(&resolved.host_path, access_mode)?;
+        let file = open_host_file_for_mode(vfs, &resolved.host_path, access_mode)?;
         self.handles.insert(
             fh_addr,
             HostHandle::HostFile(file, resolved.amiga_path, resolved.host_path),
@@ -1041,12 +1088,22 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         host_path: &std::path::Path,
     ) -> Result<u32, i32> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(host_path)
-            .or_else(|_| OpenOptions::new().read(true).open(host_path))
-            .map_err(|e| map_io_error(&e))?;
+        // Read-only on a read-only volume (issue #455), like any
+        // MODE_OLDFILE open there.
+        let read_only = self
+            .vfs
+            .as_ref()
+            .is_some_and(|vfs| vfs.is_read_only(host_path));
+        let file = if read_only {
+            OpenOptions::new().read(true).open(host_path)
+        } else {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(host_path)
+                .or_else(|_| OpenOptions::new().read(true).open(host_path))
+        }
+        .map_err(|e| map_io_error(&e))?;
         let addr = self.alloc_file_handle(heap, mem, false)?;
         self.handles.insert(
             addr,
@@ -1209,7 +1266,9 @@ impl DosState {
         }
         match self.handles.get_mut(&addr) {
             Some(HostHandle::Pipe { .. }) => unreachable!("handled above"),
-            Some(HostHandle::HostFile(f, _, _)) => f.write(data).map_err(|e| map_io_error(&e)),
+            Some(HostHandle::HostFile(f, _, host_path)) => f
+                .write(data)
+                .map_err(|e| write_error(self.vfs.as_ref(), host_path, &e)),
             Some(HostHandle::Stdin) | Some(HostHandle::Stdout) => Err(ERROR_ACTION_NOT_KNOWN),
             // NIL: discards the data but reports success, as if every
             // byte were written -- real hardware's null device never
@@ -1283,7 +1342,7 @@ impl DosState {
     /// [`std::io::Error`] if the host `set_len` call itself fails).
     pub fn set_file_size(&mut self, addr: u32, offset: i32, offset_mode: i32) -> Result<i32, i32> {
         match self.handles.get_mut(&addr) {
-            Some(HostHandle::HostFile(f, _, _)) => {
+            Some(HostHandle::HostFile(f, _, host_path)) => {
                 let old_pos = f.stream_position().map_err(|_| ERROR_SEEK_ERROR)? as i64;
                 let len = f.metadata().map_err(|_| ERROR_SEEK_ERROR)?.len() as i64;
                 let target = match offset_mode {
@@ -1295,7 +1354,9 @@ impl DosState {
                 if target < 0 {
                     return Err(ERROR_SEEK_ERROR);
                 }
-                f.set_len(target as u64).map_err(|e| map_io_error(&e))?;
+                if let Err(e) = f.set_len(target as u64) {
+                    return Err(write_error(self.vfs.as_ref(), host_path, &e));
+                }
                 if old_pos > target {
                     f.seek(SeekFrom::Start(target as u64))
                         .map_err(|_| ERROR_SEEK_ERROR)?;
@@ -2713,6 +2774,53 @@ mod tests {
         assert_eq!(dos.read_buffered_byte(input), Ok(Some(b'A')));
         assert_eq!(dos.read_buffered_byte(input), Ok(Some(b'\n')));
         assert_eq!(dos.input_pos, 2);
+    }
+
+    #[test]
+    fn a_read_only_volume_can_be_read_but_not_written_or_created_on() {
+        let tmp = TempDir::new("read-only");
+        fs::write(tmp.path().join("keep.txt"), b"keep").unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![("SYS".to_string(), tmp.path().to_path_buf())],
+            cwd: "SYS:".to_string(),
+            read_only: vec!["SYS".to_string()],
+            ..Default::default()
+        })
+        .expect("build vfs");
+        let mut dos = DosState::new(Some(vfs));
+
+        // As Kickstart 3.1's FFS on a write-protected floppy: creating or
+        // truncating fails before anything happens on the host...
+        for (name, mode) in [
+            ("SYS:keep.txt", MODE_NEWFILE),
+            ("SYS:new.txt", MODE_NEWFILE),
+            ("SYS:new.txt", MODE_READWRITE),
+        ] {
+            assert_eq!(
+                dos.open(&mut heap, &mut mem, name, mode),
+                Err(ERROR_DISK_WRITE_PROTECTED),
+                "{name} {mode}"
+            );
+        }
+        assert!(!tmp.path().join("new.txt").exists());
+
+        // ...while an existing file opens, reads, and refuses writes and
+        // resizes, in either mode.
+        for mode in [MODE_OLDFILE, MODE_READWRITE] {
+            let fh = dos
+                .open(&mut heap, &mut mem, "SYS:keep.txt", mode)
+                .expect("an existing file opens on a read-only volume");
+            let addr = addr_from_bptr(fh);
+            assert_eq!(dos.read(addr, 4), Ok(b"keep".to_vec()));
+            assert_eq!(dos.write(addr, b"x"), Err(ERROR_DISK_WRITE_PROTECTED));
+            assert_eq!(
+                dos.set_file_size(addr, 0, OFFSET_BEGINNING),
+                Err(ERROR_DISK_WRITE_PROTECTED)
+            );
+        }
+        assert_eq!(fs::read(tmp.path().join("keep.txt")).unwrap(), b"keep");
     }
 
     #[test]

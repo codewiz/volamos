@@ -54,6 +54,9 @@ pub(crate) fn set_file_date(
     // (SetFileDate has no other host-side effect to fail on
     // otherwise -- same convention as crate::dosnote's SetComment).
     std::fs::metadata(&host_path).map_err(|e| map_io_error(&e))?;
+    // A read-only volume's metadata can't change either (issue #455).
+    vfs.check_writable(&host_path)
+        .map_err(|e| crate::dosfile::map_vfs_error(&e))?;
 
     let mut sidecar_meta = dosmeta::read_or_host_date(&host_path);
     sidecar_meta.date = (days, minute, tick);

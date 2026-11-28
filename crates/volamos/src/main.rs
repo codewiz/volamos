@@ -300,6 +300,9 @@ struct Options {
     /// applied in order so a later entry for the same name wins (see
     /// `config::merge` for the cross-source order).
     vars: Vec<(String, String)>,
+    /// `--read-only`/`READ_ONLY`: volume and assign names the guest may
+    /// not change (issue #455); see `volamos_core::vfs`'s module docs.
+    read_only: Vec<String>,
     cwd: Option<String>,
     auto_assign_root: Option<PathBuf>,
     /// `--libs-dir` (CLI-only, like `sanitize`/`clock_mhz` above --
@@ -505,6 +508,11 @@ fn parse_key_arg(s: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
+/// Parses a `--read-only NAME` argument.
+fn parse_read_only_arg(s: &str) -> Result<String, String> {
+    config::read_only_name(s).map_err(|e| e.replace("READ_ONLY", "--read-only"))
+}
+
 /// Parses a `--var NAME=VALUE` argument.
 fn parse_var_arg(s: &str) -> Result<(String, String), String> {
     let (name, value) = split_var("--var", s)?;
@@ -676,6 +684,22 @@ struct Cli {
                       multi-assign search order (repeatable)."
     )]
     assign: Vec<(String, Vec<String>)>,
+
+    /// Make a volume or assign read-only to the program (repeatable)
+    #[arg(
+        long = "read-only",
+        value_name = "NAME",
+        value_parser = parse_read_only_arg,
+        help_heading = "Filesystem",
+        long_help = "Make the volume or assign NAME (from -V, -a, a config file or the \
+                      defaults, such as SYS) read-only to the program (repeatable): it can \
+                      read there, but anything that would create, delete, rename, write or \
+                      change the protection, comment or date of an object fails with \
+                      ERROR_DISK_WRITE_PROTECTED, and Info reports the volume as read only. \
+                      Protection follows the host directories NAME stands for, however the \
+                      program reaches them."
+    )]
+    read_only: Vec<String>,
 
     /// Start the program with local shell variable NAME set to VALUE (repeatable)
     #[arg(
@@ -1451,6 +1475,7 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
         volumes: cli.volume,
         assigns: cli.assign,
         vars: cli.var,
+        read_only: cli.read_only,
         cwd: cli.cwd,
         auto_assign_root: cli.auto_assign,
         stack_size: cli.stack,
@@ -2157,6 +2182,7 @@ fn resolve(
         volumes: overrides.volumes,
         assigns: overrides.assigns,
         vars: overrides.vars,
+        read_only: overrides.read_only,
         cwd: overrides.cwd,
         auto_assign_root: overrides.auto_assign_root,
         libs_dir: libraries.libs_dir,
@@ -2291,6 +2317,7 @@ fn vfs_config_from_opts(opts: &Options) -> Option<VfsConfig> {
         auto_assign_root: opts.auto_assign_root.clone(),
         cwd: default_cwd(opts),
         lazy_volumes: opts.lazy_volumes.clone(),
+        read_only: opts.read_only.clone(),
     };
     // A directory no volume covers gets one of its own, so the program
     // has a `PROGDIR:` and home directory, and `--workbench` can lock
@@ -4852,6 +4879,7 @@ mod tests {
             "--volume",
             "-a",
             "--assign",
+            "--read-only",
             "--var",
             "--term-escapes",
             "--term-charset",

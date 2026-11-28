@@ -71,7 +71,7 @@ use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTa
 use crate::dosfile::{
     ERROR_ACTION_NOT_KNOWN, ERROR_OBJECT_NOT_FOUND, MODE_NEWFILE, MODE_OLDFILE, MODE_READWRITE,
 };
-use crate::guestmem::{addr_from_bptr, read_bstr, read_c_string};
+use crate::guestmem::{addr_from_bptr, bptr_from_addr, read_bstr, read_c_string};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
 
@@ -161,6 +161,9 @@ fn action_reads_arg4(action: u32) -> bool {
 }
 
 const ID_VALIDATED: u32 = 82;
+/// `id_DiskState` for a write-protected disk (NDK 3.2 `dos/dos.h`): what a
+/// read-only volume reports (issue #455).
+const ID_WRITE_PROTECTED: u32 = 80;
 const ID_DOS_DISK: u32 = 0x444F_5300;
 
 const ID_NUMSOFTERRORS_OFFSET: u32 = 0;
@@ -210,6 +213,19 @@ fn bool_result(result: Result<(), i32>) -> (u32, u32) {
 
 /// Whether `path` names an existing object, as `ERROR_OBJECT_NOT_FOUND`
 /// (or the VFS's own error) when it does not.
+/// `Err(ERROR_DISK_WRITE_PROTECTED)` when `path` is on a read-only volume
+/// (issue #455); a path that doesn't resolve is left to
+/// [`object_exists`].
+fn object_writable(dos: &crate::dosfile::DosState, path: &str) -> Result<(), i32> {
+    let vfs = dos.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
+    match vfs.resolve(path, crate::vfs::ResolveMode::MustExist) {
+        Ok(host_path) => vfs
+            .check_writable(&host_path)
+            .map_err(|e| crate::dosfile::map_vfs_error(&e)),
+        Err(_) => Ok(()),
+    }
+}
+
 fn object_exists(dos: &crate::dosfile::DosState, path: &str) -> Result<(), i32> {
     let vfs = dos.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
     vfs.resolve(path, crate::vfs::ResolveMode::MustExist)
@@ -266,20 +282,56 @@ fn host_space(_path: &std::path::Path) -> Option<(u64, u64)> {
 
 /// Fills the `struct InfoData` at `addr`. `host_dir` is a directory on
 /// the volume being asked about, used for the capacity fields; `None`,
-/// or a host that can't answer, gives the fixed fallback.
-fn fill_info_data(mem: &mut dyn AddressSpace, addr: u32, host_dir: Option<&std::path::Path>) {
+/// or a host that can't answer, gives the fixed fallback. The disk state
+/// is `ID_WRITE_PROTECTED` when `host_dir` is read-only, so `Info` on a
+/// lock answers for where that lock is -- a program checking before it
+/// writes gets the right answer inside a read-only assign. A packet to
+/// a volume's own port, which real `C:Info`'s table sends, asks about
+/// the volume's root, so a read-only assign inside a writable volume
+/// doesn't make the whole volume "Read Only" there.
+///
+/// `id_VolumeNode` points at the volume's `DosList` node
+/// ([`crate::dosdevlist::volume_node`]): real `C:Info` takes the
+/// volume's name from it. The volume is `volume` when the caller knows
+/// it (a packet sent to the volume's own port), else the one `host_dir`
+/// is on.
+fn fill_info_data(
+    dos: &mut crate::dosfile::DosState,
+    heap: &mut crate::guestmem::GuestHeap,
+    mem: &mut dyn AddressSpace,
+    addr: u32,
+    host_dir: Option<&std::path::Path>,
+    volume: Option<String>,
+) {
+    let volume = volume.or_else(|| {
+        let (dir, vfs) = host_dir.zip(dos.vfs.as_ref())?;
+        let dir = if dir.is_dir() { dir } else { dir.parent()? };
+        let path = vfs.amiga_path_for_host_dir(dir)?;
+        Some(path.split_once(':')?.0.to_string())
+    });
+    let read_only = host_dir
+        .zip(dos.vfs.as_ref())
+        .is_some_and(|(dir, vfs)| vfs.is_read_only(dir));
+    let node = volume.map_or(0, |name| {
+        crate::dosdevlist::volume_node(heap, mem, dos, &name)
+    });
     let (blocks, used, bytes_per_block) = host_dir
         .and_then(host_space)
         .map(|(total, avail)| scale_capacity(total, avail))
         .unwrap_or((FIXED_NUM_BLOCKS, 0, BYTES_PER_BLOCK));
     mem.write_u32(addr + ID_NUMSOFTERRORS_OFFSET, 0);
     mem.write_u32(addr + ID_UNITNUMBER_OFFSET, 0);
-    mem.write_u32(addr + ID_DISKSTATE_OFFSET, ID_VALIDATED);
+    let state = if read_only {
+        ID_WRITE_PROTECTED
+    } else {
+        ID_VALIDATED
+    };
+    mem.write_u32(addr + ID_DISKSTATE_OFFSET, state);
     mem.write_u32(addr + ID_NUMBLOCKS_OFFSET, blocks);
     mem.write_u32(addr + ID_NUMBLOCKSUSED_OFFSET, used);
     mem.write_u32(addr + ID_BYTESPERBLOCK_OFFSET, bytes_per_block);
     mem.write_u32(addr + ID_DISKTYPE_OFFSET, ID_DOS_DISK);
-    mem.write_u32(addr + ID_VOLUMENODE_OFFSET, 0);
+    mem.write_u32(addr + ID_VOLUMENODE_OFFSET, bptr_from_addr(node));
     mem.write_u32(addr + ID_INUSE_OFFSET, 0);
 }
 
@@ -288,9 +340,7 @@ fn fill_info_data(mem: &mut dyn AddressSpace, addr: u32, host_dir: Option<&std::
 fn volume_host_dir(dos: &crate::dosfile::DosState, name: &str) -> Option<std::path::PathBuf> {
     dos.vfs
         .as_ref()?
-        .volumes()
-        .iter()
-        .find(|(vol, _)| vol.eq_ignore_ascii_case(name))
+        .find_volume(name)
         .map(|(_, root)| root.clone())
 }
 
@@ -330,15 +380,29 @@ fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     let known_volume = crate::dosdevlist::volume_for_task_id(ctx.dos, port).is_some();
     let (res1, res2) = match action {
         ACTION_DISK_INFO if known_volume => {
-            let dir = crate::dosdevlist::volume_for_task_id(ctx.dos, port)
-                .and_then(|v| volume_host_dir(ctx.dos, &v));
-            fill_info_data(ctx.mem, addr_from_bptr(arg1), dir.as_deref());
+            let volume = crate::dosdevlist::volume_for_task_id(ctx.dos, port);
+            let dir = volume.as_deref().and_then(|v| volume_host_dir(ctx.dos, v));
+            fill_info_data(
+                ctx.dos,
+                ctx.heap,
+                ctx.mem,
+                addr_from_bptr(arg1),
+                dir.as_deref(),
+                volume,
+            );
             (DOSTRUE, 0)
         }
         ACTION_INFO if known_volume => {
-            let dir = crate::dosdevlist::volume_for_task_id(ctx.dos, port)
-                .and_then(|v| volume_host_dir(ctx.dos, &v));
-            fill_info_data(ctx.mem, addr_from_bptr(arg2), dir.as_deref());
+            let volume = crate::dosdevlist::volume_for_task_id(ctx.dos, port);
+            let dir = volume.as_deref().and_then(|v| volume_host_dir(ctx.dos, v));
+            fill_info_data(
+                ctx.dos,
+                ctx.heap,
+                ctx.mem,
+                addr_from_bptr(arg2),
+                dir.as_deref(),
+                volume,
+            );
             (DOSTRUE, 0)
         }
         // Every volume this runtime knows about is backed by a real
@@ -659,9 +723,12 @@ fn service_action<C: Cpu>(
         // Host volumes have no Amiga owner to set, so this succeeds for
         // any object that exists, as on a filesystem without
         // multi-user support.
-        ACTION_SET_OWNER => bool_result(
-            path_arg(ctx.dos, ctx.mem, arg2, arg3).and_then(|path| object_exists(ctx.dos, &path)),
-        ),
+        // A read-only volume (issue #455) refuses it, as it refuses every
+        // other change.
+        ACTION_SET_OWNER => bool_result(path_arg(ctx.dos, ctx.mem, arg2, arg3).and_then(|path| {
+            object_exists(ctx.dos, &path)?;
+            object_writable(ctx.dos, &path)
+        })),
         // ACTION_MAKE_LINK (1021): Arg1 = parent lock, Arg2 = BSTR name,
         // Arg3 = the target: a lock for a hard link, a C string for a
         // soft one, as Arg4 (LINK_HARD/LINK_SOFT) says. Res1 = boolean.
@@ -689,7 +756,14 @@ fn service_action<C: Cpu>(
         // directory's.
         ACTION_DISK_INFO => {
             let dir = lock_host_dir(ctx.dos, 0);
-            fill_info_data(ctx.mem, addr_from_bptr(arg1), dir.as_deref());
+            fill_info_data(
+                ctx.dos,
+                ctx.heap,
+                ctx.mem,
+                addr_from_bptr(arg1),
+                dir.as_deref(),
+                None,
+            );
             (DOSTRUE, 0)
         }
         // ACTION_WAIT_CHAR (20): Arg1 = timeout in microseconds. Res1 =
@@ -852,7 +926,7 @@ fn info_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     let lock = ctx.cpu.data_register(DataRegister(1));
     let info = ctx.cpu.data_register(DataRegister(2));
     let dir = lock_host_dir(ctx.dos, lock);
-    fill_info_data(ctx.mem, info, dir.as_deref());
+    fill_info_data(ctx.dos, ctx.heap, ctx.mem, info, dir.as_deref(), None);
     ctx.cpu.set_data_register(DataRegister(0), DOSTRUE);
     Ok(())
 }
@@ -1008,8 +1082,10 @@ mod tests {
         assert_eq!(move_disp_to_d(1, 0), 0x2228, "move.l (8,a0),d1");
     }
 
-    #[test]
-    fn end_to_end_action_disk_info_via_a_real_volumes_task() {
+    /// Runs `ACTION_DISK_INFO` through `DoPkt` to the `SYS:` volume's
+    /// own task (`SYS:` on `/tmp`, read-only if `read_only`), returning
+    /// the runtime and the `InfoData`'s address.
+    fn disk_info_via_a_real_volumes_task(read_only: bool) -> (Runtime<M68kCpu>, u32) {
         // LockDosList(LDF_VOLUMES) -> D0 = header
         // D1 = header; D2 = LDF_VOLUMES
         // NextDosEntry -> D0 = entry
@@ -1057,6 +1133,11 @@ mod tests {
             assigns: vec![],
             auto_assign_root: None,
             cwd: "SYS:".to_string(),
+            read_only: if read_only {
+                vec!["SYS".to_string()]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         })
         .expect("build vfs");
@@ -1065,7 +1146,12 @@ mod tests {
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, DOSTRUE as i32, "ACTION_DISK_INFO should succeed");
+        (rt, infodata_addr)
+    }
 
+    #[test]
+    fn end_to_end_action_disk_info_via_a_real_volumes_task() {
+        let (rt, infodata_addr) = disk_info_via_a_real_volumes_task(false);
         assert_eq!(
             rt.memory().read_u32(infodata_addr + ID_DISKSTATE_OFFSET),
             ID_VALIDATED
@@ -1082,6 +1168,49 @@ mod tests {
         assert_eq!(
             rt.memory().read_u32(infodata_addr + ID_NUMBLOCKS_OFFSET),
             expected
+        );
+        // id_VolumeNode names the volume, as real C:Info reads it.
+        let node = addr_from_bptr(rt.memory().read_u32(infodata_addr + ID_VOLUMENODE_OFFSET));
+        assert_ne!(node, 0);
+        let name_bptr = rt.memory().read_u32(node + 40);
+        assert_eq!(read_bstr(rt.memory(), addr_from_bptr(name_bptr)), b"SYS");
+    }
+
+    #[test]
+    fn info_answers_for_where_the_lock_is_inside_a_read_only_assign() {
+        let tmp = TempDir::new("ro-assign-info");
+        std::fs::create_dir(tmp.path.join("Libs")).unwrap();
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![("SYS".to_string(), tmp.path.clone())],
+            assigns: vec![("LIBS".to_string(), vec!["SYS:Libs".to_string()])],
+            cwd: "SYS:".to_string(),
+            read_only: vec!["LIBS".to_string()],
+            ..Default::default()
+        })
+        .expect("build vfs");
+        let mut dos = crate::dosfile::DosState::new(Some(vfs));
+        let mut heap = crate::guestmem::GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x8000);
+        let libs = tmp.path.join("Libs");
+        fill_info_data(&mut dos, &mut heap, &mut mem, 0x6000, Some(&libs), None);
+        assert_eq!(
+            mem.read_u32(0x6000 + ID_DISKSTATE_OFFSET),
+            ID_WRITE_PROTECTED
+        );
+        assert_ne!(mem.read_u32(0x6000 + ID_VOLUMENODE_OFFSET), 0);
+        // The volume as a whole -- C:Info's table -- is writable.
+        let root = tmp.path.clone();
+        let sys = Some("SYS".to_string());
+        fill_info_data(&mut dos, &mut heap, &mut mem, 0x6000, Some(&root), sys);
+        assert_eq!(mem.read_u32(0x6000 + ID_DISKSTATE_OFFSET), ID_VALIDATED);
+    }
+
+    #[test]
+    fn a_read_only_volume_reports_itself_write_protected() {
+        let (rt, infodata_addr) = disk_info_via_a_real_volumes_task(true);
+        assert_eq!(
+            rt.memory().read_u32(infodata_addr + ID_DISKSTATE_OFFSET),
+            ID_WRITE_PROTECTED
         );
     }
 

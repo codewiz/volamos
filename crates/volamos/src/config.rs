@@ -65,6 +65,9 @@ pub(crate) struct Overrides {
     /// `VAR`/`--var`: repeatable like `volumes`/`assigns`, but merged
     /// the other way round -- see [`merge`].
     pub(crate) vars: Vec<(String, String)>,
+    /// `READ_ONLY`/`--read-only`: volume and assign names the guest may
+    /// not change (issue #455). Repeatable; every source's names apply.
+    pub(crate) read_only: Vec<String>,
     pub(crate) cwd: Option<String>,
     pub(crate) auto_assign_root: Option<PathBuf>,
     pub(crate) stack_size: Option<u32>,
@@ -197,6 +200,10 @@ pub(crate) fn parse(source: &str) -> Result<Overrides, String> {
                 let targets: Vec<String> = targets.split('+').map(str::to_string).collect();
                 overrides.assigns.push((name.to_string(), targets));
             }
+            "READ_ONLY" => {
+                let name = read_only_name(value).map_err(with_line)?;
+                overrides.read_only.push(name);
+            }
             "VAR" => {
                 // Trimmed like the outer `KEY = VALUE`, so `VAR = A = 1`
                 // sets `A` to `1` rather than `A ` to ` 1`.
@@ -314,6 +321,11 @@ pub(crate) fn merge(higher: Overrides, lower: Overrides) -> Overrides {
         volumes: higher.volumes.into_iter().chain(lower.volumes).collect(),
         assigns: higher.assigns.into_iter().chain(lower.assigns).collect(),
         vars: lower.vars.into_iter().chain(higher.vars).collect(),
+        read_only: lower
+            .read_only
+            .into_iter()
+            .chain(higher.read_only)
+            .collect(),
         cwd: higher.cwd.or(lower.cwd),
         auto_assign_root: higher.auto_assign_root.or(lower.auto_assign_root),
         stack_size: higher.stack_size.or(lower.stack_size),
@@ -592,6 +604,18 @@ pub(crate) fn built_in_defaults(volumes_dir: Option<PathBuf>) -> Overrides {
     overrides.ephemeral_dirs.push(ram_root);
 
     overrides
+}
+
+/// A `READ_ONLY`/`--read-only` value: a volume or assign name, with or
+/// without its trailing `:` (`SRC` and `SRC:` are the same).
+pub(crate) fn read_only_name(value: &str) -> Result<String, String> {
+    let name = value.trim().trim_end_matches(':');
+    if name.is_empty() || name.contains(':') || name.contains('/') {
+        return Err(format!(
+            "READ_ONLY expects a volume or assign NAME, got {value:?}"
+        ));
+    }
+    Ok(name.to_string())
 }
 
 #[cfg(test)]

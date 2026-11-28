@@ -116,6 +116,50 @@ pub(crate) fn volume_for_task_id(dos: &DosState, task_id: u32) -> Option<String>
         .map(|(name, _)| name.clone())
 }
 
+/// A `DosList` node for volume `name` that stays valid for the rest of
+/// the run, allocated the first time it is asked for: what an
+/// `InfoData`'s `id_VolumeNode` points at (see `crate::dospkt`). Real
+/// `C:Info` reads the volume's name through it, and without one prints
+/// "Invalid/unknown" for every disk. It is filled like a `LockDosList`
+/// entry but isn't on any list, so it outlives `UnLockDosList` -- a
+/// program may keep an `InfoData` after unlocking. `0` if the heap is
+/// exhausted.
+pub(crate) fn volume_node(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    name: &str,
+) -> u32 {
+    let key = name.to_ascii_uppercase();
+    if let Some(&node) = dos.volume_nodes.get(&key) {
+        return node;
+    }
+    let Ok(node) = heap.alloc(&mut *mem, DOSLIST_SIZE) else {
+        return 0;
+    };
+    // The volume's own spelling (`-V Work:...` is "Work"), whatever case
+    // the caller had it in: the DoPkt path only has the uppercased key.
+    let configured = dos
+        .vfs
+        .as_ref()
+        .and_then(|vfs| vfs.find_volume(name))
+        .map(|(vol, _)| vol.clone());
+    let name_bytes = configured.as_deref().unwrap_or(name).as_bytes();
+    let Ok(name_addr) = heap.alloc(&mut *mem, name_bytes.len() as u32 + 2) else {
+        let _ = heap.free(node);
+        return 0;
+    };
+    zero_doslist(mem, node);
+    mem.write_u32(node + DOL_TYPE_OFFSET, DLT_VOLUME as u32);
+    mem.write_u32(node + DOL_TASK_OFFSET, task_id_for_volume(dos, name));
+    mem.write_u32(node + DOL_DISKTYPE_OFFSET, ID_DOS_DISK);
+    let written = write_bstr(mem, name_addr, name_bytes);
+    mem.write_u8(name_addr + 1 + written as u32, 0);
+    mem.write_u32(node + DOL_NAME_OFFSET, bptr_from_addr(name_addr));
+    dos.volume_nodes.insert(key, node);
+    node
+}
+
 /// Core of `LockDosList`: builds a header node plus one `DosList` entry
 /// per configured volume (if `flags & LDF_VOLUMES`), chained via
 /// `dol_Next`, and pushes every allocated address as one session on
@@ -456,6 +500,16 @@ mod tests {
         })
         .expect("build vfs");
         (heap, mem, DosState::new(Some(vfs)))
+    }
+
+    #[test]
+    fn a_volume_node_keeps_the_volumes_own_spelling_whatever_it_is_asked_as() {
+        let (mut heap, mut mem, mut dos) = setup(&["Work"]);
+        let node = volume_node(&mut heap, &mut mem, &mut dos, "WORK");
+        assert_ne!(node, 0);
+        let name = addr_from_bptr(mem.read_u32(node + DOL_NAME_OFFSET));
+        assert_eq!(read_bstr(&mem, name), b"Work");
+        assert_eq!(volume_node(&mut heap, &mut mem, &mut dos, "work"), node);
     }
 
     #[test]

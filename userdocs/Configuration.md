@@ -38,6 +38,7 @@ Each key mirrors a [CLI Reference](CLI-Reference.md) flag directly:
 |---|---|---|
 | `VOLUME` | `-V`/`--volume` | `NAME:hostdir`, repeatable |
 | `ASSIGN` | `-a`/`--assign` | `NAME:target[+target...]`, repeatable |
+| `READ_ONLY` | `--read-only` | a volume or assign `NAME`, repeatable; see [Read-only volumes](Volumes-and-Assigns.md#read-only-volumes-read-only) |
 | `VAR` | `--var` | `NAME=VALUE` (so `VAR=NAME=VALUE`), repeatable |
 | `CWD` | `--cwd` | |
 | `AUTO_ASSIGN` | `--auto-assign` | |
@@ -55,8 +56,10 @@ Each key mirrors a [CLI Reference](CLI-Reference.md) flag directly:
 | `DEFAULTS` | `--defaults`/`--no-defaults` | `true`/`false`; see [Volumes and Assigns](Volumes-and-Assigns.md#standard-defaults) |
 | `VOLUMES_DIR` | `--volumes-dir` | where the default `SYS:` volume lives |
 
-`VOLUME`/`ASSIGN`/`VAR`/`KEY` are **repeatable** — one line per entry, same as
-giving `-V`/`-a`/`--var`/`--key` more than once. Every other key is **singular**: if
+`VOLUME`/`ASSIGN`/`READ_ONLY`/`VAR`/`KEY` are **repeatable** — one line per
+entry, same as giving `-V`/`-a`/`--read-only`/`--var`/`--key` more than
+once. Every source's `READ_ONLY` names apply together: a config file can
+make a volume read-only, and nothing else can make it writable again. Every other key is **singular**: if
 the same key appears more than once in one file, the last line wins
 (the same rule repeating a CLI flag already follows).
 

@@ -45,6 +45,9 @@ fn set_comment_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         // Touch the target so a missing object fails cleanly (SetComment
         // has no other host-side effect to fail on otherwise).
         std::fs::metadata(&host_path).map_err(|e| map_io_error(&e))?;
+        // A read-only volume's metadata can't change either (issue #455).
+        vfs.check_writable(&host_path)
+            .map_err(|e| crate::dosfile::map_vfs_error(&e))?;
 
         // read_or_host_date, not unwrap_or_default -- see its doc:
         // creating a sidecar must not reset the file's date (issue #287).

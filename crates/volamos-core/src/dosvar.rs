@@ -106,6 +106,8 @@ fn global_set(vfs: Option<&Vfs>, name: &[u8], content: &[u8]) -> Result<(), i32>
     let resolved = vfs
         .resolve_with_amiga_path(&amiga_path, ResolveMode::ParentMustExist)
         .map_err(|e| map_vfs_error(&e))?;
+    vfs.check_writable(&resolved.host_path)
+        .map_err(|e| map_vfs_error(&e))?;
     std::fs::write(&resolved.host_path, content).map_err(|e| map_io_error(&e))
 }
 
@@ -120,6 +122,10 @@ fn global_delete(vfs: Option<&Vfs>, name: &[u8]) -> Result<(), i32> {
         Ok(resolved) => resolved,
         Err(_) => return Ok(()),
     };
+    // Only once it exists: deleting a missing variable succeeds silently
+    // even on a read-only ENV: (issue #455).
+    vfs.check_writable(&resolved.host_path)
+        .map_err(|e| map_vfs_error(&e))?;
     match std::fs::remove_file(&resolved.host_path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

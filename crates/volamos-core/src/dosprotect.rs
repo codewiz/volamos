@@ -77,6 +77,8 @@ pub(crate) fn set_protection(dos: &DosState, name: &str, mask: u32) -> Result<()
     let mut perms = fs::metadata(&host_path)
         .map_err(|e| map_io_error(&e))?
         .permissions();
+    vfs.check_writable(&host_path)
+        .map_err(|e| crate::dosfile::map_vfs_error(&e))?;
     apply_write_protect(&mut perms, mask & FIBF_WRITE != 0);
     fs::set_permissions(&host_path, perms).map_err(|e| map_io_error(&e))?;
 

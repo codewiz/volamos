@@ -326,12 +326,14 @@ fn store_icon(
             .resolve(dir, ResolveMode::ParentMustExist)
             .map_err(|e| map_vfs_error(&e))?;
         if !dir.exists() {
+            vfs.check_writable(&dir).map_err(|e| map_vfs_error(&e))?;
             std::fs::create_dir(&dir).map_err(|e| crate::dosfile::map_io_error(&e))?;
         }
     }
     let host = vfs
         .resolve(path, ResolveMode::ParentMustExist)
         .map_err(|e| map_vfs_error(&e))?;
+    vfs.check_writable(&host).map_err(|e| map_vfs_error(&e))?;
     // Write beside the target and rename over it, so a failed or
     // interrupted write leaves the old icon intact rather than truncated.
     // A symlinked target is written through, not replaced by a file; the

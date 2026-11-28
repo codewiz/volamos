@@ -69,6 +69,11 @@ reopened it, read the message back, and printed it — a real
 host filesystem, exactly as it would run on real AmigaOS against a
 real disk.
 
+Trying a program you don't know yet? Add `--read-only TEST` and it can
+read the volume but not change it; `fixtures/filetest` then prints
+`ERR`, because creating `out.txt` fails with "Disk write protected"
+(see [Read-only volumes](Volumes-and-Assigns.md#read-only-volumes-read-only)).
+
 ## 4. See a runtime safety check in action
 
 volamos gives every guest program a real, bounded stack region and

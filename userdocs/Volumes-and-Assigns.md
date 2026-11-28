@@ -175,6 +175,53 @@ already provides are skipped with the same suffix. The one case where it
 With `--no-defaults` and nothing configured, no volumes are set up at
 all, except by `--workbench`, which needs them.
 
+## Read-only volumes: `--read-only`
+
+A mapped volume is normally writable: a program's `Delete`, `Rename`
+or `Open(MODE_NEWFILE)` acts on the real host directory. To try a
+program you don't know against files you care about, make the volume
+read-only:
+
+```sh
+volamos -V WORK:/home/me/project --read-only WORK some-tool
+```
+
+On a read-only volume the program can still open, read, list and
+examine anything. Every call that would change something fails with
+`ERROR_DISK_WRITE_PROTECTED` (214), "Disk write protected", as on a
+write-protected floppy:
+
+- creating, deleting or renaming files, directories and links, and
+  hard-linking to a read-only file from elsewhere;
+- opening a file with `MODE_NEWFILE` (an existing file is not
+  truncated), or with `MODE_READWRITE` when it doesn't exist yet;
+- writing to, or changing the size of, an existing file, which opens
+  normally for reading with `MODE_OLDFILE` or `MODE_READWRITE`, as on a
+  write-protected disk under Kickstart 3.1;
+- `SetProtection`, `SetComment`, `SetFileDate` and `SetOwner`, and the
+  packets behind them;
+- global variables (`SetVar` with `GVF_GLOBAL_ONLY`) when `ENV:` is on
+  it, and icons written with `PutDiskObject`.
+
+`Info`, and real `C:Info`, report the volume as "Read Only". For a
+read-only assign inside a writable volume, `Info` on a lock there
+reports write-protected, while `C:Info`'s table, which asks about the
+whole volume, still shows it "Read/Write".
+
+`NAME` can be any volume or assign, given with or without its colon,
+including the standard defaults: `--read-only SYS` protects the default
+`SYS:` volume and with it `C:`, `S:`, `LIBS:` and the other assigns onto
+it. A read-only assign protects the directories it points at, not the
+rest of the volume they are on: `--read-only LIBS` leaves `SYS:` writable
+apart from `SYS:Libs`. Give `--read-only` more than once for several
+names; in a `.volamos` file, use one `READ_ONLY=NAME` line each.
+
+Protection belongs to the host directories `NAME` stands for when
+volamos starts, however the program reaches them. A writable volume
+whose root contains a read-only one can't be used to write inside it,
+and nor can a symbolic link into it. A name that doesn't resolve is an
+error at startup.
+
 ## Case sensitivity
 
 Real AmigaOS filesystems are case-insensitive; most host filesystems

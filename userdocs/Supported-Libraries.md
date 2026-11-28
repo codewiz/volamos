@@ -200,7 +200,11 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   blocks, larger when a huge disk would overflow a 32-bit block count),
   so two volumes on the same host disk show overlapping capacity. Where
   the host can't be asked (non-Unix), a fixed 100,000-block disk is
-  reported instead.
+  reported instead. `id_DiskState` is `ID_WRITE_PROTECTED` on a
+  [read-only volume](Volumes-and-Assigns.md#read-only-volumes-read-only)
+  and `ID_VALIDATED` otherwise, and `id_VolumeNode` points at a
+  `DosList` node naming the volume, which real `C:Info` needs to show
+  a disk at all.
 - `LoadSeg`/`UnLoadSeg` (real `BPTR` seglists), `RunCommand`, and
   `SystemTagList`/`System`/`Execute` for tools that shell out to
   another guest program. Overlay executables (`HUNK_OVERLAY`) load node
@@ -429,7 +433,14 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
 - Tag-list handling: `FindTagItem`/`GetTagData`/`NextTagItem`/
   `AllocateTagItems`/`FreeTagItems`.
 - `Stricmp`/`Strnicmp`/`ToUpper`/`ToLower`.
-- 32-bit math helpers: `SMult32`/`UMult32`/`SDivMod32`/`UDivMod32`.
+- 32-bit math helpers: `SMult32`/`UMult32`/`SDivMod32`/`UDivMod32`, and
+  the 64-bit products `SMult64`/`UMult64`, which return the exact
+  product with the low longword in `D0` and the high one in `D1`, as
+  the Kickstart 3.1 library does on a 68020 or later. That ROM swaps
+  the halves on a 68000/68010 (and negates a negative `SMult64` result
+  inexactly there); volamos gives the 68020 answer on every `--cpu`,
+  since that is what programs expect — Workbench 3.1.4's `C:Info`
+  shows a wrong disk size otherwise.
 - Amiga date conversions: `Amiga2Date`/`Date2Amiga`/`CheckDate`.
 
 ## locale.library

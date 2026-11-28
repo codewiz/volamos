@@ -364,6 +364,8 @@ impl DosState {
         if resolved.host_path.exists() {
             return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
         }
+        vfs.check_writable(&resolved.host_path)
+            .map_err(|e| map_vfs_error(&e))?;
         std::fs::create_dir(&resolved.host_path).map_err(|e| map_io_error(&e))?;
         self.new_lock(
             heap,
@@ -391,6 +393,8 @@ impl DosState {
             .ok_or(crate::dosfile::ERROR_OBJECT_NOT_FOUND)?;
         let host_path = vfs
             .resolve(name, ResolveMode::MustExist)
+            .map_err(|e| map_vfs_error(&e))?;
+        vfs.check_writable(&host_path)
             .map_err(|e| map_vfs_error(&e))?;
         // symlink_metadata: deleting a soft link removes the link itself.
         // `metadata` followed it, so a link to a directory took the
@@ -467,6 +471,14 @@ impl DosState {
         } else {
             new_path
         };
+        // Both ends: moving an object out of a read-only volume changes
+        // it as much as moving one in, and moving a directory that holds
+        // a read-only one would take it out from under its protection
+        // (issue #455).
+        vfs.check_movable(&old_path)
+            .map_err(|e| map_vfs_error(&e))?;
+        vfs.check_writable(&new_path)
+            .map_err(|e| map_vfs_error(&e))?;
         std::fs::rename(&old_path, &new_path).map_err(|e| map_io_error(&e))?;
         let old_sidecar = dosmeta::sidecar_path(&old_path);
         if old_sidecar.exists() {
@@ -742,12 +754,18 @@ impl DosState {
         if resolved.host_path.exists() {
             return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
         }
+        vfs.check_writable(&resolved.host_path)
+            .map_err(|e| map_vfs_error(&e))?;
         let dest_host_path = self
             .locks
             .get(&dest_lock_addr)
             .ok_or(ERROR_INVALID_LOCK)?
             .host_path
             .clone();
+        // A hard link to a read-only file would be a writable name for it
+        // (issue #455): nothing on the host can tell the two apart later.
+        vfs.check_movable(&dest_host_path)
+            .map_err(|e| map_vfs_error(&e))?;
         std::fs::hard_link(&dest_host_path, &resolved.host_path).map_err(|e| map_io_error(&e))
     }
 
@@ -783,6 +801,8 @@ impl DosState {
         if resolved.host_path.exists() {
             return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
         }
+        vfs.check_writable(&resolved.host_path)
+            .map_err(|e| map_vfs_error(&e))?;
         let target_host_path = vfs
             .resolve(dest_amiga_path, ResolveMode::ParentMustExist)
             .map_err(|e| map_vfs_error(&e))?;

@@ -649,6 +649,45 @@ fn mult32_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     Ok(())
 }
 
+/// `UMult64`/`SMult64` (LVO -204/-198, V39: `D0` = `arg1`, `D1` =
+/// `arg2`): the exact 64-bit product, unsigned or signed, with the low
+/// longword in `D0` and the high one in `D1` -- on every `--cpu`.
+///
+/// The NDK 3.2 autodoc says only `D0:D1`. The real V40 (Kickstart 3.1)
+/// library answers this way on a 68020 or later (the CPU's own
+/// `MULU.L`/`MULS.L D1,D1:D0`), measured by the `tests/utilitycheck.c`
+/// oracle comparison in the AmigaPorts `utility.library` replacement
+/// (<https://github.com/AmigaPorts/utility.library>, run against the
+/// Kickstart 3.1 ROM under Copperline, which shares volamos's m68k core);
+/// the real Workbench 3.1.4 `C:Info` relies
+/// on it, storing `D1` at offset 0 and `D0` at offset 4 of a big-endian
+/// 64-bit disk size. On a 68000/68010 that ROM returns the halves the
+/// other way round, and `SMult64` negates a negative result inexactly
+/// (`src/math.c` there documents both). volamos deliberately does not
+/// copy that: the 68020 answer is the one programs are written against
+/// -- that same `Info` shows a nonsense size on a 68000 otherwise -- so
+/// every CPU gets it (issue #455).
+fn mult64_handler<C: Cpu, const SIGNED: bool>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let arg1 = ctx.cpu.data_register(DataRegister(0));
+    let arg2 = ctx.cpu.data_register(DataRegister(1));
+    let (d0, d1) = mult64(arg1, arg2, SIGNED);
+    ctx.cpu.set_data_register(DataRegister(0), d0);
+    ctx.cpu.set_data_register(DataRegister(1), d1);
+    Ok(())
+}
+
+/// [`mult64_handler`]'s `(D0, D1)` for `arg1 * arg2`.
+fn mult64(arg1: u32, arg2: u32, signed: bool) -> (u32, u32) {
+    let product = if signed {
+        (i64::from(arg1 as i32) * i64::from(arg2 as i32)) as u64
+    } else {
+        u64::from(arg1) * u64::from(arg2)
+    };
+    (product as u32, (product >> 32) as u32)
+}
+
 /// `SDivMod32` (LVO -150: `D0` = signed dividend, `D1` = signed
 /// divisor). `D0` = quotient, `D1` = remainder (both signed,
 /// truncating division -- Rust's `/`/`%` on `i32` already match this).
@@ -716,6 +755,8 @@ pub fn register_utility_handlers<C: Cpu + 'static>(
     reg!("CheckDate", check_date_handler::<C>);
     reg!("SMult32", mult32_handler::<C>);
     reg!("UMult32", mult32_handler::<C>);
+    reg!("UMult64", mult64_handler::<C, false>);
+    reg!("SMult64", mult64_handler::<C, true>);
     reg!("SDivMod32", sdivmod32_handler::<C>);
     reg!("UDivMod32", udivmod32_handler::<C>);
 }
@@ -724,6 +765,21 @@ pub fn register_utility_handlers<C: Cpu + 'static>(
 #[allow(clippy::vec_init_then_push)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mult64_gives_the_real_v40_librarys_68020_answers() {
+        // The real ROM's (D0, D1) on a 68020, from AmigaPorts/utility.library's
+        // tests/utilitycheck.c oracle comparison.
+        let cases = [
+            (70000, 70000, false, (605_032_704, 1)),
+            (-70000i32 as u32, 70000, true, (0xDBEF_EF00, 0xFFFF_FFFE)),
+            (-7i32 as u32, 6, true, (0xFFFF_FFD6, 0xFFFF_FFFF)),
+            (-70000i32 as u32, -70000i32 as u32, true, (605_032_704, 1)),
+        ];
+        for (a, b, signed, expected) in cases {
+            assert_eq!(mult64(a, b, signed), expected, "{a:#x} * {b:#x}");
+        }
+    }
     use crate::backend::{M68kCpu, TRAP_TABLE_END};
     use crate::dispatch::{Runtime, StartConfig, UTILITY_LIBRARY_BASE};
     use crate::memory::FlatMemory;

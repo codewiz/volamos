@@ -2,7 +2,7 @@
 
 ```
 volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target...]]...
-        [--var NAME=VALUE]... [--term-escapes auto|on|off] [--term-charset auto|on|off]
+        [--read-only NAME]... [--var NAME=VALUE]... [--term-escapes auto|on|off] [--term-charset auto|on|off]
         [--key HOSTKEY=AMIGAKEY]...
         [--cwd AMIGAPATH] [--auto-assign HOSTDIR] [--defaults|--no-defaults]
         [--volumes-dir HOSTDIR] [--stack SIZE] [--ram SIZE] [--chip SIZE] [--fast SIZE]
@@ -130,6 +130,25 @@ order and recursive-assign semantics, with worked examples.
 ```sh
 volamos -V SYS:/home/me/amiga -a LIBS:SYS:libsA+SYS:libsB fixtures/hello
 ```
+
+## `--read-only NAME`
+
+Makes the volume or assign `NAME` (from `-V`, `-a`, a config file or the
+standard defaults) read-only to the program. Repeatable, and `NAME` may
+have its trailing colon. Anything that would create, delete, rename,
+write, or change the protection, comment, date or owner of an object
+there fails with `ERROR_DISK_WRITE_PROTECTED`, and `Info` reports the
+volume as "Read Only". See
+[Volumes and Assigns](Volumes-and-Assigns.md#read-only-volumes-read-only)
+for exactly what is protected.
+
+```sh
+volamos -V WORK:/home/me/project --read-only WORK some-tool
+```
+
+A name that isn't a volume or assign is an error (exit `98`), and one
+with a path in it (`WORK:sub`) a usage error (exit `2`). The `.volamos`
+key is `READ_ONLY`.
 
 ## `--var NAME=VALUE`
 
