@@ -1964,6 +1964,11 @@ pub struct ContinuationStack<C: Cpu> {
     /// `Wait`s, a disk-library init, ...) hand another task's closure to
     /// the wrong task (issue #359).
     owner: u32,
+    /// How many trampolines have ever been pushed: [`Runtime::run`]
+    /// compares it across a dispatch to tell whether the handler already
+    /// arranged to run guest code, in which case it must not start
+    /// pending software interrupts too (one trampoline per dispatch).
+    pushes: u64,
 }
 
 impl<C: Cpu> Default for ContinuationStack<C> {
@@ -1979,6 +1984,7 @@ impl<C: Cpu> ContinuationStack<C> {
             pending: Vec::new(),
             skip_epilogue: false,
             owner: 0,
+            pushes: 0,
         }
     }
 
@@ -2022,6 +2028,7 @@ impl<C: Cpu> ContinuationStack<C> {
     ) where
         F: FnOnce(&mut HandlerContext<'_, C>) -> Result<(), DispatchError> + 'static,
     {
+        self.pushes += 1;
         let sp = cpu.address_register(AddressRegister(7));
         // Push CONTINUATION_STUB_ADDR first (deeper on the stack) so it's
         // what the subroutine's own `rts` pops once it has consumed its
@@ -2058,6 +2065,7 @@ impl<C: Cpu> ContinuationStack<C> {
     ) where
         F: FnOnce(&mut HandlerContext<'_, C>) -> Result<(), DispatchError> + 'static,
     {
+        self.pushes += 1;
         let sp = cpu.address_register(AddressRegister(7));
         let sp = sp.wrapping_sub(4);
         mem.write_u32(sp, CONTINUATION_STUB_ADDR);
@@ -4859,9 +4867,28 @@ impl<C: Cpu + 'static> Runtime<C> {
                         intuition: &mut self.intuition,
                         timers: &mut self.timers,
                     };
+                    let pushes_before = ctx.continuations.pushes;
                     let call_info = self.table.dispatch(opcode, &mut ctx)?;
                     if let Some(trace) = trace.as_deref_mut() {
                         trace(&call_info);
+                    }
+                    // Issue #463: a message the call delivered to a
+                    // `PA_SOFTINT` port (or a timer request it completed
+                    // there) queued a software interrupt, which real exec
+                    // runs before the call returns. Started here, as the
+                    // call's own trampoline -- unless the handler already
+                    // pushed one, is switching tasks, or was a
+                    // `trampoline_now` continuation (a switch commit, which
+                    // set `pc` itself and gets no epilogue to start one),
+                    // in which case it waits for the next call that can.
+                    // The calls that block run them before they do (see
+                    // `crate::execint::retry_after_softints`).
+                    if crate::execint::softints_pending(&ctx.tasks.softints)
+                        && ctx.continuations.pushes == pushes_before
+                        && !ctx.continuations.skip_epilogue
+                        && !ctx.tasks.has_pending_switch()
+                    {
+                        crate::execint::run_pending_softints(&mut ctx)?;
                     }
 
                     // Issue #121: the handler just dispatched may have

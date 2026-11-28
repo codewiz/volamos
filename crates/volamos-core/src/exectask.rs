@@ -1844,7 +1844,7 @@ fn free_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// docs' "`Wait`: trapping unrunnable blocking waits" section, and
 /// [`crate::taskswitch`]'s module doc for the issue #121 blocking path
 /// below, which replaces what used to be an unconditional failure.
-fn wait_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn wait_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let signal_set = ctx.cpu.data_register(DataRegister(0));
     let task = ctx.current_task;
     fold_pending_host_break(ctx.mem, ctx.tasks);
@@ -1872,6 +1872,11 @@ fn wait_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
         // scratch, which is also why there's nothing here that
         // "remembers" to deliver `satisfied` on wake -- the re-entered
         // call above does that fresh.
+        // A software interrupt still to run (one the timer check just
+        // queued, issue #463) may be what signals us: run it first.
+        if crate::execint::retry_after_softints(ctx)? {
+            return Ok(());
+        }
         ctx.mem.write_u32(task + TC_SIGWAIT, signal_set);
         if ctx
             .tasks
@@ -2250,21 +2255,28 @@ fn permit_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
 /// the exactly parallel `TDNestCnt` either (see [`forbid_handler`]), and
 /// giving `Disable`/`Enable` a guest-visible counter while their sibling
 /// pair keeps its count host-side would be an inconsistency with no
-/// real payoff. Unlike `Forbid`'s count, nothing here branches on this
-/// one at all (there's no interrupt delivery to gate), so a maintained
-/// counter would only be a guest-visible number, not an actual
-/// guarantee. A guest that inspects the field directly instead of
+/// real payoff. A guest that inspects the field directly instead of
 /// trusting `Disable`/`Enable`'s return contract is already relying on
 /// behavior this API-level runtime doesn't promise.
+///
+/// The one interrupt this runtime does deliver is a software interrupt
+/// (`Cause`, or a message to a `PA_SOFTINT` port), and `Disable` holds
+/// those back until the matching `Enable`, as real Kickstart 3.1 does
+/// (checked under Copperline, issue #463): so the nest count is kept,
+/// host-side, in [`crate::execint::SoftInts`], and the pending ones run
+/// as the outermost `Enable` returns.
 fn disable_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     // Disable() is the other way to freeze the system before walking
     // `ExecBase.MemList`; see `forbid_handler`.
     ctx.heap.sync_memlist(&mut *ctx.mem);
+    ctx.tasks.softints.disable();
     Ok(())
 }
 
-/// See [`disable_handler`].
-fn enable_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+/// See [`disable_handler`]. An unbalanced `Enable` is ignored, as the
+/// count can't go below "enabled".
+fn enable_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    ctx.tasks.softints.enable();
     Ok(())
 }
 
@@ -3007,7 +3019,7 @@ fn reject_console_io(
 /// on memory without one keeps the CPU, and the `DoIO` caller only runs
 /// again once it traps. The other timer commands complete at once, in
 /// [`run_io_request`].
-fn do_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn do_io_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let ioreq = ctx.cpu.address_register(AddressRegister(1));
     reject_console_io(ctx.mem, ioreq, -456, "DoIO")?;
     let device = ctx.mem.read_u32(ioreq + IO_DEVICE_OFFSET);
@@ -3086,7 +3098,7 @@ fn send_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
 ///
 /// A task blocked here is woken early if another task `AbortIO`s the
 /// request ([`abort_io_handler`]), and returns `IOERR_ABORTED`.
-fn wait_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn wait_io_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let ioreq = ctx.cpu.address_register(AddressRegister(1));
     // A task that is already recorded as waiting on this request is
     // finishing a wait it started on an earlier trap (woken at the

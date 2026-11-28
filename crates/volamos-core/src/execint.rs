@@ -50,13 +50,40 @@
 //!
 //! Real `Cause()` from task level with interrupts enabled preempts the
 //! caller, i.e. the handler has run by the time `Cause` returns. This
-//! runtime does exactly that. It does **not** defer while the guest is
-//! inside `Disable()`: `Disable`/`Enable` keep no nest count here (see
-//! `exectask.rs`), so there is nothing to defer against, and a guest that
-//! `Cause`s inside a `Disable` section sees the handler run immediately
-//! rather than at `Enable`. A handler that itself calls `Cause()` queues
-//! the new node; it runs after the current handler returns, still inside
-//! the outermost `Cause`, highest priority first and FIFO within a level.
+//! runtime does exactly that, `Forbid()` or not. Inside `Disable()` the
+//! node is queued and runs as the outermost `Enable()` returns, which is
+//! what real Kickstart 3.1 does (checked under Copperline, issue #463).
+//! A handler that itself calls `Cause()` queues the new node; it runs
+//! after the current handler returns, still inside the outermost `Cause`,
+//! highest priority first and FIFO within a level.
+//!
+//! ## `PA_SOFTINT` message ports
+//!
+//! A message put or replied to a port whose `mp_Flags` action is
+//! `PA_SOFTINT` `Cause()`s the `struct Interrupt` in its `mp_SoftInt`
+//! (NDK 3.2 `exec.doc` `PutMsg`; issue #463). The node is queued by
+//! [`crate::execlist::signal_port_task`], which every delivery path
+//! goes through -- `PutMsg`, `ReplyMsg`, a timer request or filesystem
+//! packet replied host-side -- and [`crate::dispatch::Runtime::run`]
+//! starts the queue as soon as the library call that delivered the
+//! message returns: before the caller goes on, as on Kickstart 3.1,
+//! where `PutMsg` and `ReplyMsg` have run the handler by the time they
+//! return, under `Forbid()` too. `Wait`, `WaitPort`, `Delay` and the
+//! synchronous timer waits check the timers before they block, and a
+//! timer request replied to such a port is often the very thing that
+//! would wake them (its handler `Signal`s the task): so rather than block
+//! (or report a deadlock) they run the queue first and are then re-run
+//! from scratch, the same re-trap a woken blocked call gets
+//! ([`retry_after_softints`]). Any other call that switches tasks (a
+//! semaphore or pipe wait, `Permit`, `SetTaskPri`), or already runs guest
+//! code of its own, leaves the queue to the next library call. A bad node
+//! (`is_Code` `NULL`, `ln_Pri` out of range) stops the run with an error
+//! naming the port, since delivering a message has no way to fail.
+//!
+//! `Disable()` nesting is kept per task, as real exec's `tc_IDNestCnt`
+//! is: [`crate::taskswitch::TaskScheduler`] saves and restores it at
+//! every switch, so a task blocked inside `Disable()` doesn't hold back
+//! another's interrupts.
 //!
 //! ## Registers
 //!
@@ -66,10 +93,11 @@
 //! types, the `Cause` autodoc's BUGS section says a software interrupt
 //! handler **must preserve `A6`**, and real hardware relies on that;
 //! volamos merely tolerates a handler that trashes `A6` (or `A5`), since
-//! it sets `A6` fresh for every handler and restores the caller's `A5`
-//! and `A6` once the queue has drained (a real interrupt return is
-//! transparent to the interrupted code). The `D0`/`D1`/`A0`/`A1` the
-//! caller sees afterwards are ordinary library-call scratch. So a guest
+//! it sets `A6` fresh for every handler and restores the interrupted
+//! code's `D0`/`D1`/`A0`/`A1`/`A5`/`A6` once the queue has drained (a
+//! real interrupt return is transparent to the interrupted code). That
+//! matters on the way out of a library call that delivered a message:
+//! `Wait`'s result in `D0` must survive the interrupt it ran. So a guest
 //! that works here by trashing `A6` in a soft-interrupt handler is still
 //! wrong on a real machine.
 //!
@@ -168,34 +196,185 @@ fn intb_name(num: u32) -> String {
     }
 }
 
-/// Pending software interrupts, shared by the `Cause` handler and the
-/// continuations it chains.
-#[derive(Default)]
-struct SoftInts {
+/// Pending software interrupts: queued by `Cause` and by a message
+/// arriving at a `PA_SOFTINT` port (issue #463), run by
+/// [`run_pending_softints`]. Kept in the
+/// [`crate::taskswitch::TaskScheduler`] because every path that delivers
+/// a message -- `PutMsg`, `ReplyMsg`, a timer request completing, a
+/// filesystem packet's reply -- already has it at hand.
+#[derive(Debug, Default)]
+pub(crate) struct SoftInts {
     /// One FIFO of node addresses per priority level, lowest level first.
     queues: [VecDeque<u32>; LEVELS],
-    /// The caller's `(A5, A6)`, saved while a drain is in progress.
-    /// `Some` is also the "a drain is already running" flag.
-    saved: Option<(u32, u32)>,
+    /// The registers a handler may change -- `D0`/`D1`/`A0`/`A1`/`A5`/
+    /// `A6`, in [`SAVED_REGS`] order -- as the interrupted code had them,
+    /// saved while a drain is in progress and put back after it, so an
+    /// interrupt run on the way out of a library call can't disturb its
+    /// result. `Some` is also the "a drain is already running" flag.
+    saved: Option<[u32; 6]>,
+    /// Why a node queued from a message port couldn't be (a `NULL`
+    /// `is_Code`, an out-of-range `ln_Pri`): delivering a message has no
+    /// way to fail, so it is reported by the next [`run_pending_softints`].
+    error: Option<String>,
+    /// The running task's `Disable()` nesting: while non-zero, queued
+    /// interrupts wait (see the module docs). Per task, like real exec's
+    /// `tc_IDNestCnt`: [`crate::taskswitch::TaskScheduler`] saves it at
+    /// each switch and restores the incoming task's.
+    pub(crate) disabled: u32,
+}
+
+/// The registers [`SoftInts::saved`] holds, and the order it holds
+/// them in: `(is_address_register, number)`.
+const SAVED_REGS: [(bool, u8); 6] = [
+    (false, 0),
+    (false, 1),
+    (true, 0),
+    (true, 1),
+    (true, 5),
+    (true, 6),
+];
+
+impl SoftInts {
+    /// `Disable()`: hold software interrupts back.
+    pub(crate) fn disable(&mut self) {
+        self.disabled = self.disabled.saturating_add(1);
+    }
+
+    /// `Enable()`: the outermost one lets pending interrupts run, as the
+    /// call returns.
+    pub(crate) fn enable(&mut self) {
+        self.disabled = self.disabled.saturating_sub(1);
+    }
+
+    /// Queues `node` as `Cause(node)` does (see the module docs): ignored
+    /// if already pending, else validated, marked `NT_SOFTINT` and put on
+    /// its priority level. `Err` says why it can't run; the node is left
+    /// untouched then.
+    pub(crate) fn queue<M: AddressSpace + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        node: u32,
+    ) -> Result<(), String> {
+        if mem.read_u8(node.wrapping_add(LN_TYPE)) == NT_SOFTINT {
+            return Ok(()); // already pending; no nest count
+        }
+        // Validate everything before touching the node.
+        if mem.read_u32(node + IS_CODE) == 0 {
+            return Err(format!(
+                "software interrupt node {node:#010x} has is_Code == NULL"
+            ));
+        }
+        let pri = mem.read_u8(node + LN_PRI) as i8;
+        let Some(level) = level_for_priority(pri) else {
+            return Err(format!(
+                "software interrupt node {node:#010x}: ln_Pri {pri} is outside the -32..=+32 \
+                 range software interrupts allow (real exec would index past its five \
+                 SoftIntList queues)"
+            ));
+        };
+        mem.write_u8(node.wrapping_add(LN_TYPE), NT_SOFTINT);
+        self.queues[level].push_back(node);
+        Ok(())
+    }
+
+    /// [`Self::queue`] for a message port's `mp_SoftInt`, which has no
+    /// caller to fail to: a bad node is kept for [`run_pending_softints`]
+    /// to report.
+    pub(crate) fn queue_from_port<M: AddressSpace + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        port: u32,
+        node: u32,
+    ) {
+        if let Err(e) = self.queue(mem, node) {
+            self.error
+                .get_or_insert(format!("PA_SOFTINT port {port:#010x}: {e}"));
+        }
+    }
+}
+
+/// Runs every pending software interrupt before the guest goes on: what
+/// real exec does as a `Cause()`d interrupt fires, with interrupts
+/// enabled, before the call that caused it returns. Called by `Cause`
+/// itself and by [`crate::dispatch::Runtime::run`] after any library
+/// call that queued one without running it (a `PutMsg` to a
+/// `PA_SOFTINT` port, a timer request replied there). A no-op while a
+/// drain is already running, which picks up the new node itself.
+/// Makes at most one trampoline call.
+pub(crate) fn run_pending_softints<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let softints = &mut ctx.tasks.softints;
+    if let Some(e) = &softints.error {
+        // Fatal, so left set: nothing runs after it anyway.
+        return Err(cause_error(e.clone()));
+    }
+    if softints.saved.is_some()
+        || softints.disabled > 0
+        || softints.queues.iter().all(VecDeque::is_empty)
+    {
+        return Ok(());
+    }
+    softints.saved = Some(SAVED_REGS.map(|(address, n)| {
+        if address {
+            ctx.cpu.address_register(AddressRegister(n))
+        } else {
+            ctx.cpu.data_register(DataRegister(n))
+        }
+    }));
+    drain_step(ctx)
+}
+
+/// For a call that is about to block (or to give up as a deadlock)
+/// while a software interrupt is still waiting to run -- typically one
+/// its own timer check just queued, whose handler may well be what
+/// `Signal`s the task (issue #463). Runs the interrupts first, then
+/// re-executes the call from scratch at `ctx.trap_pc`, the same re-trap
+/// a woken blocked call gets, by leaving `trap_pc` as the address the
+/// drain returns to. `Ok(false)` when nothing is waiting, and the call
+/// goes on to block; on `Ok(true)` it must return at once, without
+/// touching any register.
+pub(crate) fn retry_after_softints<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<bool, DispatchError> {
+    if !softints_pending(&ctx.tasks.softints) {
+        return Ok(false);
+    }
+    let sp = ctx.cpu.address_register(AddressRegister(7)).wrapping_sub(4);
+    ctx.mem.write_u32(sp, ctx.trap_pc);
+    ctx.cpu.set_address_register(AddressRegister(7), sp);
+    run_pending_softints(ctx)?;
+    Ok(true)
+}
+
+/// Whether a software interrupt is waiting for [`run_pending_softints`].
+pub(crate) fn softints_pending(softints: &SoftInts) -> bool {
+    softints.error.is_some()
+        || (softints.saved.is_none()
+            && softints.disabled == 0
+            && softints.queues.iter().any(|q| !q.is_empty()))
 }
 
 /// Starts the next pending handler, or finishes the drain by restoring
-/// the caller's `A5`/`A6`. Runs inside a `Cause` handler dispatch or a
+/// the interrupted code's registers. Runs inside a library-call dispatch or a
 /// continuation dispatch; either way it makes at most one trampoline call.
-fn drain_step<C: Cpu + 'static>(
-    ctx: &mut HandlerContext<'_, C>,
-    state: Rc<RefCell<SoftInts>>,
-) -> Result<(), DispatchError> {
-    let next = state
-        .borrow_mut()
+fn drain_step<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let next = ctx
+        .tasks
+        .softints
         .queues
         .iter_mut()
         .rev()
         .find_map(VecDeque::pop_front);
     let Some(node) = next else {
-        if let Some((a5, a6)) = state.borrow_mut().saved.take() {
-            ctx.cpu.set_address_register(AddressRegister(5), a5);
-            ctx.cpu.set_address_register(AddressRegister(6), a6);
+        if let Some(saved) = ctx.tasks.softints.saved.take() {
+            for ((address, n), value) in SAVED_REGS.into_iter().zip(saved) {
+                if address {
+                    ctx.cpu.set_address_register(AddressRegister(n), value);
+                } else {
+                    ctx.cpu.set_data_register(DataRegister(n), value);
+                }
+            }
         }
         return Ok(());
     };
@@ -209,7 +388,7 @@ fn drain_step<C: Cpu + 'static>(
     ctx.cpu
         .set_address_register(AddressRegister(6), EXEC_LIBRARY_BASE);
     ctx.continuations
-        .trampoline(ctx.cpu, ctx.mem, code, move |ctx| drain_step(ctx, state));
+        .trampoline(ctx.cpu, ctx.mem, code, drain_step);
     Ok(())
 }
 
@@ -286,7 +465,6 @@ pub fn register_execint_handlers<C: Cpu + 'static>(
         Ok(())
     });
 
-    let state = Rc::new(RefCell::new(SoftInts::default()));
     reg_exec!("Cause", move |ctx: &mut HandlerContext<'_, C>| {
         let node = ctx.cpu.address_register(AddressRegister(1));
         if node == 0 {
@@ -294,35 +472,12 @@ pub fn register_execint_handlers<C: Cpu + 'static>(
                 "Cause(NULL): no struct Interrupt to run".to_string(),
             ));
         }
-        if ctx.mem.read_u8(node.wrapping_add(LN_TYPE)) == NT_SOFTINT {
-            return Ok(()); // already pending; no nest count
-        }
-        // Validate everything before touching the node.
-        if ctx.mem.read_u32(node + IS_CODE) == 0 {
-            return Err(cause_error(format!(
-                "Cause({node:#010x}): software interrupt node has is_Code == NULL"
-            )));
-        }
-        let pri = ctx.mem.read_u8(node + LN_PRI) as i8;
-        let Some(level) = level_for_priority(pri) else {
-            return Err(cause_error(format!(
-                "Cause({node:#010x}): ln_Pri {pri} is outside the -32..=+32 range software \
-                 interrupts allow (real exec would index past its five SoftIntList queues)"
-            )));
-        };
-        ctx.mem.write_u8(node.wrapping_add(LN_TYPE), NT_SOFTINT);
-        let mut st = state.borrow_mut();
-        st.queues[level].push_back(node);
-        if st.saved.is_some() {
-            // Called from inside a handler: the running drain picks it up.
-            return Ok(());
-        }
-        st.saved = Some((
-            ctx.cpu.address_register(AddressRegister(5)),
-            ctx.cpu.address_register(AddressRegister(6)),
-        ));
-        drop(st);
-        drain_step(ctx, state.clone())
+        ctx.tasks
+            .softints
+            .queue(ctx.mem, node)
+            .map_err(|e| cause_error(format!("Cause({node:#010x}): {e}")))?;
+        // Called from inside a handler, the running drain picks it up.
+        run_pending_softints(ctx)
     });
 }
 
@@ -465,6 +620,239 @@ mod tests {
             .step_by(12)
             .map(|a| (m.read_u32(a), m.read_u32(a + 4), m.read_u32(a + 8)))
             .collect()
+    }
+
+    const PORT: u32 = 0x1_3000;
+    const MSG: u32 = 0x1_3100;
+    const RES_LOG_AT_RETURN: u32 = 0x1_001C;
+
+    /// A `PA_SOFTINT` port at [`PORT`] whose `mp_SoftInt` is `node(0)`,
+    /// and a message at [`MSG`] whose reply port is it.
+    fn init_softint_port(mem: &mut FlatMemory) {
+        mem.write_u8(PORT + 14, crate::execlist::PA_SOFTINT); // mp_Flags
+        mem.write_u32(PORT + 16, node(0)); // mp_SoftInt
+        let list = PORT + 20;
+        mem.write_u32(list, list + 4); // lh_Head
+        mem.write_u32(list + 4, 0); // lh_Tail
+        mem.write_u32(list + 8, list); // lh_TailPred
+        mem.write_u32(MSG + 14, PORT); // mn_ReplyPort
+    }
+
+    /// Sends [`MSG`] to [`PORT`] with `PutMsg` (or replies it there with
+    /// `ReplyMsg`), then records how far the handler log had got when
+    /// the call returned, and A5/A6.
+    fn send_program(reply: bool) -> Vec<u16> {
+        let mut w = vec![
+            0x2C7C,
+            hi(EXEC_LIBRARY_BASE),
+            lo(EXEC_LIBRARY_BASE), // movea.l #exec,a6
+            0x2A7C,
+            hi(A5_SENTINEL),
+            lo(A5_SENTINEL), // movea.l #sentinel,a5
+            0x207C,
+            hi(PORT),
+            lo(PORT), // movea.l #PORT,a0
+            0x227C,
+            hi(MSG),
+            lo(MSG), // movea.l #MSG,a1
+            0x4EAE,
+            if reply {
+                (-378i16) as u16
+            } else {
+                (-366i16) as u16
+            }, // ReplyMsg/PutMsg
+        ];
+        w.extend([
+            0x23F9,
+            hi(LOG_PTR),
+            lo(LOG_PTR),
+            hi(RES_LOG_AT_RETURN),
+            lo(RES_LOG_AT_RETURN), // move.l LOG_PTR,RES_LOG_AT_RETURN
+            0x23CD,
+            hi(RES_A5),
+            lo(RES_A5),
+            0x23CE,
+            hi(RES_A6),
+            lo(RES_A6),
+            0x7000, // moveq #0,d0
+            RTS,
+        ]);
+        w
+    }
+
+    #[test]
+    fn a_message_to_a_pa_softint_port_causes_its_interrupt_before_the_call_returns() {
+        for reply in [false, true] {
+            let (r, rt) = run(&send_program(reply), |m| {
+                init_node(m, 0, 0, H_LOG);
+                init_softint_port(m);
+            });
+            r.expect("run");
+            assert_eq!(
+                log_entries(&rt),
+                vec![(0, H_LOG, EXEC_LIBRARY_BASE)],
+                "reply={reply}"
+            );
+            let m = rt.memory();
+            assert_eq!(
+                m.read_u32(RES_LOG_AT_RETURN),
+                LOG + 12,
+                "ran before the return"
+            );
+            assert_eq!(m.read_u32(RES_A5), A5_SENTINEL, "caller's A5 restored");
+            assert_eq!(m.read_u32(RES_A6), EXEC_LIBRARY_BASE);
+            // The message is queued on the port all the same.
+            assert_eq!(m.read_u32(PORT + 20), MSG, "reply={reply}");
+        }
+    }
+
+    #[test]
+    fn disable_holds_a_cause_back_until_the_outermost_enable() {
+        // Disable; Disable; Cause(node 0); [log]; Enable; [log]; Enable.
+        let mut w = vec![
+            0x2C7C,
+            hi(EXEC_LIBRARY_BASE),
+            lo(EXEC_LIBRARY_BASE), // movea.l #exec,a6
+            0x4EAE,
+            (-120i16) as u16, // Disable
+            0x4EAE,
+            (-120i16) as u16, // Disable
+        ];
+        w.extend(cause_words(0));
+        w.extend([0x23F9, hi(LOG_PTR), lo(LOG_PTR), hi(RES_A5), lo(RES_A5)]);
+        w.extend([0x4EAE, (-126i16) as u16]); // Enable
+        w.extend([0x23F9, hi(LOG_PTR), lo(LOG_PTR), hi(RES_A6), lo(RES_A6)]);
+        w.extend([0x4EAE, (-126i16) as u16]); // Enable
+        w.extend([0x23F9, hi(LOG_PTR), lo(LOG_PTR), hi(RES_D2), lo(RES_D2)]);
+        w.extend([0x7000, RTS]);
+        let (r, rt) = run(&w, |m| init_node(m, 0, 0, H_LOG));
+        r.expect("run");
+        let m = rt.memory();
+        assert_eq!(m.read_u32(RES_A5), LOG, "not run inside Disable");
+        assert_eq!(m.read_u32(RES_A6), LOG, "not run at the inner Enable");
+        assert_eq!(
+            m.read_u32(RES_D2),
+            LOG + 12,
+            "run as the outer Enable returns"
+        );
+    }
+
+    #[test]
+    fn an_interrupt_run_after_a_call_leaves_the_callers_registers_alone() {
+        // The handler clobbers D0/D1/A0/A1/A5/A6; PutMsg's caller must
+        // still see what it passed in, as real interrupts are invisible.
+        let mut w = send_program(false);
+        let tail = w.split_off(w.len() - 2); // moveq #0,d0; rts
+        w.extend([0x23C8, hi(RES_D2), lo(RES_D2)]); // move.l a0,RES_D2
+        w.extend([0x23C9, hi(LOG_PTR + 0x40), lo(LOG_PTR + 0x40)]); // move.l a1,...
+        w.extend(tail);
+        let (r, rt) = run(&w, |m| {
+            load(
+                m,
+                H_CLOBBER,
+                &[
+                    0x7055, // moveq #$55,d0
+                    0x7266, // moveq #$66,d1
+                    0x91C8, // suba.l a0,a0
+                    0x93C9, // suba.l a1,a1
+                    0x9BCD, // suba.l a5,a5
+                    0x9DCE, // suba.l a6,a6
+                    RTS,
+                ],
+            );
+            init_node(m, 0, 0, H_CLOBBER);
+            init_softint_port(m);
+        });
+        r.expect("run");
+        let m = rt.memory();
+        assert_eq!(m.read_u32(RES_D2), PORT, "A0");
+        assert_eq!(m.read_u32(LOG_PTR + 0x40), MSG, "A1");
+        assert_eq!(m.read_u32(RES_A5), A5_SENTINEL);
+        assert_eq!(m.read_u32(RES_A6), EXEC_LIBRARY_BASE);
+    }
+
+    #[test]
+    fn a_timer_reply_to_a_pa_softint_port_runs_its_handler_before_wait_blocks() {
+        // OpenDevice("timer.device"); SendIO(a 50 ms TR_ADDREQUEST whose
+        // reply port is PA_SOFTINT); Wait(0x10). The interrupt Signal()s
+        // the task with 0x10: the only thing that ever can. Without it
+        // run, Wait reports a deadlock.
+        const NAME: u32 = 0x1_3200;
+        const IOREQ: u32 = 0x1_3300;
+        const H_SIGNAL: u32 = 0x1_1300;
+        let w = vec![
+            0x2C7C,
+            hi(EXEC_LIBRARY_BASE),
+            lo(EXEC_LIBRARY_BASE), // movea.l #exec,a6
+            0x207C,
+            hi(NAME),
+            lo(NAME), // movea.l #NAME,a0
+            0x7000,   // moveq #0,d0
+            0x227C,
+            hi(IOREQ),
+            lo(IOREQ), // movea.l #IOREQ,a1
+            0x7200,    // moveq #0,d1
+            0x4EAE,
+            (-444i16) as u16, // OpenDevice
+            0x227C,
+            hi(IOREQ),
+            lo(IOREQ), // movea.l #IOREQ,a1
+            0x4EAE,
+            (-462i16) as u16, // SendIO
+            0x7010,           // moveq #$10,d0
+            0x4EAE,
+            (-318i16) as u16, // Wait
+            0x23C0,
+            hi(RES_D2),
+            lo(RES_D2), // move.l d0,RES_D2
+            0x7000,
+            RTS,
+        ];
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load(&mut mem, entry, &w);
+        crate::guestmem::write_c_string(&mut mem, NAME, b"timer.device");
+        load(
+            &mut mem,
+            H_SIGNAL,
+            &[0x7010, 0x4EAE, (-324i16) as u16, RTS], // Signal(is_Data, $10)
+        );
+        mem.write_u32(LOG_PTR, LOG);
+        init_node(&mut mem, 0, 0, H_SIGNAL);
+        init_softint_port(&mut mem);
+        mem.write_u16(IOREQ + 28, 9); // io_Command = TR_ADDREQUEST
+        mem.write_u32(IOREQ + 14, PORT); // mn_ReplyPort
+        mem.write_u32(IOREQ + 32, 0); // tv_secs
+        mem.write_u32(IOREQ + 36, 50_000); // tv_micro
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x400,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        let task = rt.current_task();
+        rt.memory_mut().write_u32(node(0) + IS_DATA, task);
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("the interrupt wakes Wait");
+        assert_eq!(rt.memory().read_u32(RES_D2), 0x10, "Wait's result");
+        assert_eq!(rt.memory().read_u32(PORT + 20), IOREQ, "reply queued");
+    }
+
+    #[test]
+    fn a_pa_softint_port_with_a_bad_interrupt_fails_loudly() {
+        let (r, _) = run(&send_program(false), |m| {
+            init_node(m, 0, 0, 0); // is_Code == NULL
+            init_softint_port(m);
+        });
+        let err = r.expect_err("a NULL is_Code can't be run").to_string();
+        assert!(
+            err.contains("PA_SOFTINT port") && err.contains("is_Code == NULL"),
+            "{err}"
+        );
     }
 
     #[test]

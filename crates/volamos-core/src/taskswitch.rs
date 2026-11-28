@@ -189,6 +189,9 @@ struct TaskRecord {
     /// running -- see [`TaskScheduler::forbid_nest`]. Restored by
     /// [`TaskScheduler::commit`] when it runs again.
     forbid_nest: u32,
+    /// Its `Disable()` nest count, saved and restored the same way --
+    /// see [`crate::execint::SoftInts::disabled`].
+    disable_nest: u32,
 }
 
 /// A task is blocked and no other task can be woken to replace it --
@@ -297,6 +300,8 @@ pub struct TaskScheduler {
     /// outgoing task's `tc_Switch` hook (issue #237) still runs as that
     /// task, and must see *its* count, not the incoming task's.
     incoming_forbid_nest: u32,
+    /// The same for [`TaskRecord::disable_nest`].
+    incoming_disable_nest: u32,
     /// `(task, semaphore)` pairs `ReleaseSemaphore` has handed a
     /// semaphore to while the task was still asleep in its
     /// `Obtain*` call -- see [`Self::grant_semaphore`]. Needed because
@@ -304,6 +309,9 @@ pub struct TaskScheduler {
     /// [`TaskState::BlockedOnSemaphore`]) and must be able to tell
     /// "I was handed it" from "this is a fresh, contended obtain".
     semaphore_grants: std::collections::BTreeSet<(u32, u32)>,
+    /// Software interrupts queued by `Cause` or a `PA_SOFTINT` port and
+    /// not yet run (issue #463): see [`crate::execint::SoftInts`].
+    pub(crate) softints: crate::execint::SoftInts,
 }
 
 impl TaskScheduler {
@@ -322,7 +330,9 @@ impl TaskScheduler {
             ready_seq: 0,
             forbid_nest: 0,
             incoming_forbid_nest: 0,
+            incoming_disable_nest: 0,
             semaphore_grants: std::collections::BTreeSet::new(),
+            softints: crate::execint::SoftInts::default(),
         }
     }
 
@@ -464,6 +474,7 @@ impl TaskScheduler {
     pub fn commit(&mut self, next: u32) {
         self.current = next;
         self.forbid_nest = self.incoming_forbid_nest;
+        self.softints.disabled = self.incoming_disable_nest;
         // Whatever reschedule the outgoing task had pending was just
         // answered by this very switch. Left set, it would carry that
         // task's `SetTaskPri` value over to whoever runs next and be
@@ -529,6 +540,7 @@ impl TaskScheduler {
                 sp_upper,
                 ready_since,
                 forbid_nest: 0,
+                disable_nest: 0,
             },
         );
     }
@@ -681,6 +693,7 @@ impl TaskScheduler {
                 // task runs with its own count -- and the count comes
                 // back when this task does, via `commit`.
                 forbid_nest: self.forbid_nest,
+                disable_nest: self.softints.disabled,
             },
         );
         let next_record = self
@@ -707,6 +720,7 @@ impl TaskScheduler {
     pub fn take_pending_restore(&mut self) -> Option<(u32, RegisterSnapshot, u32, u32)> {
         self.pending_restore.take().map(|(next, r)| {
             self.incoming_forbid_nest = r.forbid_nest;
+            self.incoming_disable_nest = r.disable_nest;
             (next, r.snapshot, r.sp_lower, r.sp_upper)
         })
     }
@@ -873,6 +887,7 @@ impl TaskScheduler {
                 sp_upper,
                 ready_since,
                 forbid_nest: self.forbid_nest,
+                disable_nest: self.softints.disabled,
             },
         );
         let next_record = self
@@ -1192,6 +1207,41 @@ mod tests {
 
         assert!(!tasks.leave_forbid(), "first Permit: still one level in");
         assert!(tasks.leave_forbid(), "second Permit: now permitted");
+    }
+
+    #[test]
+    fn the_disable_nest_count_is_per_task_463() {
+        // Real exec keeps tc_IDNestCnt per task: a task that blocks
+        // inside Disable() mustn't hold back the next task's software
+        // interrupts, and gets its own count back when it resumes.
+        let main = 0x1000;
+        let other = 0x2000;
+        let mut mem = FlatMemory::new(0x4000);
+        let cpu = M68kCpu::new();
+        for task in [main, other] {
+            mem.write_u8(task + crate::execlist::LN_PRI, 0);
+        }
+        let mut tasks = TaskScheduler::new(main);
+        tasks.spawn_ready(other, zero_snapshot(), 0, 0x1000);
+
+        tasks.softints.disable();
+        tasks
+            .block_current_on_signal(&cpu, &mem, 0, 1)
+            .expect("`other` is ready");
+        switch_now(&mut tasks);
+        assert_eq!(tasks.softints.disabled, 0, "`other` is not disabled");
+
+        tasks.softints.disable();
+        tasks.softints.disable();
+        tasks.wake_if_signal_matches(main, 1);
+        assert!(tasks.yield_to_ready(&cpu, &mem));
+        switch_now(&mut tasks);
+        assert_eq!(tasks.softints.disabled, 1, "`main`'s own count is back");
+        tasks
+            .block_current_on_signal(&cpu, &mem, 0, 1)
+            .expect("`other` is ready");
+        switch_now(&mut tasks);
+        assert_eq!(tasks.softints.disabled, 2, "and `other`'s");
     }
 
     #[test]

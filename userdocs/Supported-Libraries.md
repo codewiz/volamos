@@ -293,7 +293,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `Insert`/`Enqueue`/`FindName`, plus message ports
   (`CreateMsgPort`/`DeleteMsgPort`/`PutMsg`/`GetMsg`/`ReplyMsg`/
   `WaitPort`). `CreateMsgPort` reserves a real signal bit; `PutMsg` and
-  `ReplyMsg` signal the port's task with it, and `WaitPort` on an empty
+  `ReplyMsg` signal the port's task with it (or, on a `PA_SOFTINT`
+  port, `Cause` its `mp_SoftInt` interrupt), and `WaitPort` on an empty
   port blocks and switches to another task (a deadlock, with nothing
   else runnable and no pending timer request, fails loudly instead of
   hanging), so tasks started with `CreateNewProc` can pass messages.
@@ -367,8 +368,11 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
 - Software interrupts: `Cause` runs the node's handler for real
   (priority-ordered across exec's five levels, `NT_SOFTINT` guard
   against double-queuing, out-of-range `ln_Pri` rejected, nested `Cause` from a handler queued and run
-  afterwards) before returning; `Disable` is not honoured as a
-  deferral. `SetIntVector`/`AddIntServer`/`RemIntServer` are
+  afterwards) before returning, under `Forbid` too; inside `Disable` it
+  waits for the outermost `Enable`, as on Kickstart 3.1. A message put
+  or replied to a `PA_SOFTINT` port, by the program or by volamos (a
+  timer request completing), runs the port's interrupt the same way
+  before the call returns. `SetIntVector`/`AddIntServer`/`RemIntServer` are
   deliberate loud stubs for every `INTB_*` except `INTB_VERTB`: the
   run stops with a message naming the one requested, since this
   runtime never delivers hardware interrupts. `INTB_VERTB` is the one
