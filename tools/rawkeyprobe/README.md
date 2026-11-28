@@ -47,6 +47,6 @@ Some chain shapes hang real Kickstart 3.1, a key event followed by an
 that don't.
 
 `crates/volamos-core/tests/data/console-rawkeyconvert-ks31.txt` is this
-program's output on Kickstart 3.1 (40.63, A600, 68000). volamos's keymap
-table was generated from it, and a unit test checks the table against every
-row.
+program's output on Kickstart 3.1 (40.63, A600, 68000). A unit test checks
+`RawKeyConvert` against every row; `tools/keymapprobe/` covers the same
+ground and more, through `keymap.library`.

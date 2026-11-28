@@ -24,6 +24,7 @@ pub mod exec;
 pub mod graphics;
 pub mod icon;
 pub mod intuition;
+pub mod keymap;
 pub mod locale;
 pub mod mathffp;
 pub mod mathieeedoubbas;

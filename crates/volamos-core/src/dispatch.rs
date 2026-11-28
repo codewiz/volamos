@@ -204,6 +204,10 @@ const STANDARD_WORKBENCH_LIBRARIES: &[&str] = &[
     // base (ICON_LIBRARY_BASE) with the calls crate::icon can answer
     // truthfully; the rest still fail loudly by name.
     "icon.library",
+    // ROM-resident on every 3.x Kickstart, and on no LIBS: (issue #462):
+    // a real base (KEYMAP_LIBRARY_BASE) whose four calls are all
+    // implemented, over real struct KeyMaps -- see crate::keymap.
+    "keymap.library",
 ];
 
 /// The `Vfs` volume name a `--libs-dir` override directory is mounted
@@ -553,6 +557,12 @@ pub const ICON_LIBRARY_BASE: u32 = 0x31B0;
 /// `NT_DEVICE`, like [`TIMER_DEVICE_BASE`]'s. See [`crate::console`]'s
 /// module docs (issue #425).
 pub const CONSOLE_DEVICE_BASE: u32 = 0x33B0;
+
+/// Real `keymap.library` base address -- the `0x3404`..`0x3604` chunk
+/// past [`CONSOLE_DEVICE_BASE`]'s, at the usual `0x1AC` into it. Deepest
+/// LVO is `MapANSI` at `-48`. See [`crate::keymap`]'s module docs (issue
+/// #462).
+pub const KEYMAP_LIBRARY_BASE: u32 = 0x35B0;
 
 /// `exec/nodes.h`'s `NT_DEVICE` -- [`TIMER_DEVICE_BASE`]'s node type
 /// (a device's base is `struct Device`, a `struct Library` whose
@@ -3155,7 +3165,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         // format (a missing icon, tool-type parsing, BumpRevision) --
         // see crate::icon's module docs for what still fails loudly.
         crate::icon::register_icon_handlers(&mut table, &mut mem);
-        crate::console::register_console_handlers(&mut table, &mut mem);
+        // keymap.library first: console.device's RawKeyConvert shares its
+        // default-keymap state.
+        let keymap = crate::keymap::register_keymap_handlers(&mut table, &mut mem);
+        crate::console::register_console_handlers(&mut table, &mut mem, keymap);
 
         // exec.library list/node primitives and single-threaded message
         // ports (Phase 3 stage 4): AddHead/AddTail/Remove/RemHead/
@@ -3225,6 +3238,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         write_library_node(&mut mem, LOCALE_LIBRARY_BASE);
         write_library_node(&mut mem, INTUITION_LIBRARY_BASE);
         write_library_node(&mut mem, ICON_LIBRARY_BASE);
+        write_library_node(&mut mem, KEYMAP_LIBRARY_BASE);
         // A device's node type is NT_DEVICE, not write_library_node's
         // NT_LIBRARY -- see TIMER_DEVICE_BASE's doc.
         for device in [TIMER_DEVICE_BASE, CONSOLE_DEVICE_BASE] {
@@ -3325,6 +3339,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         registry.register_real("graphics.library", GRAPHICS_LIBRARY_BASE);
         registry.register_real("expansion.library", EXPANSION_LIBRARY_BASE);
         registry.register_real("icon.library", ICON_LIBRARY_BASE);
+        registry.register_real("keymap.library", KEYMAP_LIBRARY_BASE);
 
         // Exit sentinel: any A-line word works (we never decode it; the
         // exit path is short-circuited on address, not opcode), but using

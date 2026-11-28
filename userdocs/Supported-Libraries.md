@@ -557,35 +557,71 @@ Only the library unit: `OpenDevice("console.device", -1, ...)`
 fail to open with `IOERR_OPENFAIL`: there is no display to put a console
 in.
 
-`RawKeyConvert` converts one key event with the default (usa) keymap.
-Its output was checked against real Kickstart 3.1 for every raw key
-under no qualifier, each Shift, Caps Lock, Ctrl, each Alt, each Amiga
-key, the numeric-pad qualifier, key repeat, and some combinations of
-these:
-
-- Function, cursor and Help keys give their `CSI` sequences.
-- Caps Lock only affects letters.
-- A key that doesn't repeat gives nothing with `IEQUALIFIER_REPEAT`.
-- Dead keys work: Alt+`F`/`G`/`H`/`J`/`K` give nothing themselves, and
-  if the event's `ie_Prev1DownCode`/`ie_Prev1DownQual` name one, the
-  next vowel, `y`, `n` or space comes out accented in Latin-1, with or
-  without Shift.
-- A key-up event, an `ie_Code` above `$FF`, or an event that isn't
-  `IECLASS_RAWKEY` gives 0 bytes.
-- If the result won't fit in the buffer, it returns -1 and writes
-  nothing.
+`RawKeyConvert` converts one key event exactly as
+[`keymap.library`'s `MapRawKey`](#keymaplibrary) does: on real
+Kickstart 3.1 the two give the same bytes for every event tried. A
+`NULL` keymap means the default (usa, or whatever `SetKeyMapDefault`
+installed); any other is read as a real `struct KeyMap`.
 
 These fail the run with an error naming the call, rather than return
 bytes volamos can't vouch for:
 
-- An event chain (`ie_NextEvent` set). Real Kickstart 3.1 handles
-  chains erratically, and hangs on some.
-- A keymap other than the default (`keyMap` not `NULL`).
-- A dead key followed by a key it changes, with any qualifier but
-  Shift.
-- Alt together with Ctrl or Caps Lock.
+- An event chain (`ie_NextEvent` set). `MapRawKey` ignores the chain,
+  but real Kickstart 3.1's `RawKeyConvert` handles chains erratically,
+  and hangs on some.
+- Anything `keymap.library` refuses (see below).
 - `CDInputHandler`, which feeds input to console windows, and `DoIO` or
   `SendIO` of any command on the unit -1 request.
+
+## keymap.library
+
+`OpenLibrary("keymap.library", ...)` returns a real base (the library
+is in ROM on every 3.x Kickstart), and all four of its calls work.
+Their behaviour was measured on real Kickstart 3.1 (`keymap.library`
+40.4): every raw key under 25 qualifier combinations, every dead key,
+and `MapANSI` of every byte.
+
+- `AskKeyMapDefault()` returns the default keymap as a real `struct
+  KeyMap` in guest memory, the built-in usa one, which a program can
+  read or copy. It stays for the rest of the run.
+- `SetKeyMapDefault(keyMap)` makes `keyMap` the one a `NULL` keymap
+  means, for `MapRawKey`, `MapANSI` and console.device's
+  `RawKeyConvert`.
+- `MapRawKey(event, buffer, length, keyMap)` converts one raw key
+  event to bytes:
+    - Function, cursor and Help keys give their `CSI` sequences.
+    - Caps Lock acts as Shift on letters only.
+    - A key that doesn't repeat gives nothing with `IEQUALIFIER_REPEAT`.
+    - Ctrl gives control codes the way Kickstart does, which isn't
+      quite the RKRM's rule: Ctrl+`2` is `$00` and Ctrl+`6` is `$1E`.
+    - Dead keys work: Alt+`F`/`G`/`H`/`J`/`K` give nothing themselves,
+      and if the event's `ie_Prev1DownCode`/`ie_Prev1DownQual` name one,
+      the next key it changes comes out accented in Latin-1, with any
+      qualifier.
+    - A key-up event, an `ie_Code` of `$78` or above, or an event that
+      isn't `IECLASS_RAWKEY` gives 0 bytes. The event chain is not
+      followed.
+    - If the result won't fit in `length` bytes, it returns -1 and
+      writes nothing.
+- `MapANSI(string, count, buffer, length, keyMap)` finds the raw
+  code/qualifier pairs that type `string`: the longest key string
+  first (`$9B A` is cursor up), a dead key and the key it changes for
+  an accented letter (`é` is Alt+`F`, then `E`), and otherwise the same
+  choice as Kickstart's (`$0D` is the Enter key, `*` the keypad's).
+  If the pairs won't fit in `length`, it returns -1, with the pairs of
+  the characters before it written.
+
+These fail the run with an error naming the call. The first three
+depend on the keymap, and the default one has none of them:
+
+- A key-up event for a key whose type has `KCF_DOWNUP`.
+- A key type with both `KCF_STRING` and `KCF_DEAD`.
+- `MapANSI` over a keymap with double dead keys (a third-party keymap
+  such as the German one). `MapRawKey` handles those, following the
+  RKRM.
+- `MapANSI` with a negative `count` or `length` (`-1` doesn't mean "up
+  to the `NUL`"), or a `string` running past the end of memory.
+- `SetKeyMapDefault(NULL)`.
 
 ## expansion.library
 

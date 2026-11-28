@@ -248,7 +248,7 @@ impl KeyMap {
     /// mapped.
     fn bytes(&self, host: &str, shift: bool) -> Option<&'static [u8]> {
         let &(code, amiga_shift) = self.keys.get(&(host_key(host)?, shift))?;
-        Some(crate::console::key_bytes(code, amiga_shift))
+        Some(crate::keymap::key_bytes(code, amiga_shift))
     }
 }
 
