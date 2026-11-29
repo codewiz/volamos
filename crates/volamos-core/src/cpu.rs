@@ -111,6 +111,33 @@ pub enum StopReason {
     /// `--timeout`'s watchdog). The CPU stopped between instructions, so
     /// [`Cpu::pc`] is the next one it would have run.
     LimitReached(LimitKind),
+    /// [`Cpu::run_watched`] reached one of the addresses it was given. The
+    /// instruction there has not executed.
+    WatchedPc {
+        /// The watched address, which is the current program counter.
+        pc: u32,
+    },
+    /// [`Cpu::run_watched`] retired as many instructions as its budget
+    /// allowed.
+    BudgetExhausted,
+}
+
+/// How a [`Cpu::run_watched`] call treats the address it starts at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchStart {
+    /// An address not yet reported to the caller: the entry point, or
+    /// where a stop other than [`StopReason::WatchedPc`] ended. Compared
+    /// against the watched addresses.
+    Fresh,
+    /// Execute the instruction unconditionally: after a
+    /// [`StopReason::WatchedPc`] at this address, so that the caller
+    /// makes progress, or to retry a trap.
+    Resume,
+    /// The caller handled the trap the previous call reported and set
+    /// the program counter to the resume address. The trapping
+    /// instruction has now retired: it is counted against the budget,
+    /// and the address is compared.
+    AfterTrap,
 }
 
 /// Which of [`RunLimits`]'s limits stopped [`Cpu::run`].
@@ -185,6 +212,32 @@ pub trait Cpu {
             }
         }
     }
+
+    /// Runs like [`Cpu::run`], with the two extra stops a debugger needs:
+    /// before the instruction at any address in `watch_pcs`
+    /// ([`StopReason::WatchedPc`]), and once `*budget` instructions have
+    /// retired ([`StopReason::BudgetExhausted`]).
+    ///
+    /// `*budget` is decremented by the number of instructions retired. An
+    /// instruction that traps is not counted when it traps. With a
+    /// `*budget` of 0 nothing runs; a watched start address is still
+    /// reported, unless `start` is [`WatchStart::Resume`].
+    ///
+    /// `start` selects how the start address is treated: see
+    /// [`WatchStart`].
+    ///
+    /// Guest behaviour must be identical to [`Cpu::run`], or the debugger
+    /// would hide the bugs it is used to find. An implementation must not
+    /// slow down `run`, the hot path of every ordinary run.
+    ///
+    /// [`RunLimits`] apply as they do to `run`.
+    fn run_watched(
+        &mut self,
+        mem: &mut Self::Memory,
+        watch_pcs: &[u32],
+        budget: &mut u64,
+        start: WatchStart,
+    ) -> StopReason;
 
     /// Reads a data register (D0-D7).
     fn data_register(&self, reg: DataRegister) -> u32;
