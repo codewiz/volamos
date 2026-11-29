@@ -123,10 +123,25 @@ fn volamos() -> Command {
     command
 }
 
+/// A connection to volamos at `addr`, set up for a test's small packets.
+fn connect(addr: &str) -> TcpStream {
+    let stream = TcpStream::connect(addr).expect("connect to volamos");
+    // Without this each exchange waits out the kernel's delayed
+    // acknowledgement.
+    stream.set_nodelay(true).unwrap();
+    // A reply that never comes fails the test instead of hanging it.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream
+}
+
 /// A volamos waiting on `--gdbserver`, and this test's connection to it.
 struct Session {
     child: Child,
     stderr: BufReader<ChildStderr>,
+    /// Where volamos listens.
+    addr: String,
     stream: TcpStream,
 }
 
@@ -153,23 +168,26 @@ impl Session {
         let mut stderr = BufReader::new(child.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
+        // "waiting for gdb on ADDR", or "listening on ADDR" for a program
+        // that starts without one.
+        let line = line.trim_end();
         let addr = line
-            .trim_end()
             .strip_prefix("volamos: gdbserver: waiting for gdb on ")
+            .or_else(|| line.strip_prefix("volamos: gdbserver: listening on "))
             .unwrap_or_else(|| panic!("unexpected first line on stderr: {line:?}"));
-        let stream = TcpStream::connect(addr).expect("connect to volamos");
-        // Small packets back and forth: without this each exchange waits
-        // out the kernel's delayed acknowledgement.
-        stream.set_nodelay(true).unwrap();
-        // A reply that never comes fails the test instead of hanging it.
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        let addr = addr.to_string();
         Session {
+            stream: connect(&addr),
             child,
             stderr,
-            stream,
+            addr,
         }
+    }
+
+    /// Connects again, to a volamos that goes on listening
+    /// (`--gdbserver-nowait`), in place of the connection this had.
+    fn reconnect(&mut self) {
+        self.stream = connect(&self.addr);
     }
 
     fn send(&mut self, packet: &str) {
@@ -771,6 +789,253 @@ fn an_address_before_the_port_names_the_interface() {
         .arg(&program)
         .output()
         .expect("run volamos");
+    assert_eq!(out.status.code(), Some(2), "a usage error");
+}
+
+const NOWAIT: [&str; 3] = ["--gdbserver", "0", "--gdbserver-nowait"];
+
+#[test]
+fn without_waiting_a_program_nobody_debugs_runs_to_its_end() {
+    let dir = TempDir::new("nowait-exit");
+    let program = dir.write("add", &hunk_file(&ADD_PROGRAM, 0, 0));
+
+    let out = volamos()
+        .args(NOWAIT)
+        .arg(&program)
+        .output()
+        .expect("run volamos");
+
+    assert_eq!(out.status.code(), Some(7));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("volamos: gdbserver: listening on 127.0.0.1:"),
+        "{stderr:?}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+}
+
+#[test]
+fn without_waiting_gdb_comes_and_goes_while_the_program_runs() {
+    let dir = TempDir::new("nowait-attach");
+    let program = dir.write("count", &hunk_file(&COUNT_PROGRAM, 0, 0));
+    let mut gdb = Session::start_with(&NOWAIT, &program, &[]);
+
+    // The connection stops the program, and it is an ordinary session
+    // from there: a step runs one instruction.
+    assert_eq!(stop_signal(&gdb.request("?")), SIGTRAP);
+    let first = gdb.register(REG_D0);
+    let pc = gdb.register(REG_PC);
+    assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+    let stepped = gdb.register(REG_PC);
+    assert_ne!(stepped, pc);
+
+    // One gdb at a time: a second one is refused after the grace period
+    // for a session that is ending (1 s), and the session continues.
+    // Only a lower bound is checked, with a margin below the grace
+    // period: a loaded machine makes the refusal later, never earlier.
+    let mut second = connect(&gdb.addr);
+    second.write_all(b"+").unwrap();
+    let asked = std::time::Instant::now();
+    assert!(matches!(second.read(&mut [0]), Ok(0) | Err(_)));
+    assert!(asked.elapsed() >= Duration::from_millis(500));
+    assert_eq!(gdb.register(REG_PC), stepped);
+
+    // Detached, the program runs on, and volamos goes on listening.
+    assert_eq!(gdb.request("D"), "OK");
+
+    // Something that connects and leaves without a word (a port scan, a
+    // gdb that gave up) does not end the run.
+    drop(TcpStream::connect(&gdb.addr).expect("connect to volamos"));
+
+    // gdb again: the same program, further on.
+    gdb.reconnect();
+    assert_eq!(stop_signal(&gdb.request("?")), SIGTRAP);
+    let second = gdb.register(REG_D0);
+    assert!(second >= first, "{first} then {second}");
+
+    gdb.send("k");
+    let (code, _, stderr) = gdb.finish();
+    assert_eq!(code, Some(98));
+    assert_eq!(stderr, "volamos: --gdbserver: killed by the debugger\n");
+}
+
+#[test]
+fn without_waiting_gdb_attaches_to_a_program_that_sleeps_in_library_calls() {
+    // Three instructions per fifth of a second: the program stops for
+    // gdb when its Delay returns, not when the CPU next counts enough
+    // instructions to look, which would be hours away.
+    let dir = TempDir::new("nowait-sleep");
+    let program = dir.write("sleep", &hunk_file(&SLEEP_PROGRAM, 0, 0));
+    let mut gdb = Session::start_with(&NOWAIT, &program, &[]);
+
+    assert_eq!(stop_signal(&gdb.request("?")), SIGTRAP);
+
+    gdb.send("k");
+    assert_eq!(gdb.finish().0, Some(98));
+}
+
+#[test]
+fn without_waiting_a_packet_gdb_resent_before_the_program_stopped_is_answered_once() {
+    // gdb resends a packet it has no `+` for, while the program is still
+    // in a library call. Only one copy is answered, so the next reply is
+    // the one for gdb's next request.
+    let dir = TempDir::new("nowait-resent");
+    let program = dir.write("sleep", &hunk_file(&SLEEP_PROGRAM, 0, 0));
+    let mut gdb = Session::start_with(&NOWAIT, &program, &[]);
+    gdb.send("?");
+    gdb.send("?");
+
+    assert_eq!(stop_signal(&gdb.receive()), SIGTRAP);
+    let offsets = gdb.request("qOffsets");
+    assert!(
+        offsets.starts_with("Text="),
+        "reply to qOffsets: {offsets:?}"
+    );
+
+    gdb.send("k");
+    assert_eq!(gdb.finish().0, Some(98));
+}
+
+#[test]
+fn without_waiting_the_program_does_not_stop_for_a_gdb_that_has_gone() {
+    // gdb gives up on a program that is blocked in a library call for
+    // longer than its timeout, and closes a connection it has already
+    // sent on. The program then has nobody to stop for.
+    let dir = TempDir::new("nowait-gone");
+    let program = dir.write("sleep", &hunk_file(&SLEEP_PROGRAM, 0, 0));
+    let mut gdb = Session::start_with(&NOWAIT, &program, &[]);
+    gdb.stream.write_all(b"+").unwrap();
+    gdb.stream.shutdown(std::net::Shutdown::Both).unwrap();
+
+    // A gdb that stays is served, and no session was started for the
+    // other one: it would have ended with an error on stderr.
+    gdb.reconnect();
+    assert_eq!(stop_signal(&gdb.request("?")), SIGTRAP);
+    gdb.send("k");
+    let (code, _, stderr) = gdb.finish();
+    assert_eq!(code, Some(98));
+    assert_eq!(stderr, "volamos: --gdbserver: killed by the debugger\n");
+}
+
+#[test]
+fn without_waiting_a_connection_that_says_nothing_is_closed_and_the_program_runs_on() {
+    let dir = TempDir::new("nowait-silent");
+    let program = dir.write("count", &hunk_file(&COUNT_PROGRAM, 0, 0));
+    // The connection `start_with` makes, with nothing sent on it.
+    let mut gdb = Session::start_with(&NOWAIT, &program, &[]);
+
+    // volamos closes it after waiting for gdb's first byte (2 s). Only
+    // a lower bound is checked: a loaded machine makes it later, never
+    // earlier.
+    let connected = std::time::Instant::now();
+    assert_eq!(gdb.stream.read(&mut [0]).expect("the end of the stream"), 0);
+    assert!(connected.elapsed() >= Duration::from_secs(1));
+
+    // A client of another protocol is closed too. The close can arrive
+    // as a reset, since its request was not read.
+    let mut http = connect(&gdb.addr);
+    http.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    assert!(matches!(http.read(&mut [0]), Ok(0) | Err(_)));
+
+    // gdb can still attach.
+    gdb.reconnect();
+    assert_eq!(stop_signal(&gdb.request("?")), SIGTRAP);
+    gdb.send("k");
+    let (code, _, _) = gdb.finish();
+    assert_eq!(code, Some(98));
+}
+
+#[test]
+fn without_waiting_the_instruction_limit_ends_the_run_instead_of_waiting_for_gdb() {
+    let dir = TempDir::new("nowait-limit");
+    let program = dir.write("loop", &hunk_file(&LOOP_PROGRAM, 0, 0));
+
+    let out = volamos()
+        .args(NOWAIT)
+        .args(["--max-instructions", "1000"])
+        .arg(&program)
+        .output()
+        .expect("run volamos");
+
+    assert_eq!(out.status.code(), Some(97));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("instruction limit reached"), "{stderr:?}");
+    assert!(!stderr.contains("waiting for gdb"), "{stderr:?}");
+}
+
+#[test]
+fn without_waiting_a_failed_run_waits_for_gdb_to_look_at_it() {
+    let dir = TempDir::new("nowait-fault");
+    let program = dir.write("illegal", &hunk_file(&ILLEGAL_PROGRAM, 0, 0));
+    let mut child = volamos()
+        .args(NOWAIT)
+        .arg(&program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run volamos");
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut lines = Vec::new();
+    for _ in 0..3 {
+        let mut line = String::new();
+        stderr.read_line(&mut line).unwrap();
+        lines.push(line);
+    }
+    assert!(lines[0].starts_with("volamos: gdbserver: listening on "));
+    assert!(
+        lines[1].starts_with("volamos: gdbserver: unexpected CPU stop at "),
+        "{lines:?}"
+    );
+    let addr = lines[2]
+        .trim_end()
+        .strip_prefix("volamos: gdbserver: waiting for gdb on ")
+        .unwrap_or_else(|| panic!("{lines:?}"));
+
+    // A stray connection that closes without sending anything is
+    // dropped by the listener: volamos keeps waiting for gdb.
+    drop(TcpStream::connect(addr).expect("connect to volamos"));
+
+    // A gdb whose connection is lost mid-session does not end the wait
+    // either.
+    let mut lost = Session {
+        stream: connect(addr),
+        addr: addr.to_string(),
+        child,
+        stderr,
+    };
+    assert_eq!(lost.register(REG_D0), 5);
+    lost.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    let mut line = String::new();
+    lost.stderr.read_line(&mut line).unwrap();
+    assert_eq!(line, lines[2]);
+    let mut gdb = lost;
+    gdb.reconnect();
+
+    // What is left of the run: the registers as the failure found them,
+    // at the instruction that failed.
+    assert_eq!(gdb.register(REG_D0), 5);
+    let illegal = gdb.register(REG_PC);
+    assert_eq!(gdb.request(&format!("m{illegal:x},2")), "4afc");
+
+    // It cannot go on.
+    assert_eq!(gdb.request("c"), "X0b");
+    let (code, _, rest) = gdb.finish();
+    assert_eq!(code, Some(98));
+    assert!(rest.contains("unexpected CPU stop"), "{rest:?}");
+}
+
+#[test]
+fn gdbserver_nowait_needs_gdbserver() {
+    let dir = TempDir::new("nowait-alone");
+    let program = dir.write("add", &hunk_file(&ADD_PROGRAM, 0, 0));
+
+    let out = volamos()
+        .arg("--gdbserver-nowait")
+        .arg(&program)
+        .output()
+        .expect("run volamos");
+
     assert_eq!(out.status.code(), Some(2), "a usage error");
 }
 

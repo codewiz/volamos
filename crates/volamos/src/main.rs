@@ -295,9 +295,11 @@ struct Options {
     /// `--shell`: run <program> as an AmigaDOS Shell (`L:Shell-Seg`).
     /// CLI-only, like `--workbench`.
     shell: bool,
-    /// `--gdbserver`: where to wait for gdb before running the program.
-    /// CLI-only: see [`gdbserver`].
+    /// `--gdbserver`: where to listen for gdb. CLI-only: see
+    /// [`gdbserver`].
     gdbserver: Option<std::net::SocketAddr>,
+    /// `--gdbserver-nowait`: start the program without waiting for gdb.
+    gdbserver_nowait: bool,
     volumes: Vec<(String, PathBuf)>,
     assigns: Vec<(String, Vec<String>)>,
     /// `--var`/`VAR`: local variables the initial process starts with,
@@ -1315,6 +1317,18 @@ struct Cli {
     )]
     gdbserver: Option<std::net::SocketAddr>,
 
+    /// With --gdbserver: start the program at once; gdb may attach later
+    #[arg(
+        long = "gdbserver-nowait",
+        action = ArgAction::SetTrue,
+        requires = "gdbserver",
+        help_heading = "Instrumentation",
+        long_help = "With --gdbserver, start the program without waiting for a debugger. gdb \
+                      may attach while it runs, which stops it. A run that fails waits for \
+                      gdb instead of exiting. Not settable from a config file."
+    )]
+    gdbserver_nowait: bool,
+
     /// Enable bsdsocket.library: real host network access for the guest
     #[arg(
         long = "net",
@@ -2243,6 +2257,7 @@ fn resolve(
         workbench: false,
         shell: false,
         gdbserver: None,
+        gdbserver_nowait: false,
         volumes: overrides.volumes,
         assigns: overrides.assigns,
         vars: overrides.vars,
@@ -3369,7 +3384,7 @@ fn run(opts: &Options) -> Result<i32, String> {
     // cut short by it.
     let (limits, watchdog) = run_limits(opts);
     runtime.set_run_limits(limits.clone());
-    let nested_limits = limits;
+    let nested_limits = limits.clone();
     runtime.set_system_runner(move |req| {
         run_nested_program(
             &req.resolved_program_host_path,
@@ -3418,15 +3433,29 @@ fn run(opts: &Options) -> Result<i32, String> {
             // The overlay path has no `LoadResult`: gdb then gets no
             // offsets, and its symbols keep the hunk file's own addresses.
             let program = loaded.as_ref().map(|load| (&hunk_file, load));
-            // gdb is to find the program at its own first instruction:
-            // the prologue that opens a CPU library runs before it is
-            // waited for.
+            let start = if opts.gdbserver_nowait {
+                gdbserver::Start::AtOnce
+            } else {
+                gdbserver::Start::WithGdb
+            };
+            // A gdb that is waited for is to find the program at its own
+            // first instruction: the prologue that opens a CPU library
+            // runs first.
             let prologue = cpu_library_name
                 .as_ref()
+                .filter(|_| start == gdbserver::Start::WithGdb)
                 .and_then(|_| gdbserver::run_to(&mut runtime, &mut out, &mut trace, program_start));
             match prologue {
                 Some(ended) => Ok(ended),
-                None => gdbserver::serve(&mut runtime, &mut out, &mut trace, listen, program),
+                None => gdbserver::serve(
+                    &mut runtime,
+                    &mut out,
+                    &mut trace,
+                    listen,
+                    start,
+                    &limits,
+                    program,
+                ),
             }
         }
         None => Ok(runtime.run(&mut out, Some(&mut trace))),
@@ -3974,6 +4003,7 @@ fn main() -> ExitCode {
     let shell = cli.shell;
     let gdbserver = cli.gdbserver;
     let timeout_on_command_line = cli.timeout.is_some();
+    let gdbserver_nowait = cli.gdbserver_nowait;
     let (
         cli_overrides,
         sanitize,
@@ -4041,6 +4071,7 @@ fn main() -> ExitCode {
     opts.shell = shell;
     opts.guest_args_os = guest_args_os;
     opts.gdbserver = gdbserver;
+    opts.gdbserver_nowait = gdbserver_nowait;
     // A TIMEOUT from a config file is meant for ordinary runs, and no
     // flag takes it back: it must not be what keeps a program from being
     // debugged. One given with this very command is refused, in `run`.

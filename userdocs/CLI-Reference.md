@@ -11,7 +11,8 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--max-instructions N] [--jit|--no-jit] [--clock-mhz N] [--sanitize]
         [--sanitize-uninit] [--sanitize-lowmem] [--sanitize-wild]
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
-        [--emu68-debug] [--stack-report] [--gdbserver [ADDR:]PORT] [--net] [--workbench] [--shell]
+        [--emu68-debug] [--stack-report] [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net]
+        [--workbench] [--shell]
         <program> [args...]
 ```
 
@@ -701,6 +702,10 @@ volamos: fixtures/looper: instruction limit reached (2000000 instructions), at 0
 $ echo $?
 97
 ```
+
+A program that sleeps in library calls between a few instructions (a
+`Delay()` loop) is stopped by `--timeout` as the call it is in returns,
+with the same report.
 
 A program blocked inside a library call that waits on the host, such
 as reading the console or waiting on a socket, isn't running
@@ -1898,6 +1903,59 @@ the time the program spends stopped in the debugger; a `TIMEOUT` from a
 config file is ignored instead, with a note on stderr.
 `--max-instructions` still applies, and stops in gdb as `SIGXCPU`
 before ending the run.
+
+## `--gdbserver-nowait`
+
+With [`--gdbserver`](#-gdbserver-addrport), starts the program
+immediately instead of waiting for gdb. volamos listens while the
+program runs, with [`--jit`](#-jit-no-jit) if enabled:
+
+```console
+$ volamos --gdbserver 2345 --gdbserver-nowait prog
+volamos: gdbserver: listening on 127.0.0.1:2345
+```
+
+- **Without gdb** the program runs to completion as usual. Polling for
+  a connection has the overhead of
+  [`--timeout`](#-timeout-seconds-max-instructions-n): about 5% under
+  `--no-jit`, negligible with the JIT.
+- **gdb can attach at any time**: `target remote :2345` stops the
+  program, and the session continues as with `--gdbserver` alone. A
+  program blocked inside a library call stops when the call returns,
+  and one inside a synchronous `System()` or `Execute()` when the child
+  program has exited.
+- **gdb can reattach.** After `detach`, or when the connection is lost,
+  the program continues and volamos keeps listening. Only one gdb at a
+  time: a second connection during a session is closed after a second.
+- **Other clients are rejected** without stopping the program: a
+  connection must start with a gdb packet within 2 seconds, or it is
+  closed.
+- **A failed run waits for gdb** instead of exiting. The error is
+  printed, then `volamos: gdbserver: waiting for gdb on ADDR`, and gdb
+  finds the program in the state of the failure:
+
+    ```console
+    $ m68k-amigaos-gdb crash
+    (gdb) target remote :2345
+    0xdeadbeee in ?? ()
+    (gdb) bt
+    #0  0xdeadbeee in ?? ()
+    #1  0x00003714 in call_handler (n=7) at crash.c:11
+    #2  0x00003726 in main () at crash.c:16
+    ```
+
+    gdb reports that stop as `SIGTRAP`, whatever the error was. The run
+    ends with the error and exit code 98 when gdb detaches, kills or
+    continues, or on Ctrl-C in volamos's own terminal. A lost
+    connection does not end it: volamos keeps waiting.
+
+A failed run does not exit on its own in this mode, so do not use it in
+an unattended test run without an external timeout. The exception is
+`--max-instructions`: reaching it ends the run with exit code 97, as
+without a debugger. [`--sanitize`](#-sanitize) violations do not stop
+the program: they are reported at exit.
+
+Off by default, and CLI-only. Cannot be combined with `--timeout`.
 
 ## `--workbench`
 
