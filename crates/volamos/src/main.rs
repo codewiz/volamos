@@ -89,6 +89,7 @@
 //! semantics.
 
 mod config;
+mod gdbserver;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -294,6 +295,9 @@ struct Options {
     /// `--shell`: run <program> as an AmigaDOS Shell (`L:Shell-Seg`).
     /// CLI-only, like `--workbench`.
     shell: bool,
+    /// `--gdbserver`: where to wait for gdb before running the program.
+    /// CLI-only: see [`gdbserver`].
+    gdbserver: Option<std::net::SocketAddr>,
     volumes: Vec<(String, PathBuf)>,
     assigns: Vec<(String, Vec<String>)>,
     /// `--var`/`VAR`: local variables the initial process starts with,
@@ -1297,6 +1301,20 @@ struct Cli {
     )]
     stack_report: bool,
 
+    /// Wait for gdb on this TCP port before running the program
+    #[arg(
+        long = "gdbserver",
+        value_name = "[ADDR:]PORT",
+        value_parser = gdbserver::parse_listen_address,
+        help_heading = "Instrumentation",
+        long_help = "Serve the GDB remote protocol on TCP [ADDR:]PORT and wait for a debugger \
+                      before the program's first instruction (`target remote :PORT` in \
+                      m68k-amigaos-gdb). ADDR defaults to 127.0.0.1; port 0 picks a free port. \
+                      Detach resumes the run; kill ends it. Runs the interpreter while \
+                      attached. Incompatible with --timeout. Not settable from a config file."
+    )]
+    gdbserver: Option<std::net::SocketAddr>,
+
     /// Enable bsdsocket.library: real host network access for the guest
     #[arg(
         long = "net",
@@ -2224,6 +2242,7 @@ fn resolve(
         guest_args,
         workbench: false,
         shell: false,
+        gdbserver: None,
         volumes: overrides.volumes,
         assigns: overrides.assigns,
         vars: overrides.vars,
@@ -3150,6 +3169,14 @@ fn run(opts: &Options) -> Result<i32, String> {
     check_clock_mhz_jit(opts.clock_mhz, opts.jit, opts.jit_source)?;
     check_clock_mhz_sanitize(opts.clock_mhz, opts.sanitize.enabled)?;
     check_mem_wait_clock_mhz(opts.mem_wait, opts.clock_mhz)?;
+    if opts.gdbserver.is_some() && opts.timeout.is_some() {
+        return Err(
+            "--gdbserver cannot be combined with --timeout: the time a program spends \
+             stopped in the debugger would count against it (--max-instructions still \
+             applies)"
+                .to_string(),
+        );
+    }
 
     let bytes = std::fs::read(&opts.program)
         .map_err(|e| format!("couldn't read '{}': {e}", opts.program))?;
@@ -3382,20 +3409,40 @@ fn run(opts: &Options) -> Result<i32, String> {
 
     // Everything that picks where the program starts has run by now, so the
     // prologue that opens the CPU library can jump to the right place.
+    let program_start = volamos_core::cpu::Cpu::pc(runtime.cpu());
     if let Some(name) = &cpu_library_name {
         runtime.prepare_cpu_library(name)?;
     }
-    let run_result = runtime.run(&mut out, Some(&mut trace));
+    let run_result = match opts.gdbserver {
+        Some(listen) => {
+            // The overlay path has no `LoadResult`: gdb then gets no
+            // offsets, and its symbols keep the hunk file's own addresses.
+            let program = loaded.as_ref().map(|load| (&hunk_file, load));
+            // gdb is to find the program at its own first instruction:
+            // the prologue that opens a CPU library runs before it is
+            // waited for.
+            let prologue = cpu_library_name
+                .as_ref()
+                .and_then(|_| gdbserver::run_to(&mut runtime, &mut out, &mut trace, program_start));
+            match prologue {
+                Some(ended) => Ok(ended),
+                None => gdbserver::serve(&mut runtime, &mut out, &mut trace, listen, program),
+            }
+        }
+        None => Ok(runtime.run(&mut out, Some(&mut trace))),
+    };
     drop(watchdog);
     let mut limit_reached = false;
     let result = match run_result {
+        // The debugger's own failure, already worded.
+        Err(gdbserver_error) => Err(gdbserver_error),
         // --timeout/--max-instructions (issue #453): reported here, with
         // the guest's location, and exits 97 rather than 98.
-        Err(volamos_core::dispatch::RuntimeError::LimitReached {
+        Ok(Err(volamos_core::dispatch::RuntimeError::LimitReached {
             kind,
             pc,
             instructions,
-        }) => {
+        })) => {
             let what = match kind {
                 volamos_core::cpu::LimitKind::Instructions => {
                     "instruction limit reached".to_string()
@@ -3416,7 +3463,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             limit_reached = true;
             Ok(LIMIT_EXIT_CODE)
         }
-        other => other.map_err(|e| format!("{}: {e}", opts.program)),
+        Ok(other) => other.map_err(|e| format!("{}: {e}", opts.program)),
     };
     let exempted = runtime.exempt_cpu_library_from_sanitizer();
     if exempted > 0 {
@@ -3925,6 +3972,8 @@ fn main() -> ExitCode {
     cli.guest_args = guest_args;
     let workbench = cli.workbench;
     let shell = cli.shell;
+    let gdbserver = cli.gdbserver;
+    let timeout_on_command_line = cli.timeout.is_some();
     let (
         cli_overrides,
         sanitize,
@@ -3991,6 +4040,13 @@ fn main() -> ExitCode {
     opts.workbench = workbench;
     opts.shell = shell;
     opts.guest_args_os = guest_args_os;
+    opts.gdbserver = gdbserver;
+    // A TIMEOUT from a config file is meant for ordinary runs, and no
+    // flag takes it back: it must not be what keeps a program from being
+    // debugged. One given with this very command is refused, in `run`.
+    if gdbserver.is_some() && !timeout_on_command_line && opts.timeout.take().is_some() {
+        eprintln!("volamos: gdbserver: ignoring the config file's TIMEOUT");
+    }
 
     // Cleanup happens here, once, after `run` (and every nested
     // System()/Execute() it spawned, all sharing this same
@@ -5075,6 +5131,7 @@ mod tests {
             "--volumes-dir",
             "--libs-dir",
             "--cpu-library",
+            "--gdbserver",
         ];
         expected.sort_unstable();
         assert_eq!(spellings, expected);

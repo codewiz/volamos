@@ -1,0 +1,812 @@
+//! End-to-end tests of `--gdbserver` against the real binary: each test
+//! starts volamos waiting for a debugger, then plays gdb's part over the
+//! socket, speaking the Remote Serial Protocol by hand.
+//!
+//! No gdb is needed, and none is used: what these tests pin down is what
+//! volamos answers, packet by packet, which a gdb session would only show
+//! indirectly. The guest programs are tiny hunk executables assembled by
+//! hand here (same approach as `exit_codes_e2e.rs`).
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, Command, Stdio};
+use std::time::Duration;
+
+/// `moveq #5,d0 ; moveq #2,d1 ; add.l d1,d0 ; rts` -- returns 7.
+const ADD_PROGRAM: [u16; 4] = [0x7005, 0x7202, 0xD081, 0x4E75];
+
+/// `bra.s *` -- never returns.
+const LOOP_PROGRAM: [u16; 1] = [0x60FE];
+
+/// `moveq #5,d0 ; dc.w $4AFC` -- runs into the 68000 `ILLEGAL` instruction.
+const ILLEGAL_PROGRAM: [u16; 2] = [0x7005, 0x4AFC];
+
+/// `addq.l #1,d0 ; bra.s *-2` -- counts in D0, forever.
+const COUNT_PROGRAM: [u16; 2] = [0x5280, 0x60FC];
+
+/// Sleeps in `dos.library`'s `Delay(10)`, a fifth of a second, forever:
+/// three instructions of its own between two calls.
+///
+/// ```text
+///         move.l  4.w,a6
+///         lea     dosname(pc),a1
+///         moveq   #0,d0
+///         jsr     -552(a6)        ; OpenLibrary
+///         move.l  d0,a6
+/// loop:   moveq   #10,d1
+///         jsr     -198(a6)        ; Delay
+///         bra.s   loop
+/// dosname: dc.b   "dos.library",0
+/// ```
+const SLEEP_PROGRAM: [u16; 18] = [
+    0x2C78, 0x0004, 0x43FA, 0x0012, 0x7000, 0x4EAE, 0xFDD8, 0x2C40, 0x720A, 0x4EAE, 0xFF3A, 0x60F8,
+    0x646F, 0x732E, 0x6C69, 0x6272, 0x6172, 0x7900,
+];
+
+/// A hunk executable: a code hunk holding `code`, then, if not 0, a data
+/// hunk of `data_longs` zero longwords and a BSS hunk of `bss_longs`.
+fn hunk_file(code: &[u16], data_longs: u32, bss_longs: u32) -> Vec<u8> {
+    let mut code: Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
+    while !code.len().is_multiple_of(4) {
+        code.push(0);
+    }
+    let code_longs = (code.len() / 4) as u32;
+    let mut sizes = vec![code_longs];
+    sizes.extend(
+        [data_longs, bss_longs]
+            .into_iter()
+            .filter(|&longs| longs != 0),
+    );
+
+    let mut out = Vec::new();
+    let mut long = |v: u32| out.extend_from_slice(&v.to_be_bytes());
+    long(0x3F3); // HUNK_HEADER
+    long(0); // no resident libraries
+    long(sizes.len() as u32); // table size
+    long(0); // first
+    long(sizes.len() as u32 - 1); // last
+    for &size in &sizes {
+        long(size);
+    }
+    long(0x3E9); // HUNK_CODE
+    long(code_longs);
+    out.extend_from_slice(&code);
+    let mut long = |v: u32| out.extend_from_slice(&v.to_be_bytes());
+    long(0x3F2); // HUNK_END
+    if data_longs != 0 {
+        long(0x3EA); // HUNK_DATA
+        long(data_longs);
+        for _ in 0..data_longs {
+            long(0);
+        }
+        long(0x3F2);
+    }
+    if bss_longs != 0 {
+        long(0x3EB); // HUNK_BSS
+        long(bss_longs);
+        long(0x3F2);
+    }
+    out
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("volamos-gdbserver-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The volamos under test, with no home directory to find a `~/.volamos`
+/// in: what the person running the tests has configured (a `TIMEOUT`,
+/// say, which `--gdbserver` announces it ignores) is not part of them.
+fn volamos() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_volamos"));
+    command.env_remove("HOME");
+    command
+}
+
+/// A volamos waiting on `--gdbserver`, and this test's connection to it.
+struct Session {
+    child: Child,
+    stderr: BufReader<ChildStderr>,
+    stream: TcpStream,
+}
+
+impl Session {
+    /// Starts `program` under `--gdbserver 0` and connects to the port
+    /// volamos reports on stderr.
+    fn start(program: &Path) -> Self {
+        Self::start_with(&["--gdbserver", "0"], program, &[])
+    }
+
+    /// Starts `program` with volamos `flags`, which include `--gdbserver`,
+    /// and guest arguments `args`, and connects to the address volamos
+    /// reports on stderr.
+    fn start_with(flags: &[&str], program: &Path, args: &[&str]) -> Self {
+        let mut child = volamos()
+            .args(flags)
+            .arg(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run volamos");
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        stderr.read_line(&mut line).unwrap();
+        let addr = line
+            .trim_end()
+            .strip_prefix("volamos: gdbserver: waiting for gdb on ")
+            .unwrap_or_else(|| panic!("unexpected first line on stderr: {line:?}"));
+        let stream = TcpStream::connect(addr).expect("connect to volamos");
+        // Small packets back and forth: without this each exchange waits
+        // out the kernel's delayed acknowledgement.
+        stream.set_nodelay(true).unwrap();
+        // A reply that never comes fails the test instead of hanging it.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        Session {
+            child,
+            stderr,
+            stream,
+        }
+    }
+
+    fn send(&mut self, packet: &str) {
+        let sum = packet.bytes().fold(0u8, |sum, b| sum.wrapping_add(b));
+        write!(self.stream, "${packet}#{sum:02x}").unwrap();
+    }
+
+    fn byte(&mut self) -> u8 {
+        let mut byte = [0];
+        self.stream
+            .read_exact(&mut byte)
+            .expect("a byte from volamos");
+        byte[0]
+    }
+
+    /// Reads one packet, acknowledges it, and returns its text with the
+    /// protocol's run-length encoding undone.
+    fn receive(&mut self) -> String {
+        while self.byte() != b'$' {}
+        let mut text = Vec::new();
+        loop {
+            match self.byte() {
+                b'#' => break,
+                // `X*n`: X is followed by n - 29 more copies of itself.
+                b'*' => {
+                    let repeated = *text.last().expect("a byte to repeat");
+                    let count = self.byte() - 29;
+                    text.extend(std::iter::repeat_n(repeated, usize::from(count)));
+                }
+                byte => text.push(byte),
+            }
+        }
+        self.byte();
+        self.byte();
+        self.stream.write_all(b"+").unwrap();
+        String::from_utf8(text).unwrap()
+    }
+
+    fn request(&mut self, packet: &str) -> String {
+        self.send(packet);
+        self.receive()
+    }
+
+    /// What a `monitor` command prints: gdb sends its text in hex, and the
+    /// output comes back as `O` packets, in hex too, before the `OK`.
+    fn monitor(&mut self, command: &str) -> String {
+        let hex: String = command.bytes().map(|b| format!("{b:02x}")).collect();
+        self.send(&format!("qRcmd,{hex}"));
+        let mut output = Vec::new();
+        loop {
+            let reply = self.receive();
+            if reply == "OK" {
+                return String::from_utf8(output).unwrap();
+            }
+            let hex = reply
+                .strip_prefix('O')
+                .unwrap_or_else(|| panic!("monitor reply {reply:?}"));
+            for digits in hex.as_bytes().chunks(2) {
+                let digits = std::str::from_utf8(digits).unwrap();
+                output.push(u8::from_str_radix(digits, 16).unwrap());
+            }
+        }
+    }
+
+    /// Register `number`, read on its own with a `p` packet.
+    fn register(&mut self, number: u32) -> u32 {
+        let reply = self.request(&format!("p{number:x}"));
+        u32::from_str_radix(&reply, 16).unwrap_or_else(|_| panic!("register reply {reply:?}"))
+    }
+
+    /// Closes the connection and waits for volamos: its exit code, and
+    /// what it printed to stdout and to stderr after the first line.
+    fn finish(mut self) -> (Option<i32>, String, String) {
+        drop(self.stream);
+        let mut stderr = String::new();
+        self.stderr.read_to_string(&mut stderr).unwrap();
+        let mut stdout = String::new();
+        self.child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        let status = self.child.wait().unwrap();
+        (status.code(), stdout, stderr)
+    }
+}
+
+/// The signal number of a stop reply: `S05`, or `T05` followed by details
+/// once the client has said which ones it understands.
+fn stop_signal(reply: &str) -> u8 {
+    assert!(
+        reply.starts_with('S') || reply.starts_with('T'),
+        "not a stop reply: {reply:?}"
+    );
+    u8::from_str_radix(&reply[1..3], 16).unwrap()
+}
+
+const SIGINT: u8 = 2;
+const SIGTRAP: u8 = 5;
+const SIGABRT: u8 = 6;
+const SIGSEGV: u8 = 11;
+
+/// The `Text=`, `Data=` and `Bss=` values of a `qOffsets` reply.
+fn offsets(reply: &str) -> Vec<(String, u32)> {
+    reply
+        .split(';')
+        .map(|field| {
+            let (name, value) = field.split_once('=').expect("name=value");
+            (name.to_string(), u32::from_str_radix(value, 16).unwrap())
+        })
+        .collect()
+}
+
+const REG_D0: u32 = 0;
+const REG_D1: u32 = 1;
+const REG_A6: u32 = 14;
+const REG_A7: u32 = 15;
+const REG_PC: u32 = 17;
+
+#[test]
+fn gdb_finds_the_program_loaded_and_stopped_at_its_first_instruction() {
+    let dir = TempDir::new("attach");
+    let mut gdb = Session::start(&dir.write("add", &hunk_file(&ADD_PROGRAM, 0, 0)));
+
+    assert_eq!(stop_signal(&gdb.request("?")), SIGTRAP);
+
+    // gdb's m68k `g` packet: 18 integer registers of 8 hex digits, then
+    // 108 bytes of FPU registers, unavailable on the default 68000.
+    let registers = gdb.request("g");
+    assert_eq!(registers.len(), (18 * 4 + 108) * 2);
+    assert!(
+        registers[18 * 8..].bytes().all(|b| b == b'x'),
+        "{registers}"
+    );
+    let pc = u32::from_str_radix(&registers[17 * 8..18 * 8], 16).unwrap();
+    assert_eq!(gdb.register(REG_PC), pc);
+    assert_eq!(
+        gdb.register(REG_D0),
+        1,
+        "D0 is as AmigaDOS starts a program, the length of its argument line (a lone \
+         newline): the program's own moveq #5,d0 has not run"
+    );
+
+    // The first instruction is where the code hunk was loaded.
+    let offsets = offsets(&gdb.request("qOffsets"));
+    assert_eq!(offsets[0], ("Text".to_string(), pc));
+    assert_eq!(gdb.request(&format!("m{pc:x},4")), "70057202");
+
+    gdb.send("k");
+    let (code, _, stderr) = gdb.finish();
+    assert_eq!(code, Some(98));
+    assert_eq!(stderr, "volamos: --gdbserver: killed by the debugger\n");
+}
+
+#[test]
+fn gdb_runs_to_a_breakpoint_steps_changes_a_register_and_sees_the_exit() {
+    let dir = TempDir::new("step");
+    let mut gdb = Session::start(&dir.write("add", &hunk_file(&ADD_PROGRAM, 0, 0)));
+    // As gdb does on connecting: it is then told why the program stopped.
+    let features = gdb.request("qSupported:swbreak+");
+    assert!(features.contains("swbreak+"), "{features:?}");
+    let start = gdb.register(REG_PC);
+
+    assert_eq!(gdb.request(&format!("Z0,{:x},2", start + 4)), "OK");
+    let stop = gdb.request("c");
+    assert_eq!(stop_signal(&stop), SIGTRAP);
+    assert!(stop.contains("swbreak"), "{stop:?}");
+    assert_eq!(gdb.register(REG_PC), start + 4);
+    assert_eq!(
+        (gdb.register(REG_D0), gdb.register(REG_D1)),
+        (5, 2),
+        "both moveqs ran, the add under the breakpoint did not"
+    );
+    // The breakpoint is a comparison, not an opcode patched into the code.
+    assert_eq!(gdb.request(&format!("m{:x},2", start + 4)), "d081");
+
+    // Stepping from the breakpoint runs the instruction under it.
+    assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+    assert_eq!(gdb.register(REG_PC), start + 6);
+    assert_eq!(gdb.register(REG_D0), 7);
+
+    assert_eq!(gdb.request(&format!("z0,{:x},2", start + 4)), "OK");
+    assert_eq!(gdb.request("P0=0000002a"), "OK");
+    assert_eq!(
+        gdb.request("c"),
+        "W2a",
+        "the program returns the changed D0"
+    );
+
+    let (code, _, stderr) = gdb.finish();
+    assert_eq!(code, Some(42));
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn qoffsets_reports_how_far_each_hunk_moved_from_where_it_was_linked() {
+    // The loader packs the hunks one after the other, as the linker laid
+    // them out from address 0, so all three moved by the same distance:
+    // the address of the code hunk.
+    let dir = TempDir::new("offsets");
+    let mut gdb = Session::start(&dir.write("three", &hunk_file(&ADD_PROGRAM, 3, 5)));
+    let start = gdb.register(REG_PC);
+
+    let offsets = offsets(&gdb.request("qOffsets"));
+
+    assert_eq!(
+        offsets,
+        [
+            ("Text".to_string(), start),
+            ("Data".to_string(), start),
+            ("Bss".to_string(), start),
+        ]
+    );
+
+    assert_eq!(gdb.request("D"), "OK");
+    assert_eq!(gdb.finish().0, Some(7));
+}
+
+#[test]
+fn an_interrupt_stops_a_running_program() {
+    let dir = TempDir::new("interrupt");
+    let mut gdb = Session::start(&dir.write("loop", &hunk_file(&LOOP_PROGRAM, 0, 0)));
+    let start = gdb.register(REG_PC);
+
+    gdb.send("c");
+    std::thread::sleep(Duration::from_millis(100));
+    gdb.stream.write_all(&[0x03]).unwrap();
+
+    assert_eq!(stop_signal(&gdb.receive()), SIGINT);
+    assert_eq!(
+        gdb.register(REG_PC),
+        start,
+        "still in its one-instruction loop"
+    );
+
+    gdb.send("k");
+    assert_eq!(gdb.finish().0, Some(98));
+}
+
+#[test]
+fn a_runtime_error_stops_in_gdb_as_a_signal_and_still_ends_the_run() {
+    let dir = TempDir::new("fault");
+    let mut gdb = Session::start(&dir.write("illegal", &hunk_file(&ILLEGAL_PROGRAM, 0, 0)));
+    let start = gdb.register(REG_PC);
+
+    assert_eq!(stop_signal(&gdb.request("c")), SIGSEGV);
+    // The registers are those of the failure, and the program counter is
+    // at the instruction that failed, not past it.
+    assert_eq!(gdb.register(REG_PC), start + 2);
+    assert_eq!(gdb.register(REG_D0), 5);
+
+    // Continuing cannot go anywhere: the program is gone, with the signal.
+    assert_eq!(gdb.request("c"), "X0b");
+
+    let (code, _, stderr) = gdb.finish();
+    assert_eq!(code, Some(98));
+    assert!(
+        stderr.starts_with("volamos: gdbserver: unexpected CPU stop at "),
+        "the error is shown when it happens: {stderr:?}"
+    );
+    assert_eq!(
+        stderr.lines().count(),
+        2,
+        "and again as the reason the run ended: {stderr:?}"
+    );
+}
+
+#[test]
+fn a_library_call_that_fails_stops_in_gdb_on_the_calls_vector() {
+    // movea.l 4.w,a6; jsr -24(a6); rts: exec.library's fourth vector is
+    // reserved, and nothing services it.
+    let dir = TempDir::new("unknown-call");
+    let program = dir.write(
+        "call",
+        &hunk_file(&[0x2C78, 0x0004, 0x4EAE, 0xFFE8, 0x4E75], 0, 0),
+    );
+    let mut gdb = Session::start(&program);
+
+    assert_eq!(stop_signal(&gdb.request("c")), SIGABRT);
+
+    // Not two bytes on, in the middle of the next vector.
+    let exec = gdb.register(REG_A6);
+    assert_eq!(gdb.register(REG_PC), exec - 24);
+    gdb.send("k");
+    assert_eq!(gdb.finish().0, Some(98));
+}
+
+#[test]
+fn a_step_over_a_wild_jump_ends_where_it_went_and_gdb_can_put_the_program_back() {
+    // jmp $f00000; moveq #7,d0; rts
+    let dir = TempDir::new("wild-jump");
+    let program = dir.write(
+        "jump",
+        &hunk_file(&[0x4EF9, 0x00F0, 0x0000, 0x7007, 0x4E75], 0, 0),
+    );
+    let mut gdb = Session::start(&program);
+    let start = gdb.register(REG_PC);
+
+    assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+    assert_eq!(gdb.register(REG_PC), 0x00F0_0000);
+
+    // The run has not failed yet: with the program counter back in the
+    // program, it goes on to its end.
+    assert_eq!(gdb.request(&format!("P11={:08x}", start + 6)), "OK");
+    assert_eq!(gdb.request("c"), "W07");
+    assert_eq!(gdb.finish().0, Some(7));
+}
+
+#[test]
+fn registers_written_together_keep_each_modes_stack_pointer() {
+    // What gdb does for `set $ps = ...`: it writes back all the registers
+    // it read, with the status register changed. Its A7 is the stack
+    // pointer of the mode the CPU was in.
+    fn change_mode(gdb: &mut Session) {
+        let registers = gdb.request("g");
+        let status = u32::from_str_radix(&registers[16 * 8..17 * 8], 16).unwrap();
+        let written = format!(
+            "{}{:08x}{}",
+            &registers[..16 * 8],
+            status ^ 0x2000,
+            &registers[17 * 8..18 * 8]
+        );
+        assert_eq!(gdb.request(&format!("G{written}")), "OK");
+    }
+    let dir = TempDir::new("supervisor");
+    let mut gdb = Session::start(&dir.write("add", &hunk_file(&ADD_PROGRAM, 0, 0)));
+    let first = gdb.register(REG_A7);
+
+    // Into the other of user and supervisor mode, which gets a stack
+    // pointer of its own.
+    change_mode(&mut gdb);
+    let second = 0x0001_2340;
+    assert_eq!(gdb.request(&format!("Pf={second:08x}")), "OK");
+
+    // And back: the first mode's is as it was, and so is the second's.
+    change_mode(&mut gdb);
+    assert_eq!(gdb.register(REG_A7), first);
+    change_mode(&mut gdb);
+    assert_eq!(gdb.register(REG_A7), second);
+
+    gdb.send("k");
+    assert_eq!(gdb.finish().0, Some(98));
+}
+
+#[test]
+fn with_a_cpu_library_gdb_still_finds_the_program_at_its_first_instruction() {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    let library = format!("{fixtures}/testlib");
+    let mut gdb = Session::start_with(
+        &["--gdbserver", "0", "--cpu-library", &library],
+        Path::new(&format!("{fixtures}/hello")),
+        &[],
+    );
+
+    // The prologue that opens the library has run: the library is loaded,
+    // and the program has not started.
+    let offsets = offsets(&gdb.request("qOffsets"));
+    assert_eq!(offsets[0], ("Text".to_string(), gdb.register(REG_PC)));
+    let segments = gdb.monitor("segments");
+    assert!(segments.contains("testlib"), "{segments}");
+
+    // And a breakpoint on that first instruction stops, as without the
+    // library.
+    let entry = gdb.register(REG_PC);
+    assert_eq!(gdb.request(&format!("Z0,{entry:x},2")), "OK");
+    assert_eq!(stop_signal(&gdb.request("c")), SIGTRAP);
+    assert_eq!(gdb.register(REG_PC), entry);
+    assert_eq!(gdb.request(&format!("z0,{entry:x},2")), "OK");
+
+    assert_eq!(gdb.request("D"), "OK");
+    let (code, stdout, _) = gdb.finish();
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, "Hello from volamos\n");
+}
+
+#[test]
+fn a_timeout_from_a_config_file_does_not_keep_a_program_from_being_debugged() {
+    let dir = TempDir::new("config-timeout");
+    let program = dir.write("add", &hunk_file(&ADD_PROGRAM, 0, 0));
+    dir.write(".volamos", b"TIMEOUT=5\n");
+    let mut child = volamos()
+        .current_dir(&dir.0)
+        .args(["--gdbserver", "0"])
+        .arg(&program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run volamos");
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut lines = [String::new(), String::new()];
+    for line in &mut lines {
+        stderr.read_line(line).unwrap();
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert_eq!(
+        lines[0],
+        "volamos: gdbserver: ignoring the config file's TIMEOUT\n"
+    );
+    assert!(lines[1].contains("waiting for gdb on "), "{lines:?}");
+}
+
+#[test]
+fn detaching_lets_the_program_run_on_to_its_own_exit_code() {
+    let dir = TempDir::new("detach");
+    let mut gdb = Session::start(&dir.write("add", &hunk_file(&ADD_PROGRAM, 0, 0)));
+
+    assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+    assert_eq!(gdb.request("D"), "OK");
+
+    let (code, _, stderr) = gdb.finish();
+    assert_eq!(code, Some(7));
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn an_interrupt_stops_a_program_that_sleeps_in_library_calls() {
+    // Three instructions per fifth of a second: counting instructions
+    // alone, the stub would not look at the connection for hours.
+    let dir = TempDir::new("sleep");
+    let mut gdb = Session::start(&dir.write("sleep", &hunk_file(&SLEEP_PROGRAM, 0, 0)));
+    let start = gdb.register(REG_PC);
+
+    gdb.send("c");
+    std::thread::sleep(Duration::from_millis(300));
+    gdb.stream.write_all(&[0x03]).unwrap();
+
+    assert_eq!(stop_signal(&gdb.receive()), SIGINT);
+    let pc = gdb.register(REG_PC);
+    assert!(
+        (start + 16..=start + 22).contains(&pc),
+        "in its Delay loop, between two calls: {:#x}",
+        pc - start
+    );
+
+    gdb.send("k");
+    assert_eq!(gdb.finish().0, Some(98));
+}
+
+#[test]
+fn an_instruction_written_by_gdb_is_the_one_that_runs() {
+    let dir = TempDir::new("patch");
+    let mut gdb = Session::start(&dir.write("count", &hunk_file(&COUNT_PROGRAM, 0, 0)));
+    let start = gdb.register(REG_PC);
+
+    // Twice round the loop, so the instruction has run before it changes.
+    for _ in 0..4 {
+        assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+    }
+    let count = gdb.register(REG_D0);
+    assert_eq!(gdb.register(REG_PC), start);
+
+    // addq.l #1,d0 becomes addq.l #2,d0.
+    assert_eq!(gdb.request(&format!("M{start:x},2:5480")), "OK");
+    assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+
+    assert_eq!(gdb.register(REG_D0), count + 2);
+
+    gdb.send("k");
+    assert_eq!(gdb.finish().0, Some(98));
+}
+
+#[test]
+fn a_lost_connection_ends_the_run_with_an_error() {
+    let dir = TempDir::new("lost");
+    let mut gdb = Session::start(&dir.write("loop", &hunk_file(&LOOP_PROGRAM, 0, 0)));
+
+    gdb.send("c");
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Closing the connection is all `finish` does first.
+    let (code, _, stderr) = gdb.finish();
+    assert_eq!(code, Some(98));
+    assert!(stderr.starts_with("volamos: --gdbserver: "), "{stderr:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_while_waiting_for_gdb_ends_the_wait() {
+    let dir = TempDir::new("wait");
+    let program = dir.write("add", &hunk_file(&ADD_PROGRAM, 0, 0));
+    let mut child = volamos()
+        .args(["--gdbserver", "0"])
+        .arg(&program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run volamos");
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    stderr.read_line(&mut line).unwrap();
+    assert!(line.contains("waiting for gdb"), "{line:?}");
+
+    // SAFETY: `kill` on the child this test started and has not yet
+    // waited for, so the process id is still its own.
+    let killed = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    assert_eq!(killed, 0);
+
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(98));
+    assert_eq!(
+        rest,
+        "volamos: --gdbserver: interrupted while waiting for gdb\n"
+    );
+}
+
+#[test]
+fn monitor_segments_lists_the_programs_hunks() {
+    let dir = TempDir::new("segments");
+    let mut gdb = Session::start(&dir.write("three", &hunk_file(&ADD_PROGRAM, 3, 5)));
+    let code = gdb.register(REG_PC);
+
+    let segments = gdb.monitor("segments");
+
+    assert_eq!(
+        segments,
+        format!(
+            "program:\n  code  0x{code:08x}  8 bytes\n  data  0x{:08x}  12 bytes\n  \
+             bss   0x{:08x}  20 bytes\n",
+            code + 8,
+            code + 20
+        )
+    );
+    assert!(gdb.monitor("help").starts_with("monitor segments -- "));
+    assert!(
+        gdb.monitor("nonsense")
+            .starts_with("unknown monitor command 'nonsense'")
+    );
+
+    gdb.send("k");
+    assert_eq!(gdb.finish().0, Some(98));
+}
+
+#[test]
+fn monitor_segments_lists_a_library_loaded_from_disk() {
+    // `fixtures/libcall` opens the library named on its command line and
+    // calls it: step to its first call into the library, `jsr -30(a6)`.
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    let volume = format!("FIX:{fixtures}");
+    let mut gdb = Session::start_with(
+        &["-V", &volume, "--gdbserver", "0"],
+        Path::new(&format!("{fixtures}/libcall")),
+        &["FIX:testlib"],
+    );
+    assert!(
+        !gdb.monitor("segments").contains("testlib"),
+        "not opened yet"
+    );
+    for _ in 0..1000 {
+        let pc = gdb.register(REG_PC);
+        if gdb.request(&format!("m{pc:x},4")) == "4eaeffe2" {
+            break;
+        }
+        assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+    }
+    // Into the library's vector, then through its jmp into the library's
+    // own code.
+    assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+    assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+    let function = gdb.register(REG_PC);
+
+    let segments = gdb.monitor("segments");
+
+    let library = segments
+        .split_once("testlib:\n")
+        .unwrap_or_else(|| panic!("no library in {segments:?}"))
+        .1;
+    let mut fields = library.split_whitespace();
+    assert_eq!(fields.next(), Some("0"), "its first hunk: {segments:?}");
+    let address = fields.next().unwrap().trim_start_matches("0x");
+    let address = u32::from_str_radix(address, 16).unwrap();
+    let size: u32 = fields.next().unwrap().parse().unwrap();
+    assert!(
+        (address..address + size).contains(&function),
+        "the function at {function:#x} is in the hunk listed: {segments:?}"
+    );
+
+    gdb.send("k");
+    assert_eq!(gdb.finish().0, Some(98));
+}
+
+#[test]
+fn an_address_before_the_port_names_the_interface() {
+    let dir = TempDir::new("address");
+    let program = dir.write("add", &hunk_file(&ADD_PROGRAM, 0, 0));
+    let mut gdb = Session::start_with(&["--gdbserver", "127.0.0.1:0"], &program, &[]);
+
+    assert_eq!(stop_signal(&gdb.request("?")), SIGTRAP);
+    assert_eq!(gdb.request("D"), "OK");
+    assert_eq!(gdb.finish().0, Some(7));
+
+    let out = volamos()
+        .args(["--gdbserver", "localhost"])
+        .arg(&program)
+        .output()
+        .expect("run volamos");
+    assert_eq!(out.status.code(), Some(2), "a usage error");
+}
+
+#[test]
+fn gdbserver_cannot_be_combined_with_timeout() {
+    let dir = TempDir::new("timeout");
+    let program = dir.write("add", &hunk_file(&ADD_PROGRAM, 0, 0));
+
+    let out = volamos()
+        .args(["--gdbserver", "0", "--timeout", "5"])
+        .arg(&program)
+        .output()
+        .expect("run volamos");
+
+    assert_eq!(out.status.code(), Some(98));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("volamos: --gdbserver cannot be combined with --timeout"),
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn the_instruction_limit_stops_a_debugged_program_in_gdb_and_ends_the_run_with_97() {
+    let dir = TempDir::new("limit");
+    let program = dir.write("loop", &hunk_file(&LOOP_PROGRAM, 0, 0));
+    let mut gdb = Session::start_with(
+        &["--max-instructions", "1000", "--gdbserver", "0"],
+        &program,
+        &[],
+    );
+
+    // SIGXCPU.
+    assert_eq!(stop_signal(&gdb.request("c")), 24);
+
+    let (code, _, stderr) = gdb.finish();
+    assert_eq!(code, Some(97));
+    assert!(stderr.contains("instruction limit reached"), "{stderr:?}");
+}

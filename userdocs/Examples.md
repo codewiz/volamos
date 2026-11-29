@@ -138,6 +138,68 @@ something to leave on.
 See [CLI Reference](CLI-Reference.md#-sanitize) for what each detector
 catches and the one class it can't see.
 
+## Debugging a program with gdb
+
+When a report is not enough and you want to stop the program and look,
+`--gdbserver` runs it under gdb. Build with `-g`, start volamos in one
+terminal, and it waits before the program's first instruction:
+
+```console
+$ m68k-amigaos-gcc -g -mcrt=nix20 hello.c -o hello
+$ volamos --gdbserver 2345 hello
+volamos: gdbserver: waiting for gdb on 127.0.0.1:2345
+```
+
+In another, give `m68k-amigaos-gdb` the same file for its symbols and
+connect:
+
+```console
+$ m68k-amigaos-gdb hello
+(gdb) target remote :2345
+0x00003604 in start ()
+(gdb) break triple
+Breakpoint 1 at 0x36e0: file hello.c, line 11.
+(gdb) continue
+Breakpoint 1, triple (n=1) at hello.c:11
+11	    uninitialized += n;
+(gdb) bt
+#0  triple (n=1) at hello.c:11
+#1  0x00003746 in main () at hello.c:20
+(gdb) finish
+0x00003746 in main () at hello.c:20
+20	        total += triple(i);
+Value returned is $1 = 3
+(gdb) next
+21	        printf("i=%d total=%d\n", i, total);
+(gdb) next
+19	    for (int i = 1; i <= 3; i++) {
+(gdb) print total
+$2 = 3
+```
+
+The second `next` stepped over `printf` and everything under it,
+`dos.library`'s `Write()` included, and the line it printed is in
+volamos's terminal.
+
+A program that crashes stops in gdb where volamos would have given up,
+with its registers and stack still there. This one jumped through a bad
+function pointer, and the backtrace says from where:
+
+```console
+(gdb) continue
+Program received signal SIGSEGV, Segmentation fault.
+0xdeadbeee in ?? ()
+(gdb) bt
+#0  0xdeadbeee in ?? ()
+#1  0x00003714 in call_handler (n=7) at crash.c:11
+#2  0x00003726 in main () at crash.c:16
+```
+
+Breakpoints are not written into the program, so they also work in a
+library loaded from disk and in code that runs under `Forbid()`;
+`monitor segments` says where a library's code is. See
+[CLI Reference](CLI-Reference.md#-gdbserver-addrport) for the rest.
+
 ## Giving a program more room to run
 
 Some programs (deep recursion, large buffers, a bigger toolchain

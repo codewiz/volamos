@@ -48,7 +48,7 @@ Each key mirrors a [CLI Reference](CLI-Reference.md) flag directly:
 | `CPU` | `--cpu` | same model names |
 | `FPU` | `--fpu`/`--no-fpu` | `true`/`false` |
 | `JIT` | `--jit`/`--no-jit` | `true`/`false` |
-| `TIMEOUT` | `--timeout` | seconds, fractions allowed |
+| `TIMEOUT` | `--timeout` | seconds, fractions allowed; ignored, with a note on stderr, in a run with [`--gdbserver`](CLI-Reference.md#-gdbserver-addrport) |
 | `MAX_INSTRUCTIONS` | `--max-instructions` | a count, with an optional `K`/`M`/`G` suffix |
 | `VERBOSE` | `-v`/`--verbose` | `true`/`false` |
 | `SNOOP` | `-s`/`--snoop` | `true`/`false` |
