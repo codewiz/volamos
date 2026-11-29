@@ -705,10 +705,12 @@ impl M68kCpu {
 
 /// The longest batch [`Cpu::run`] runs while [`M68kCpu::limits`] is set,
 /// so a raised stop flag is seen within about this many instructions --
-/// a few milliseconds even interpreted -- without the check costing
-/// anything a JIT-compiled loop would notice. Without limits a batch is
-/// unbounded, as before.
-const LIMIT_CHECK_BATCH: u32 = 1 << 20;
+/// well under a millisecond, and still only tens of milliseconds in an
+/// unoptimized build, where `--timeout`'s watchdog must not take a
+/// running guest for one blocked in a host call -- without the check
+/// costing anything a JIT-compiled loop would notice. Without limits a
+/// batch is unbounded, as before.
+const LIMIT_CHECK_BATCH: u32 = 1 << 16;
 
 /// How many bytes of guest address space `cpu_type` can actually reach
 /// (issue #98): `0x100_0000` (16 MiB) for the models with a 24-bit
