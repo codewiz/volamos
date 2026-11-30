@@ -442,6 +442,23 @@ Unlike the other fixtures there is no `gen_*.py`: these were assembled
 with the real PhxAss run under volamos itself (no vasm needed), so the
 `.s` file uses PhxAss syntax.
 
+### `testlib_peropen`, `testlib_peropen_free`
+
+Source: `testlib_peropen.s`; build (no `gen_*.py`):
+
+```sh
+vasmm68k_mot -Fhunkexe -nosym -o fixtures/testlib_peropen fixtures/testlib_peropen.s
+vasmm68k_mot -Fhunkexe -nosym -DFREE_BASE -o fixtures/testlib_peropen_free fixtures/testlib_peropen.s
+```
+
+An `RTF_AUTOINIT` library with per-opener bases, as libnix4.library has:
+its Open returns a copy of the library base, so `CloseLibrary` gets a base
+other than the library's own. Its Close vector frees the copy and, on the
+last close, returns the segList. `testlib_peropen_free`'s last close first
+unlinks and frees the library base itself, as libnix4.library's Expunge
+does; `testlib_peropen` leaves that to the host. LVO -30 returns A6. Used
+by `loaded_library_e2e`'s per-opener close tests.
+
 ### `libcall`
 
 Source: `libcall.s`; generator: `gen_libcall.py`.

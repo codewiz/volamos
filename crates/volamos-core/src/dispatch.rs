@@ -1670,14 +1670,28 @@ pub struct LoadedLibrary {
     /// library's seglist -- what a future `CloseLibrary`'s delayed-expunge
     /// path would pass to `UnLoadSeg`.
     pub seglist_bptr: u32,
-    /// The [`GuestHeap`] allocation-start address
-    /// [`crate::execlib::make_library`] returned -- what a
-    /// `CloseLibrary` expunge passes to [`GuestHeap::free`]. `None` for a
-    /// library that built its own base (a non-`RTF_AUTOINIT` init calling
-    /// `MakeLibrary`/`AllocMem` itself, or any `AddLibrary` call): the
-    /// base's memory is then the library's own to free (its Expunge code
-    /// does a `FreeMem`, as on real exec), so the host never frees it.
-    pub alloc_addr: Option<u32>,
+    /// The address and size of the [`GuestHeap`] allocation
+    /// [`crate::execlib::make_library`] made for the base -- what a
+    /// `CloseLibrary` expunge passes to [`GuestHeap::free`], see
+    /// [`Self::base_allocation`]. `None` for a library that built its own
+    /// base (a non-`RTF_AUTOINIT` init calling `MakeLibrary`/`AllocMem`
+    /// itself, or any `AddLibrary` call): the base's memory is then the
+    /// library's own to free (its Expunge code does a `FreeMem`, as on
+    /// real exec), so the host never frees it.
+    pub alloc: Option<(u32, u32)>,
+}
+
+impl LoadedLibrary {
+    /// The address of the base's allocation, for the host to free, if it
+    /// is still live with the size [`crate::execlib::make_library`] gave
+    /// it. `None` once the library's Expunge has freed it (as a
+    /// conventional Expunge does, libnix4.library's among them), or once
+    /// a block of another size has been allocated there.
+    pub fn base_allocation(&self, heap: &GuestHeap) -> Option<u32> {
+        self.alloc
+            .filter(|&(addr, size)| heap.size_of_live_alloc(addr) == Some(size))
+            .map(|(addr, _)| addr)
+    }
 }
 
 /// One auto-created fake library's jump-table block, recorded so
@@ -1715,6 +1729,10 @@ pub struct LibraryRegistry {
     /// [`LibraryKind::Loaded`] libraries' extra bookkeeping, keyed by the
     /// same name as `known` -- see [`LoadedLibrary`]'s doc.
     loaded: HashMap<String, LoadedLibrary>,
+    /// Per-opener bases that have not been closed, with the name of their
+    /// library: the bases a [`LibraryKind::Loaded`] library's Open
+    /// returned other than its own, as libnix4.library's does.
+    opener_bases: HashMap<u32, String>,
 }
 
 impl LibraryRegistry {
@@ -1753,13 +1771,14 @@ impl LibraryRegistry {
     /// `initFunc`) -- both in `known` (so [`Self::lookup`] returns
     /// [`LibraryKind::Loaded`] for `name` from here on) and in `loaded`
     /// (so a future `CloseLibrary`/`reopen` can find the seglist/alloc
-    /// bookkeeping [`LoadedLibrary`] carries).
+    /// bookkeeping [`LoadedLibrary`] carries). `alloc` is the address and
+    /// size of the host's allocation for the base, if it made one.
     pub fn register_loaded(
         &mut self,
         name: &str,
         base: u32,
         seglist_bptr: u32,
-        alloc_addr: Option<u32>,
+        alloc: Option<(u32, u32)>,
     ) {
         self.known
             .insert(name.to_string(), (base, LibraryKind::Loaded));
@@ -1768,7 +1787,7 @@ impl LibraryRegistry {
             LoadedLibrary {
                 base,
                 seglist_bptr,
-                alloc_addr,
+                alloc,
             },
         );
     }
@@ -1799,10 +1818,11 @@ impl LibraryRegistry {
     }
 
     /// Removes a [`LibraryKind::Loaded`] library's registry entries
-    /// entirely -- both `known` (so a later `OpenLibrary` of the same name
+    /// entirely -- `known` (so a later `OpenLibrary` of the same name
     /// finds nothing and triggers a completely fresh disk load, rather
-    /// than resolving to a stale cached base) and `loaded` (its
-    /// bookkeeping is meaningless once the library is expunged). Called
+    /// than resolving to a stale cached base), `loaded` (its bookkeeping
+    /// is meaningless once the library is expunged), and its per-opener
+    /// bases that were not closed (a later close of one is ignored). Called
     /// from [`crate::execlib`]'s `CloseLibrary` delayed-expunge path
     /// (`library-device-loading-plan.md` §2.4) once the library's own
     /// Close vector has signalled (by returning a non-`NULL` segList) that
@@ -1810,6 +1830,25 @@ impl LibraryRegistry {
     pub fn unregister_loaded(&mut self, name: &str) {
         self.known.remove(name);
         self.loaded.remove(name);
+        self.opener_bases.retain(|_, library| library != name);
+    }
+
+    /// Records `base`, which the Open of the loaded library `name`
+    /// returned, if it is a per-opener base.
+    pub fn record_open(&mut self, name: &str, base: u32) {
+        if base != 0 && self.loaded.get(name).is_some_and(|l| l.base != base) {
+            self.opener_bases.insert(base, name.to_string());
+        }
+    }
+
+    /// The name of the loaded library that a `CloseLibrary` of `base`
+    /// closes: the library's own base, or a per-opener base its Open
+    /// returned. A per-opener base is forgotten, since it is being closed.
+    pub fn close_base(&mut self, base: u32) -> Option<String> {
+        if let Some(name) = self.loaded_library_by_base(base) {
+            return Some(name.to_string());
+        }
+        self.opener_bases.remove(&base)
     }
 
     /// Given the guest address a trapped call landed at, finds the fake
@@ -2381,22 +2420,27 @@ fn open_library_common<C: Cpu>(
 /// For anything else: [`LibraryKind::Real`]/[`LibraryKind::Faked`] bases
 /// (this runtime's own emulated libraries, and vamos-style auto-created
 /// stubs) also stay a no-op -- neither is backed by a real Close vector,
-/// and this runtime doesn't refcount their opens. Only a
-/// [`LibraryKind::Loaded`] base (found via
-/// [`LibraryRegistry::loaded_library_by_base`]) gets the real protocol
-/// (`library-device-loading-plan.md` §2.4): [`crate::execlib::
-/// begin_close`] trampolines into the library's own Close vector and
-/// interprets its result (stay resident, or a delayed-expunge segList to
-/// unload).
+/// and this runtime doesn't refcount their opens. A library loaded from
+/// disk or added with `AddLibrary` ([`LibraryRegistry::close_base`]) gets
+/// the real protocol (`library-device-loading-plan.md` §2.4): [`crate::
+/// execlib::begin_close`] trampolines into the library's own Close vector
+/// and interprets its result (stay resident, or a delayed-expunge segList
+/// to unload).
+///
+/// As in exec, the Close vector is called through the base the caller
+/// passes (AROS's `rom/exec/closelibrary.c`: `AROS_LVO_CALL0(BPTR, struct
+/// Library *, library, 2, )`), which may be a per-opener base the
+/// library's Open returned. Any other base is ignored, where exec would
+/// jump through it: one that is not a library, or a per-opener base that
+/// has already been closed.
 fn close_library_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let base = ctx.cpu.address_register(AddressRegister(1));
     if base == 0 {
         return Ok(());
     }
-    let Some(name) = ctx.registry.loaded_library_by_base(base) else {
+    let Some(name) = ctx.registry.close_base(base) else {
         return Ok(());
     };
-    let name = name.to_string();
     crate::execlib::begin_close(ctx, &name, base)
 }
 
