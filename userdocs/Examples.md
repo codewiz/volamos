@@ -90,6 +90,79 @@ There's no display, windowing system, or Amiga hardware dependency —
 see the [README](https://github.com/sidick/volamos#platform-support)'s
 "Platform support" section.
 
+## Running hunk binaries directly on Linux
+
+Linux's `binfmt_misc` hands any executed file whose first bytes match a
+registered magic number to an interpreter. Every loadable AmigaOS
+executable starts with `HUNK_HEADER`, the big-endian longword
+`$000003F3`, so registering volamos for that magic lets you run a 68k
+tool as `./PhxAss args` — handy for a cross-build Makefile or a test
+script that calls an Amiga assembler, linker or freshly built test
+binary as if it were native. Object files start with `HUNK_UNIT`
+(`$000003E7`) instead, so they aren't matched.
+
+Register it for the current boot (as root):
+
+```sh
+echo ':volamos:M::\x00\x00\x03\xf3::/usr/local/bin/volamos:F' \
+    > /proc/sys/fs/binfmt_misc/register
+```
+
+To keep the registration across reboots, put the same line (without the
+`echo`) in `/etc/binfmt.d/volamos.conf`; `systemd-binfmt` loads it at
+boot. To remove it, `echo -1 > /proc/sys/fs/binfmt_misc/volamos`.
+
+Then mark the binary executable on the host and run it:
+
+```console
+$ chmod +x echoargs
+$ ./echoargs -v -- "two words"
+-v -- "two words"
+```
+
+Things to know:
+
+- **Everything on the command line goes to the guest.** The kernel runs
+  `volamos <path-to-binary> <args...>`, so `-v` above is an argument
+  for the guest, not volamos's `--verbose`. volamos's own settings have
+  to come from config files; the
+  [program-directory `.volamos`](Configuration.md#the-program-directory-volamos)
+  suits this well, since a toolchain directory can carry its own
+  `VOLUME`, `CPU` and `STACK` settings and work from anywhere. Flags
+  with no config key, such as `--workbench` or `--gdbserver`, need
+  volamos to be run explicitly.
+- **The `F` flag** makes the kernel open the interpreter once, when the
+  line is registered, rather than looking up `/usr/local/bin/volamos`
+  each time a binary runs. With it, a binary runs inside a chroot or
+  a container that doesn't contain volamos at all. Without it, such a
+  run fails with a confusing `not found` for the binary itself, because
+  the interpreter path is missing.
+- **Containers share the host kernel's registration.** Registered on
+  the Docker host with `F`, a hunk binary runs in any container,
+  privileged or not, without volamos in the image. On Docker Desktop
+  the "host" is Docker's Linux VM: register it from a privileged
+  container that has the static Linux `volamos` binary (for example
+  the one in the [container image](Installation.md#container-image))
+  bind-mounted at the interpreter path. The registration lasts until
+  the VM restarts:
+
+    ```sh
+    docker run --rm --privileged \
+        -v "$PWD/volamos:/usr/local/bin/volamos:ro" debian:stable-slim sh -c '
+      mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+      printf "%s" ":volamos:M::\x00\x00\x03\xf3::/usr/local/bin/volamos:F" \
+          > /proc/sys/fs/binfmt_misc/register'
+    ```
+
+macOS has no equivalent of `binfmt_misc`. A small wrapper script per
+tool, on your `PATH`, does the same job:
+
+```sh
+#!/bin/sh
+# ~/bin/PhxAss
+exec volamos "$HOME/amiga/phxass/PhxAss" "$@"
+```
+
 ## Diagnosing an unfamiliar binary
 
 Before mapping any volumes, run with `-s`/`--snoop` to see exactly
