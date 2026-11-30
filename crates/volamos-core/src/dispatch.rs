@@ -2519,7 +2519,8 @@ pub struct DebugLimits<'a> {
     pub breakpoints: &'a [u32],
     /// Return once this many instructions have executed
     /// ([`DebugStop::BudgetExhausted`]). Decremented in place, so the
-    /// caller can read the remainder. With 0, nothing runs.
+    /// caller can read the remainder. With 0, no guest instruction runs:
+    /// on a runtime stub, only the stub's trap.
     ///
     /// A library call serviced by the host counts as one instruction.
     /// Guest code run by a call (a hook, a disk library's function, an
@@ -2540,7 +2541,7 @@ pub struct DebugLimits<'a> {
 
 /// Whether `pc` is one of the runtime's stubs. Guest code returns
 /// through them, and they are hidden from a debugger.
-fn is_runtime_stub(pc: u32) -> bool {
+pub fn is_runtime_stub(pc: u32) -> bool {
     matches!(
         pc,
         EXIT_STUB_ADDR | CONTINUATION_STUB_ADDR | TASK_EXIT_STUB_ADDR | LINE_F_DECLINE_STUB_ADDR
@@ -3766,9 +3767,12 @@ impl<C: Cpu + 'static> Runtime<C> {
 
     /// Stops [`Self::run`] with [`RuntimeError::LimitReached`] once
     /// `limits`' instruction budget is spent or its stop flag is raised
-    /// (issue #453). The CPU checks between batches of at most about a
-    /// million instructions, so this also stops a guest that never makes
-    /// a library call. A guest blocked inside a host call (a console
+    /// (issue #453). The CPU checks between batches of instructions, so
+    /// this also stops a guest that never makes a library call, and
+    /// first thing whenever it is run again after a trap, so it stops
+    /// one that sleeps in library calls between a few instructions too
+    /// (in a `Delay` loop, say), where it returns from the call it was
+    /// in. A guest blocked inside a host call (a console
     /// `Read`, `WaitSelect`) isn't running instructions and so isn't
     /// stopped by the flag; the caller's watchdog has to deal with that.
     pub fn set_run_limits(&mut self, limits: crate::cpu::RunLimits) {
@@ -4930,19 +4934,18 @@ impl<C: Cpu + 'static> Runtime<C> {
         use crate::cpu::WatchStart;
         self.tasks.set_debugged(debug.is_some());
         // A budget of 0 runs nothing and keeps the resume state: the next
-        // call still gets past a breakpoint it stopped at.
+        // call still gets past a breakpoint it stopped at. On a runtime
+        // stub it runs the stub's trap, which is not a guest instruction.
         if let Some(limits) = &debug
             && limits.budget == 0
+            && !is_runtime_stub(self.cpu.pc())
         {
             let pc = self.cpu.pc();
             if self.stopped_at_breakpoint != Some(pc) {
                 // The caller has changed the program counter since: a
                 // return to that address stops there again.
                 self.stopped_at_breakpoint = None;
-                if self.parked_retry != Some(pc)
-                    && limits.breakpoints.contains(&pc)
-                    && !is_runtime_stub(pc)
-                {
+                if self.parked_retry != Some(pc) && limits.breakpoints.contains(&pc) {
                     self.stopped_at_breakpoint = Some(pc);
                     return Ok(DebugStop::Breakpoint { pc });
                 }
@@ -4962,8 +4965,15 @@ impl<C: Cpu + 'static> Runtime<C> {
         };
         let mut handled_trap = false;
         // Set while the budget holds one extra instruction, added to run
-        // a stub's trap and removed once the trap has run.
+        // a stub's trap and removed once the trap has run. A budget of 0
+        // gets here only on a stub.
         let mut stub_credit = false;
+        if let Some(limits) = debug.as_deref_mut()
+            && limits.budget == 0
+        {
+            stub_credit = true;
+            limits.budget = 1;
+        }
         loop {
             // Issue #237: `self.tasks.commit()` (inside `apply_pending_
             // task_switch`/its `tc_Switch`-deferred continuation) is the
@@ -5635,6 +5645,22 @@ mod tests {
 
         assert_eq!(stop, Ok(DebugStop::BudgetExhausted));
         assert_eq!(rt.cpu().pc(), TRAP_TABLE_END);
+    }
+
+    /// Test: on a runtime stub, a budget of 0 runs the stub's trap: here
+    /// the exit stub's, which ends the program.
+    #[test]
+    fn run_debug_with_no_budget_runs_the_trap_of_a_stub() {
+        let mut rt = runtime_with_a_library_call();
+        let mut out = Vec::new();
+        rt.cpu_mut().set_data_register(DataRegister(0), 7);
+        rt.cpu_mut().set_pc(EXIT_STUB_ADDR);
+        let mut limits = limits(&[], 0);
+
+        let stop = rt.run_debug(&mut out, None, &mut limits);
+
+        assert_eq!(stop, Ok(DebugStop::Exited(7)));
+        assert_eq!(limits.budget, 0);
     }
 
     /// Test: a budget of one instruction single-steps, and a library call

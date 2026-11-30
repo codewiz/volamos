@@ -45,6 +45,15 @@
 //! memory in the state of the failure. The error still ends the run when
 //! gdb detaches or continues.
 //!
+//! # Starting without gdb
+//!
+//! With `--gdbserver-nowait` ([`Start::AtOnce`]) the program starts
+//! immediately and runs through [`Runtime::run`], with the JIT if
+//! enabled, until gdb connects or the run fails: see [`run_unattended`].
+//! The session is then the same as with gdb attached from the start.
+//! When it ends with the program still running, the program continues
+//! and gdb can attach again.
+//!
 //! # Limitations
 //!
 //! - **Tasks.** gdb sees a single thread, with the registers of the
@@ -61,10 +70,14 @@
 //!   a pointer with flag bits in its top byte does not match a breakpoint
 //!   on the code it reaches.
 
-use std::io::{ErrorKind, Write};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
 use std::marker::PhantomData;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gdbstub::arch::{Arch, RegId, Registers};
@@ -88,8 +101,10 @@ use gdbstub::target::ext::section_offsets::{Offsets, SectionOffsets, SectionOffs
 use gdbstub::target::{Target, TargetError, TargetResult};
 
 use volamos_core::backend::M68kCpu;
-use volamos_core::cpu::{AddressRegister, Cpu, DataRegister, FpuState};
-use volamos_core::dispatch::{DebugLimits, DebugStop, Runtime, RuntimeError, TraceEvent};
+use volamos_core::cpu::{AddressRegister, Cpu, DataRegister, FpuState, LimitKind, RunLimits};
+use volamos_core::dispatch::{
+    DebugLimits, DebugStop, Runtime, RuntimeError, TraceEvent, is_runtime_stub,
+};
 use volamos_core::exectask::{host_break_pending, put_back_host_break, take_pending_host_break};
 use volamos_core::loader::{HunkFile, HunkKind, LoadResult};
 use volamos_core::memory::AddressSpace;
@@ -105,6 +120,23 @@ const RUN_SLICE: u64 = 100_000;
 /// take any time, so a guest that mostly waits in library calls is
 /// bounded by this deadline instead.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How long a connection to a running program (`--gdbserver-nowait`) has
+/// to send its first byte, which gdb does immediately. The listener
+/// thread waits for it, so the program keeps running meanwhile.
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a new connection waits for a session in progress to end
+/// before it is refused. Covers a gdb that detaches and reconnects
+/// immediately.
+const BUSY_GRACE: Duration = Duration::from_secs(1);
+
+/// The error for a host Ctrl-C during the wait for gdb's connection.
+const INTERRUPTED: &str = "--gdbserver: interrupted while waiting for gdb";
+
+/// How many connections are checked at once, each on its own thread for
+/// up to [`FIRST_BYTE_TIMEOUT`] plus [`BUSY_GRACE`].
+const MAX_OFFERS: usize = 8;
 
 /// The size in bytes of the integer registers in a `g` packet: D0-D7,
 /// A0-A7, the status register and the program counter, 32 bits each.
@@ -344,7 +376,7 @@ struct Debugger<'a> {
     offsets: Option<ProgramOffsets>,
     /// The program's own hunks, for `monitor segments`. Empty when the
     /// program was loaded through `LoadSeg`.
-    program: Vec<(HunkKind, Segment)>,
+    program: &'a [(HunkKind, Segment)],
     /// Sorted, so that [`Cpu::run_watched`] need not sort its copy.
     breakpoints: Vec<u32>,
     resume: Resume,
@@ -356,6 +388,8 @@ struct Debugger<'a> {
     host_break_at_stop: bool,
     /// Whether the guest stopped because a single step ended.
     stopped_by_step: bool,
+    /// gdb resumed a run that had failed, which ends the run.
+    resumed_after_failure: bool,
 }
 
 impl Debugger<'_> {
@@ -365,9 +399,15 @@ impl Debugger<'_> {
         &mut self,
         mut gdb_is_sending: impl FnMut() -> std::io::Result<bool>,
     ) -> std::io::Result<Option<SingleThreadStopReason<u32>>> {
-        if let Some(Err(error)) = &self.ended {
+        match &self.ended {
             // gdb resumed a guest whose run has failed.
-            return Ok(Some(SingleThreadStopReason::Terminated(signal_for(error))));
+            Some(Err(error)) => {
+                self.resumed_after_failure = true;
+                return Ok(Some(SingleThreadStopReason::Terminated(signal_for(error))));
+            }
+            // gdb resumed a program that exited as gdb attached.
+            Some(Ok(code)) => return Ok(Some(SingleThreadStopReason::Exited(*code as u8))),
+            None => {}
         }
         loop {
             if gdb_is_sending()? {
@@ -397,11 +437,7 @@ impl Debugger<'_> {
                 }
                 Err(error) => {
                     eprintln!("volamos: gdbserver: {error}");
-                    // The program counter is past the faulting instruction,
-                    // or past the trap of a failed library call. Rewind
-                    // it, so that gdb shows the instruction itself.
-                    let pc = self.runtime.failure_pc(&error);
-                    self.runtime.cpu_mut().set_pc(pc);
+                    rewind_to_failure(self.runtime, &error);
                     let signal = signal_for(&error);
                     self.ended = Some(Err(error));
                     SingleThreadStopReason::Signal(signal)
@@ -749,7 +785,7 @@ impl MonitorCmd for Debugger<'_> {
                 if !self.program.is_empty() {
                     outputln!(out, "program:");
                 }
-                for &(kind, segment) in &self.program {
+                for &(kind, segment) in self.program {
                     let kind = match kind {
                         HunkKind::Code => "code",
                         HunkKind::Data => "data",
@@ -779,10 +815,12 @@ impl MonitorCmd for Debugger<'_> {
 
 /// The connection to gdb. gdbstub writes a packet one byte at a time and
 /// then flushes it; the bytes are collected and sent in one write, not
-/// one TCP segment each.
+/// one TCP segment each. Bytes read before the session started are kept
+/// for it: see [`GdbConnection::if_connected`].
 struct GdbConnection {
     stream: TcpStream,
     unsent: Vec<u8>,
+    read_ahead: VecDeque<u8>,
 }
 
 impl GdbConnection {
@@ -790,7 +828,39 @@ impl GdbConnection {
         Self {
             stream,
             unsent: Vec::new(),
+            read_ahead: VecDeque::new(),
         }
+    }
+
+    /// `stream` as a connection if its peer still has it open, `None` if
+    /// the peer has closed it.
+    ///
+    /// A closed connection reads as end of file only after the bytes
+    /// the peer sent before closing, and gdb always sends some. So this
+    /// reads what has arrived, and keeps it for the session.
+    fn if_connected(stream: TcpStream) -> Option<Self> {
+        stream.set_nonblocking(true).ok()?;
+        let mut read_ahead = VecDeque::new();
+        let mut buffer = [0; 512];
+        let connected = loop {
+            match (&stream).read(&mut buffer) {
+                Ok(0) => break false,
+                Ok(read) => read_ahead.extend(&buffer[..read]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break true,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break false,
+            }
+        };
+        stream.set_nonblocking(false).ok()?;
+        // gdb sends one packet and waits for its reply, resending it every
+        // two seconds while it has no `+`: keep the last copy only. A `$`
+        // within a packet is escaped.
+        if let Some(last) = read_ahead.iter().rposition(|&byte| byte == b'$') {
+            read_ahead.drain(..last);
+        }
+        let mut connection = Self::new(stream);
+        connection.read_ahead = read_ahead;
+        connected.then_some(connection)
     }
 }
 
@@ -826,12 +896,18 @@ impl Connection for GdbConnection {
 }
 
 impl ConnectionExt for GdbConnection {
-    fn read(&mut self) -> std::io::Result<u8> {
-        ConnectionExt::read(&mut self.stream)
+    fn read(&mut self) -> Result<u8, Self::Error> {
+        match self.read_ahead.pop_front() {
+            Some(byte) => Ok(byte),
+            None => ConnectionExt::read(&mut self.stream),
+        }
     }
 
-    fn peek(&mut self) -> std::io::Result<Option<u8>> {
-        ConnectionExt::peek(&mut self.stream)
+    fn peek(&mut self) -> Result<Option<u8>, Self::Error> {
+        match self.read_ahead.front() {
+            Some(&byte) => Ok(Some(byte)),
+            None => ConnectionExt::peek(&mut self.stream),
+        }
     }
 }
 
@@ -911,19 +987,37 @@ pub fn parse_listen_address(arg: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("'{arg}' is not a port or an address:port to listen on"))
 }
 
-/// Runs the guest program under gdb's control: listens on `listen` (port
-/// `0` picks a free one), waits for one connection before anything
-/// executes, and serves it until the program ends or gdb disconnects.
+/// When the program starts under `--gdbserver`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// After gdb has connected, so that it can set breakpoints first.
+    WithGdb,
+    /// Immediately (`--gdbserver-nowait`). gdb can attach at any time,
+    /// and the program waits for it only when the run fails.
+    AtOnce,
+}
+
+/// Runs the guest program under gdb's control, listening on `listen` (port
+/// `0` picks a free one). `limits` are the run's limits, which stay in
+/// effect.
 ///
-/// The inner result is what [`Runtime::run`] would have returned: after
-/// a detach the program runs to completion undebugged. The outer error
-/// is the debugger's, as a message for the user: no connection, a lost
-/// connection, or gdb killing the program.
+/// With [`Start::WithGdb`] the program waits for one connection before
+/// anything executes, and serves it until the program ends or gdb
+/// disconnects; after a detach the program runs to completion
+/// undebugged. With [`Start::AtOnce`] the program runs and gdb can attach
+/// and detach repeatedly: see [`run_unattended`].
+///
+/// The inner result is what [`Runtime::run`] would have returned. The
+/// outer error is the debugger's, as a message for the user: no
+/// connection, a connection lost while the program waited for gdb, or
+/// gdb killing the program.
 pub fn serve(
     runtime: &mut Runtime<M68kCpu>,
     out: &mut dyn Write,
     trace: &mut dyn FnMut(&TraceEvent),
     listen: SocketAddr,
+    start: Start,
+    limits: &RunLimits,
     program: Option<(&HunkFile, &LoadResult)>,
 ) -> Result<Result<i32, RuntimeError>, String> {
     let listener = TcpListener::bind(listen)
@@ -931,46 +1025,498 @@ pub fn serve(
     let addr = listener
         .local_addr()
         .map_err(|e| format!("--gdbserver: {e}"))?;
-    eprintln!("volamos: gdbserver: waiting for gdb on {addr}");
-    let stream = accept(&listener)?;
-    drop(listener);
-
-    let mut debugger = Debugger {
-        runtime,
-        out,
-        trace,
+    let layout = Layout {
         offsets: program.and_then(|(file, load)| ProgramOffsets::new(file, load)),
         program: program
             .map(|(file, load)| program_segments(file, load))
             .unwrap_or_default(),
-        breakpoints: Vec::new(),
-        resume: Resume::Continue,
-        ended: None,
-        host_break_at_stop: false,
-        stopped_by_step: false,
     };
-    let disconnect =
-        GdbStub::new(GdbConnection::new(stream)).run_blocking::<EventLoop<'_>>(&mut debugger);
-    // A detach resumes the program too.
-    debugger.drop_host_break_from_the_stop();
-    let Debugger {
+    match start {
+        Start::WithGdb => {
+            eprintln!("volamos: gdbserver: waiting for gdb on {addr}");
+            // A connection that is not gdb's (a port scan, a health
+            // check) is closed, and the wait continues. A host Ctrl-C
+            // ends it during the check of a connection too.
+            let stream = loop {
+                let stream = accept(&listener)?;
+                if let Some(stream) = starts_like_gdb(stream, host_break_pending) {
+                    break stream;
+                }
+                if host_break_pending() {
+                    return Err(INTERRUPTED.to_string());
+                }
+            };
+            drop(listener);
+            let gdb = GdbConnection::new(stream);
+            match session(runtime, out, trace, gdb, None, &layout).result() {
+                ControlFlow::Break(result) => result,
+                ControlFlow::Continue(Err(e)) => Err(format!("--gdbserver: {e}")),
+                // gdb detached: the program runs to completion.
+                ControlFlow::Continue(Ok(_)) => Ok(runtime.run(out, Some(trace))),
+            }
+        }
+        Start::AtOnce => {
+            // The attach flag replaces the run's stop flag. There is none
+            // to lose: `--timeout` is refused with `--gdbserver`.
+            debug_assert!(limits.stop.is_none());
+            eprintln!("volamos: gdbserver: listening on {addr}");
+            let listener = Listener::start(listener)?;
+            // The error of a failed run that is waiting for gdb.
+            let mut failure = None;
+            loop {
+                // The connection to serve, and the result of the run if it
+                // has ended.
+                let (gdb, ended) = match failure.take() {
+                    None => match run_unattended(runtime, out, trace, &listener, limits) {
+                        Unattended::Ended(result) => return Ok(result),
+                        // The stop for an attach can land on a runtime
+                        // stub, which is hidden from the debugger.
+                        Unattended::Attached(gdb) => match leave_stub(runtime, out, trace) {
+                            None => (gdb, None),
+                            // The program exited there: the session
+                            // reports the exit to gdb.
+                            Some(Ok(code)) => (gdb, Some(Ok(code))),
+                            Some(Err(error)) => {
+                                eprintln!("volamos: gdbserver: {error}");
+                                rewind_to_failure(runtime, &error);
+                                (gdb, Some(Err(error)))
+                            }
+                        },
+                        Unattended::Failed(error) => {
+                            eprintln!("volamos: gdbserver: {error}");
+                            rewind_to_failure(runtime, &error);
+                            // Discard a Ctrl-C that the guest did not
+                            // receive before it failed: only one typed
+                            // during the wait for gdb ends the wait.
+                            take_pending_host_break();
+                            failure = Some(error);
+                            continue;
+                        }
+                    },
+                    Some(error) => {
+                        eprintln!("volamos: gdbserver: waiting for gdb on {addr}");
+                        match listener.wait() {
+                            Some(gdb) => (gdb, Some(Err(error))),
+                            // Interrupted by a host Ctrl-C.
+                            None => return Ok(Err(error)),
+                        }
+                    }
+                };
+                let mut end = session(runtime, out, trace, gdb, ended, &layout);
+                listener.session_over();
+                // A lost connection on a failed run: keep the failure
+                // and wait for gdb again. Only a detach, a kill or a
+                // continue ends the run. `--max-instructions` is not a
+                // failure to inspect.
+                if end.lost_before_gdb_ended_a_failed_run() {
+                    failure = end.ended.take().and_then(Result::err);
+                    continue;
+                }
+                match end.result() {
+                    ControlFlow::Break(result) => return result,
+                    // A lost connection on a running program: it
+                    // continues, and gdb can attach again.
+                    ControlFlow::Continue(Err(e)) => {
+                        eprintln!("volamos: gdbserver: {e}: the program runs on");
+                    }
+                    // gdb detached.
+                    ControlFlow::Continue(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+/// The program's load addresses, reported to gdb in every session.
+struct Layout {
+    offsets: Option<ProgramOffsets>,
+    program: Vec<(HunkKind, Segment)>,
+}
+
+/// Serves one gdb connection, with the guest stopped. `ended` is the
+/// result of a run that has already ended: the error of a failed run,
+/// for gdb to inspect, or the exit code to report.
+fn session(
+    runtime: &mut Runtime<M68kCpu>,
+    out: &mut dyn Write,
+    trace: &mut dyn FnMut(&TraceEvent),
+    gdb: GdbConnection,
+    ended: Option<Result<i32, RuntimeError>>,
+    layout: &Layout,
+) -> SessionEnd {
+    // A Ctrl-C sent to the running program before gdb stopped it is held
+    // for it. A run that has ended has no program left to deliver it to.
+    let host_break_at_stop = take_pending_host_break() && ended.is_none();
+    let mut debugger = Debugger {
         runtime,
         out,
         trace,
+        offsets: layout.offsets,
+        program: &layout.program,
+        breakpoints: Vec::new(),
+        resume: Resume::Continue,
         ended,
-        ..
-    } = debugger;
-
-    match (disconnect, ended) {
-        // The run has ended, so its result stands even if the
-        // connection was lost before gdb received the exit.
-        (_, Some(result)) => Ok(result),
-        (Err(e), None) => Err(format!("--gdbserver: {e}")),
-        (Ok(DisconnectReason::Kill), None) => {
-            Err("--gdbserver: killed by the debugger".to_string())
-        }
-        (Ok(_), None) => Ok(runtime.run(out, Some(trace))),
+        host_break_at_stop,
+        stopped_by_step: false,
+        resumed_after_failure: false,
+    };
+    let disconnect = GdbStub::new(gdb)
+        .run_blocking::<EventLoop<'_>>(&mut debugger)
+        .map_err(|e| e.to_string());
+    // A detach resumes the program too.
+    debugger.drop_host_break_from_the_stop();
+    SessionEnd {
+        disconnect,
+        ended: debugger.ended,
+        resumed_after_failure: debugger.resumed_after_failure,
     }
+}
+
+/// How a gdb session ended.
+struct SessionEnd {
+    disconnect: Result<DisconnectReason, String>,
+    /// The result of the run, if it ended during the session or had
+    /// failed before it.
+    ended: Option<Result<i32, RuntimeError>>,
+    /// gdb resumed a run that had failed, which ends the run.
+    resumed_after_failure: bool,
+}
+
+impl SessionEnd {
+    /// The result of [`serve`] if the session decided it: the run has
+    /// ended and keeps its result, or gdb killed a running program.
+    /// Otherwise how gdb disconnected from the running program, for the
+    /// caller to act on. Both [`Start`] modes share this rule.
+    fn result(
+        self,
+    ) -> ControlFlow<Result<Result<i32, RuntimeError>, String>, Result<DisconnectReason, String>>
+    {
+        match (self.disconnect, self.ended) {
+            (_, Some(result)) => ControlFlow::Break(Ok(result)),
+            (Ok(DisconnectReason::Kill), None) => {
+                ControlFlow::Break(Err("--gdbserver: killed by the debugger".to_string()))
+            }
+            (disconnect, None) => ControlFlow::Continue(disconnect),
+        }
+    }
+
+    /// Whether the connection was lost while gdb was inspecting a failed
+    /// run, before it detached, killed or resumed it.
+    fn lost_before_gdb_ended_a_failed_run(&self) -> bool {
+        self.disconnect.is_err()
+            && !self.resumed_after_failure
+            && matches!(&self.ended, Some(Err(error))
+                if !matches!(error, RuntimeError::LimitReached { .. }))
+    }
+}
+
+/// Steps the guest off a runtime stub, where a stop for an attach can
+/// land. `None` if the guest was not on a stub, or is past it now;
+/// otherwise the result of the run, which ended there.
+fn leave_stub(
+    runtime: &mut Runtime<M68kCpu>,
+    out: &mut dyn Write,
+    trace: &mut dyn FnMut(&TraceEvent),
+) -> Option<Result<i32, RuntimeError>> {
+    if !is_runtime_stub(runtime.cpu().pc()) {
+        return None;
+    }
+    // A budget of 0 runs the stub's trap and no guest instruction.
+    let mut limits = DebugLimits {
+        breakpoints: &[],
+        budget: 0,
+        deadline: None,
+    };
+    match runtime.run_debug(out, Some(trace), &mut limits) {
+        Ok(DebugStop::Exited(code)) => Some(Ok(code)),
+        Ok(_) => None,
+        Err(error) => Some(Err(error)),
+    }
+}
+
+/// Accepts gdb's connections on a thread while the program runs, for
+/// [`Start::AtOnce`].
+struct Listener {
+    /// Set while a connection is pending. Installed as
+    /// [`RunLimits::stop`], the flag of the `--timeout` watchdog, which
+    /// the CPU checks between batches.
+    attach: Arc<AtomicBool>,
+    /// The pending connection and the session state, with a condition
+    /// variable signalled when either changes.
+    shared: Arc<(Mutex<ListenerState>, Condvar)>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct ListenerState {
+    /// A connection from gdb waiting to be served. At most one, and a
+    /// newer one replaces it. The attach flag is set while this is
+    /// `Some`.
+    pending: Option<TcpStream>,
+    /// A session is in progress. New connections are refused: one gdb
+    /// at a time.
+    serving: bool,
+    /// The arrival number of the newest connection made pending. The
+    /// checks of [`offer_connection`] run in parallel and can finish out
+    /// of order, and an older connection must not replace a newer one.
+    newest: u64,
+}
+
+impl Listener {
+    fn start(listener: TcpListener) -> Result<Self, String> {
+        let attach = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new((Mutex::new(ListenerState::default()), Condvar::new()));
+        let (flag, state) = (Arc::clone(&attach), Arc::clone(&shared));
+        let thread = std::thread::Builder::new()
+            .name("volamos-gdbserver".to_string())
+            .spawn(move || accept_connections(&listener, flag, state))
+            .map_err(|e| format!("--gdbserver: couldn't start the listener thread: {e}"))?;
+        Ok(Self {
+            attach,
+            shared,
+            thread,
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, ListenerState> {
+        self.shared.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the pending connection, if any, and starts its session.
+    /// Clears the attach flag.
+    ///
+    /// A connection whose peer has closed it is dropped: gdb gives up
+    /// after its own timeout when the guest is blocked in a library call
+    /// for longer, and the program should not stop for it.
+    fn take(&self) -> Option<GdbConnection> {
+        let mut state = self.state();
+        self.attach.store(false, Ordering::Relaxed);
+        let gdb = state.pending.take().and_then(GdbConnection::if_connected);
+        state.serving = gdb.is_some();
+        gdb
+    }
+
+    /// Blocks until a connection is pending, then takes it like
+    /// [`Self::take`]. `None` on a host Ctrl-C, or if the listener
+    /// thread has died.
+    fn wait(&self) -> Option<GdbConnection> {
+        loop {
+            if let Some(gdb) = self.take() {
+                return Some(gdb);
+            }
+            if host_break_pending() {
+                return None;
+            }
+            if self.thread.is_finished() {
+                eprintln!("volamos: gdbserver: the listener thread died: gdb cannot connect");
+                return None;
+            }
+            let state = self.state();
+            let _ = self
+                .shared
+                .1
+                .wait_timeout_while(state, POLL_INTERVAL, |state| state.pending.is_none());
+        }
+    }
+
+    /// Ends the session, so that the next connection is accepted.
+    fn session_over(&self) {
+        self.state().serving = false;
+        self.shared.1.notify_all();
+    }
+}
+
+/// The listener thread: accepts connections and hands each to a thread
+/// of its own ([`offer_connection`]), so that a slow or silent client
+/// does not delay the next one.
+fn accept_connections(
+    listener: &TcpListener,
+    attach: Arc<AtomicBool>,
+    shared: Arc<(Mutex<ListenerState>, Condvar)>,
+) {
+    // The kind of the last accept error reported, to report a persistent
+    // error once.
+    let mut reported = None;
+    // The number of connections being checked.
+    let offers = Arc::new(AtomicUsize::new(0));
+    let mut arrivals = 0;
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            // A client that disconnected before the accept, or a signal:
+            // not a socket error.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionAborted | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            // Most likely a transient lack of file descriptors: retry.
+            Err(e) => {
+                if reported != Some(e.kind()) {
+                    eprintln!("volamos: gdbserver: couldn't accept a connection: {e}");
+                    reported = Some(e.kind());
+                }
+                std::thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+        };
+        reported = None;
+        arrivals += 1;
+        let arrival = arrivals;
+        // Bounds the threads a connection flood can create: beyond the
+        // limit a connection is closed unchecked.
+        if offers.fetch_add(1, Ordering::Relaxed) >= MAX_OFFERS {
+            offers.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
+        let (attach, shared) = (Arc::clone(&attach), Arc::clone(&shared));
+        let in_flight = Arc::clone(&offers);
+        let spawned = std::thread::Builder::new()
+            .name("volamos-gdbserver-client".to_string())
+            .spawn(move || {
+                offer_connection(stream, arrival, &attach, &shared);
+                in_flight.fetch_sub(1, Ordering::Relaxed);
+            });
+        // The stream was dropped with the closure, which closed it.
+        if spawned.is_err() {
+            offers.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Makes `stream`, the `arrival`th connection, the pending connection if
+/// it is gdb's, and drops it otherwise. Runs on a thread per connection.
+fn offer_connection(
+    stream: TcpStream,
+    arrival: u64,
+    attach: &AtomicBool,
+    shared: &(Mutex<ListenerState>, Condvar),
+) {
+    let Some(stream) = starts_like_gdb(stream, || false) else {
+        return;
+    };
+    // A session can be ending at this moment: gdb receives the reply to
+    // `detach` just before the program's thread ends the session, and
+    // may reconnect immediately. Wait briefly before refusing.
+    let state = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut state, _) = shared
+        .1
+        .wait_timeout_while(state, BUSY_GRACE, |state| state.serving)
+        .unwrap_or_else(PoisonError::into_inner);
+    if state.serving {
+        // Refused: dropping the stream closes it.
+        return;
+    }
+    // A connection older than the pending one, whose check finished
+    // later, is dropped.
+    if arrival < state.newest {
+        return;
+    }
+    // Replaces a connection that is still pending: the guest may be
+    // blocked in a library call for longer than gdb waits for an answer,
+    // and the newest connection is the one most likely still open.
+    state.newest = arrival;
+    state.pending = Some(stream);
+    attach.store(true, Ordering::Relaxed);
+    shared.1.notify_all();
+}
+
+/// `stream` if its peer starts the way gdb does: within
+/// [`FIRST_BYTE_TIMEOUT`], with an acknowledgement (`+`), a packet (`$`)
+/// or an interrupt (0x03). Anything else is dropped: a port scan, a
+/// health check, an HTTP client.
+///
+/// The wait polls `interrupted`, and gives up when it returns true.
+fn starts_like_gdb(stream: TcpStream, interrupted: impl Fn() -> bool) -> Option<TcpStream> {
+    stream.set_read_timeout(Some(POLL_INTERVAL)).ok()?;
+    let deadline = Instant::now() + FIRST_BYTE_TIMEOUT;
+    let mut first = [0];
+    let is_gdb = loop {
+        match stream.peek(&mut first) {
+            Ok(1) => break matches!(first[0], b'+' | b'$' | 0x03),
+            // The read timed out: no byte yet.
+            Err(e)
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                    && Instant::now() < deadline
+                    && !interrupted() => {}
+            // Closed, failed, or out of time.
+            _ => break false,
+        }
+    };
+    stream.set_read_timeout(None).ok()?;
+    is_gdb.then_some(stream)
+}
+
+/// The outcome of a run with no debugger attached.
+enum Unattended {
+    /// The run ended, with the result of [`Runtime::run`].
+    Ended(Result<i32, RuntimeError>),
+    /// gdb connected, and the program stopped for it between two
+    /// instructions.
+    Attached(GdbConnection),
+    /// The run failed with an error that gdb can inspect: the registers
+    /// and memory are in the state of the failure.
+    Failed(RuntimeError),
+}
+
+/// Runs the program with no debugger through [`Runtime::run`], with the
+/// JIT if enabled, until it ends, gdb connects, or the run fails.
+/// `--max-instructions` is not a failure to inspect: it ends the run as
+/// it does without a debugger.
+///
+/// A guest blocked inside a library call stops for gdb when the call
+/// returns. Only this runtime gets the attach flag: a `System()` child
+/// runs with the original limits and cannot be debugged, so the program
+/// stops for gdb after the child has exited.
+fn run_unattended(
+    runtime: &mut Runtime<M68kCpu>,
+    out: &mut dyn Write,
+    trace: &mut dyn FnMut(&TraceEvent),
+    listener: &Listener,
+    limits: &RunLimits,
+) -> Unattended {
+    loop {
+        // A connection accepted after this check sets the flag again
+        // and stops the run below at its first check.
+        if let Some(stream) = listener.take() {
+            return Unattended::Attached(stream);
+        }
+
+        runtime.set_run_limits(RunLimits {
+            stop: Some(Arc::clone(&listener.attach)),
+            ..limits.clone()
+        });
+        let result = runtime.run(out, Some(trace));
+        runtime.set_run_limits(limits.clone());
+        let _ = out.flush();
+
+        return match result {
+            Ok(code) => Unattended::Ended(Ok(code)),
+            Err(RuntimeError::LimitReached {
+                kind: LimitKind::Stopped,
+                ..
+            }) => continue,
+            Err(
+                error @ RuntimeError::LimitReached {
+                    kind: LimitKind::Instructions,
+                    ..
+                },
+            ) => Unattended::Ended(Err(error)),
+            Err(error) => Unattended::Failed(error),
+        };
+    }
+}
+
+/// Puts the program counter where gdb should be shown a run that ended in
+/// `error`: the CPU has moved past an instruction it could not execute,
+/// or past the trap of a library call that failed, and gdb is shown the
+/// instruction itself, as for a signal raised by one.
+fn rewind_to_failure(runtime: &mut Runtime<M68kCpu>, error: &RuntimeError) {
+    let pc = runtime.failure_pc(error);
+    runtime.cpu_mut().set_pc(pc);
 }
 
 /// Runs the guest, undebugged, up to the instruction at `address`: for
@@ -1020,7 +1566,7 @@ fn accept(listener: &TcpListener) -> Result<TcpStream, String> {
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if host_break_pending() {
-                    return Err("--gdbserver: interrupted while waiting for gdb".to_string());
+                    return Err(INTERRUPTED.to_string());
                 }
                 std::thread::sleep(POLL_INTERVAL);
             }
@@ -1032,6 +1578,29 @@ fn accept(listener: &TcpListener) -> Result<TcpStream, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_checked_late_does_not_replace_a_newer_one() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut gdbs = Vec::new();
+        let mut accepted = Vec::new();
+        for _ in 0..2 {
+            let mut gdb = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            Write::write_all(&mut gdb, b"+").unwrap();
+            accepted.push(listener.accept().unwrap().0);
+            gdbs.push(gdb);
+        }
+        let attach = AtomicBool::new(false);
+        let shared = (Mutex::new(ListenerState::default()), Condvar::new());
+
+        let first = accepted.remove(0);
+        offer_connection(accepted.remove(0), 2, &attach, &shared);
+        offer_connection(first, 1, &attach, &shared);
+
+        let state = shared.0.lock().unwrap();
+        let pending = state.pending.as_ref().expect("a pending connection");
+        assert_eq!(pending.peer_addr().unwrap(), gdbs[1].local_addr().unwrap());
+    }
 
     #[test]
     fn an_ack_is_sent_at_once_and_a_packet_when_it_is_flushed() {
