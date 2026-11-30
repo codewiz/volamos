@@ -921,6 +921,11 @@ impl FlatMemory {
         self.addr_mask = mask;
     }
 
+    /// The mask set with [`Self::set_address_mask`].
+    pub fn address_mask(&self) -> u32 {
+        self.addr_mask
+    }
+
     /// Builds RAM from a [`crate::memmap::MemoryLayout`]: the run of
     /// regions that touches address 0 contiguously becomes the primary
     /// segment, every other region its own extra segment.

@@ -11,7 +11,8 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--max-instructions N] [--jit|--no-jit] [--clock-mhz N] [--sanitize]
         [--sanitize-uninit] [--sanitize-lowmem] [--sanitize-wild]
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
-        [--emu68-debug] [--stack-report] [--net] [--workbench] [--shell] <program> [args...]
+        [--emu68-debug] [--stack-report] [--gdbserver [ADDR:]PORT] [--net] [--workbench] [--shell]
+        <program> [args...]
 ```
 
 `volamos --help` prints this same reference from the binary itself, and
@@ -1738,6 +1739,165 @@ one stack says nothing about usage on another, so they're never summed
 together. Printed to stderr, like every other instrumentation flag's
 exit report, so it never mixes into the guest program's own stdout
 output.
+
+## `--gdbserver [ADDR:]PORT`
+
+Debugs the program with **gdb**. volamos loads the program, then waits
+for a debugger to connect on TCP port `PORT` before the program's first
+instruction runs. The address it listens on is printed to stderr;
+`--gdbserver 0` picks a free port.
+
+`PORT` alone, or `:PORT`, listens on the loopback interface,
+`127.0.0.1`, which only programs on the same machine can reach. `ADDR:PORT` names another
+interface, as an IP address or a host name (its IPv4 address, if it has
+one): `--gdbserver 0.0.0.0:2345`
+listens on all of them, which is what a container needs for a gdb
+outside it. Anyone who can reach the
+port can read and modify the program's memory, so other interfaces must
+be requested explicitly.
+
+Build the program with `-g`, start it in one terminal:
+
+```console
+$ volamos --gdbserver 2345 hello
+volamos: gdbserver: waiting for gdb on 127.0.0.1:2345
+```
+
+and attach a gdb that reads hunk executables, such as the
+`m68k-amigaos-gdb` of [m68k-amigaos-gcc](https://github.com/AmigaPorts/m68k-amigaos-gcc),
+in another terminal, with the same file for its symbols:
+
+```console
+$ m68k-amigaos-gdb hello
+(gdb) target remote :2345
+0x00003604 in start ()
+(gdb) break triple
+Breakpoint 1 at 0x36e0: file hello.c, line 11.
+(gdb) continue
+Breakpoint 1, triple (n=1) at hello.c:11
+11	    uninitialized += n;
+(gdb) bt
+#0  triple (n=1) at hello.c:11
+#1  0x00003746 in main () at hello.c:20
+(gdb) print initialized
+$1 = 42
+(gdb) finish
+Value returned is $2 = 3
+(gdb) next
+21	        printf("i=%d total=%d\n", i, total);
+```
+
+Supported:
+
+- **Registers and memory.** Read and write D0-D7, A0-A7, SR, PC and, with
+  [`--fpu`](#-fpu-no-fpu), the FPU registers; read and write guest
+  memory. gdb's accesses are not [`--sanitize`](#-sanitize) events, and
+  a byte gdb has written counts as initialized. The sanitizer's stack
+  tracking does not follow a PC or SP changed from gdb: after `return`,
+  `jump` or a function call from gdb (`print f()`), `--sanitize` can
+  report violations the program did not commit.
+- **Breakpoints.** At any address, in the program or in a library loaded
+  from disk. Guest code is not patched: volamos compares the program
+  counter against the breakpoint list as it runs, so a breakpoint
+  works in code shared by several tasks and in code that runs under
+  `Forbid()`.
+- **Stepping.** By instruction (`stepi`) and by source line (`step`,
+  `next`, `finish`). A library function that volamos implements is a
+  single instruction: `stepi` on a `jsr -30(a6)` lands on the library's
+  vector, and the next `stepi` runs the whole function and lands on the
+  instruction after the `jsr`. Stepping never enters volamos's own code.
+  A library loaded from disk is 68k code like the program's, and `stepi`
+  follows a call into it.
+- **Interrupting.** Ctrl-C in gdb stops a running program. A program
+  blocked inside a library call (reading the console, `Wait()`) stops
+  when the call returns.
+- **Finding code.** `monitor segments` lists the address of every hunk
+  of the program and of each library loaded from disk:
+
+    ```console
+    (gdb) monitor segments
+    program:
+      code  0x00003604  1696 bytes
+      data  0x00003ca4  56 bytes
+      bss   0x00003cdc  48 bytes
+    libnix4.library:
+      0     0x00200230  185220 bytes
+      1     0x0022d5bc  30448 bytes
+    ```
+
+    gdb relocates the program's symbols itself, for the first code,
+    data and BSS hunk. It has no information about further hunks of a
+    kind, or about libraries: subtract a library hunk's address from an
+    address in it to get an offset that `m68k-amigaos-objdump -d` or
+    `nm` can resolve.
+- **Errors.** A run that would end with a volamos error (exit code 98 --
+  see [Exit codes](#exit-codes)) stops in gdb instead, as `SIGSEGV`, or
+  as `SIGABRT` for an unimplemented or failed library call, with the
+  registers and memory in the state of the failure, and the program
+  counter at the faulting instruction: for a library call, its vector,
+  with the caller's return address on top of the stack. The error
+  message is printed to stderr when it happens. The program cannot be
+  resumed: continuing ends the run, with the same error and exit code
+  as without a debugger. A `stepi` that jumps to an unmapped address
+  completes first, with the program still running, so that `set $pc`
+  can recover.
+
+The run ends as it would have without a debugger when the program exits.
+gdb is told the program's own exit code; volamos's exit code can differ,
+as it does without a debugger (99 after [`--sanitize`](#-sanitize)
+violations, the last command's return code under [`--shell`](#-shell)).
+After `detach` the program runs to completion undebugged; `kill` ends
+the run immediately, with exit code 98, and so does losing the
+connection to gdb before the program has exited. A run that has already
+exited or failed keeps its own result and exit code, whatever gdb does
+next. Ctrl-C in volamos's own
+terminal while it waits for gdb ends the wait, also with exit code 98.
+Typed while the program is stopped in gdb, it is discarded: the program
+gets no break signal for it when gdb resumes it. A stop after a single
+step is the exception, since gdb runs `step` and `next` as a series of
+them: the program gets a Ctrl-C typed then. Typed twice during one
+stop, it terminates volamos, as two in a row do at any time.
+
+With [`--cpu-library`](#-cpu-library-file), the library is opened before
+volamos waits for gdb, which still finds the program stopped at its
+first instruction.
+
+Limitations:
+
+- gdb sees a single thread, with the registers of the current task, and
+  all tasks stop together. In a program that starts tasks
+  (`CreateNewProc()`, or `System()` with `SYS_Asynch`), a step or a
+  continue across a `Wait()` or a `Permit()` can stop in another task,
+  on that task's stack, and a breakpoint in code shared by several
+  tasks stops in any of them.
+- A program started with a synchronous `System()` or with `Execute()` is
+  not debugged: it runs to completion while the debugged program is
+  inside the call.
+- Breakpoints are compared with the full 32-bit program counter. On a
+  68000 or a 68010, which have a 24-bit address bus, a jump through a
+  pointer with flag bits in its top byte does not match a breakpoint on
+  the code it reaches.
+- gdb has no symbols for a library loaded from disk: see
+  `monitor segments` above for its addresses.
+- An overlay executable and a program started with
+  [`--workbench`](#-workbench) or [`--shell`](#-shell) are loaded
+  through the guest's `LoadSeg`, and their addresses are not reported
+  to gdb or by `monitor segments`: breakpoints by symbol name do not
+  work there. With `--workbench` or `--shell`, gdb's first stop is in
+  the startup code or the shell that loads the program, not at the
+  program's first instruction.
+- Watchpoints.
+
+A debugged program runs on the interpreter, about as fast as with
+`--no-jit`: [`--jit`](#-jit-no-jit) has no effect until gdb detaches.
+
+Off by default, and CLI-only: it is not settable from `~/.volamos`/
+`.volamos`. Cannot be combined with
+[`--timeout`](#-timeout-seconds-max-instructions-n), which would count
+the time the program spends stopped in the debugger; a `TIMEOUT` from a
+config file is ignored instead, with a note on stderr.
+`--max-instructions` still applies, and stops in gdb as `SIGXCPU`
+before ending the run.
 
 ## `--workbench`
 

@@ -801,6 +801,27 @@ pub fn install_host_break_handler() {
     }
 }
 
+/// Whether a host `SIGINT` is waiting to be folded into the guest
+/// ([`PENDING_HOST_BREAK`]), without taking it. For a caller that is
+/// itself waiting on the host with no guest running to deliver the break
+/// to, where Ctrl-C can only mean "stop waiting".
+pub fn host_break_pending() -> bool {
+    PENDING_HOST_BREAK.load(Ordering::SeqCst)
+}
+
+/// Takes a pending host `SIGINT` without delivering it, and says whether
+/// there was one: for a caller with no guest left to deliver it to.
+pub fn take_pending_host_break() -> bool {
+    PENDING_HOST_BREAK.swap(false, Ordering::SeqCst)
+}
+
+/// Puts back a host `SIGINT` that [`take_pending_host_break`] took, for
+/// the guest to receive after all: for a caller that held it while the
+/// guest was stopped.
+pub fn put_back_host_break() {
+    PENDING_HOST_BREAK.store(true, Ordering::SeqCst);
+}
+
 /// Atomically takes-and-clears [`PENDING_HOST_BREAK`]; if it was set,
 /// ORs [`SIGBREAKF_CTRL_C`] into the *main* task's `tc_SigRecvd` and
 /// wakes it if it is blocked in a `Wait` that includes the bit. Ctrl-C

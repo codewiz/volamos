@@ -1,0 +1,147 @@
+//! `--gdbserver` driven by a real gdb: `m68k-amigaos-gdb --batch` runs a
+//! session against `fixtures/gdbdemo` (see `fixtures/README.md`), and the
+//! test reads what gdb printed.
+//!
+//! `gdbserver_e2e.rs` pins down the packets. This checks what they add up
+//! to for the debugger people use: that its symbols land on the loaded
+//! program, and that its own way of stepping (temporary breakpoints at
+//! return addresses, single steps off a breakpoint) works out.
+//!
+//! It needs a gdb that reads hunk executables, which is not a tool this
+//! repository can assume. So the test is ignored by default, and a plain
+//! `cargo test` shows it as such. Run it where there is one:
+//!
+//! ```sh
+//! cargo test -p volamos --test gdbserver_gdb_e2e -- --ignored
+//! ```
+//!
+//! It takes the gdb `VOLAMOS_TEST_GDB` names, or `m68k-amigaos-gdb` from
+//! the `PATH`, and fails when there is neither.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+const GDBDEMO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/gdbdemo");
+
+/// The gdb to test with, if there is one.
+fn gdb() -> Option<PathBuf> {
+    if let Some(named) = std::env::var_os("VOLAMOS_TEST_GDB") {
+        return Some(PathBuf::from(named));
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("m68k-amigaos-gdb"))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Runs `fixtures/gdbdemo` under `--gdbserver 0` and gdb's `commands`
+/// against it, after `target remote`. Returns what gdb printed, what the
+/// program printed, and volamos's exit code.
+fn session(gdb: &PathBuf, commands: &[&str]) -> (String, String, Option<i32>) {
+    let mut volamos = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        // No `~/.volamos` of whoever runs the test.
+        .env_remove("HOME")
+        .args(["--gdbserver", "0", GDBDEMO])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run volamos");
+    let mut stderr = BufReader::new(volamos.stderr.take().unwrap());
+    let mut line = String::new();
+    stderr.read_line(&mut line).unwrap();
+    let addr = line
+        .trim_end()
+        .strip_prefix("volamos: gdbserver: waiting for gdb on ")
+        .unwrap_or_else(|| panic!("unexpected first line on stderr: {line:?}"));
+
+    let mut session = Command::new(gdb);
+    session.args(["--batch", "-nx", "-ex", "set pagination off"]);
+    session.args(["-ex", "set confirm off"]);
+    session.args(["-ex", &format!("target remote {addr}")]);
+    for command in commands {
+        session.args(["-ex", command]);
+    }
+    let out = session
+        .arg(GDBDEMO)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run gdb");
+    let gdb_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut program_output = String::new();
+    volamos
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut program_output)
+        .unwrap();
+    let code = volamos.wait().unwrap().code();
+    (gdb_output, program_output, code)
+}
+
+#[test]
+#[ignore = "needs m68k-amigaos-gdb: on the PATH, or named by VOLAMOS_TEST_GDB"]
+fn gdb_breaks_steps_and_reads_data_in_a_program_with_debug_information() {
+    let gdb = gdb().expect("no m68k-amigaos-gdb on the PATH and no VOLAMOS_TEST_GDB");
+
+    let (output, program_output, code) = session(
+        &gdb,
+        &[
+            "break main",
+            "break triple",
+            "continue",
+            // Over a dos.library call: gdb steps into the vector, then
+            // waits at the return address, which volamos returns to.
+            "next",
+            "next",
+            "continue",
+            "bt",
+            "print initialized",
+            "print uninitialized",
+            "finish",
+            "delete",
+            "next",
+            "next",
+            "next",
+            "print total",
+            "print uninitialized",
+            "info registers pc",
+            "continue",
+        ],
+    );
+
+    let expected = [
+        // Symbols land on the loaded code: breakpoints by name stop there.
+        "Breakpoint 1, main () at gdbdemo.c:",
+        // The two `next`s: onto the PutStr line, then over the call.
+        "PutStr(\"starting\\n\");",
+        "for (int i = 1; i <= 3; i++) {",
+        "Breakpoint 2, triple (n=1) at gdbdemo.c:",
+        "#1  ",
+        " in main () at gdbdemo.c:",
+        // And on the loaded data and BSS.
+        "$1 = 42",
+        "$2 = 0",
+        "Value returned is $3 = 3",
+        // Two more passes of the loop, stepped by line.
+        "$4 = 9",
+        "$5 = 3",
+        "<main+",
+        "exited normally",
+    ];
+    let mut rest = output.as_str();
+    for text in expected {
+        let Some(at) = rest.find(text) else {
+            panic!("{text:?} missing, or out of order, in gdb's output:\n{output}");
+        };
+        rest = &rest[at + text.len()..];
+    }
+    assert_eq!(program_output, "starting\ntotal=18 uninitialized=6\n");
+    assert_eq!(code, Some(0));
+}
