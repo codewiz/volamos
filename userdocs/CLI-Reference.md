@@ -1853,9 +1853,9 @@ exited or failed keeps its own result and exit code, whatever gdb does
 next. Ctrl-C in volamos's own
 terminal while it waits for gdb ends the wait, also with exit code 98.
 Typed while the program is stopped in gdb, it is discarded: the program
-gets no break signal for it when gdb resumes it. A stop after a single
-step is the exception, since gdb runs `step` and `next` as a series of
-them: the program gets a Ctrl-C typed then. Typed twice during one
+gets no break signal for it when gdb resumes it. Except after a single
+step: gdb runs `step` and `next` as a series of single steps, so a Ctrl-C
+typed between them goes to the program. Typed twice during one
 stop, it terminates volamos, as two in a row do at any time.
 
 With [`--cpu-library`](#-cpu-library-file), the library is opened before
