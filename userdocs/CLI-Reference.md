@@ -707,13 +707,18 @@ $ echo $?
 ```
 
 A program that sleeps in library calls between a few instructions (a
-`Delay()` loop) is stopped by `--timeout` as the call it is in returns,
-with the same report.
+`Delay()` loop, with each sleep shorter than the second below) is
+stopped by `--timeout` as the call it is in returns, with the same
+report. So is a program that is running slowly -- under
+`--sanitize`, or on a loaded machine: `--timeout` decides by whether
+the program is executing instructions, not by how fast, and a program
+that is gets the report above with its location, however long its
+next check takes to come round.
 
 A program blocked inside a library call that waits on the host, such
 as reading the console or waiting on a socket, isn't running
-instructions. `--timeout` ends it one second after the deadline,
-without a guest location
+instructions. `--timeout` ends it once that one call has been waiting
+for a second past the deadline, without a guest location
 (`timed out after 5s, while blocked in a library call waiting on the
 host`). The terminal is restored and the temporary `RAM:` is removed
 either way. The config keys are `TIMEOUT` and `MAX_INSTRUCTIONS`.
