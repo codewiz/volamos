@@ -86,8 +86,12 @@
 //! retype them -- explicit flags on the command line always win, then
 //! the cwd file, then the program-directory file, then the global one
 //! -- see [`config`]'s module doc for the exact grammar and merge
-//! semantics.
+//! semantics. `--config FILE` reads that file instead, and
+//! `--no-config` reads none (issue #457). `--completions SHELL` and
+//! `--man-page` print shell integration generated from the same clap
+//! definition and exit without a `<program>` (see [`completions`]).
 
+mod completions;
 mod config;
 mod gdbserver;
 
@@ -95,7 +99,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Parser, ValueHint};
 
 use volamos_core::backend::{CpuType, M68kCpu, TRAP_TABLE_END, address_mask, addressable_bytes};
 use volamos_core::dispatch::{Runtime, StartConfig, TraceEvent, install_line_f_decline_stub};
@@ -1340,20 +1344,75 @@ struct Cli {
     )]
     net: bool,
 
+    /// Read this config file instead of ./.volamos, <program-dir>/.volamos and ~/.volamos
+    #[arg(
+        long = "config",
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        conflicts_with = "no_config",
+        help_heading = "Configuration",
+        long_help = "Read FILE as the only config file, instead of the usual ./.volamos, \
+                      <program-dir>/.volamos and ~/.volamos. Unlike those, it must exist. \
+                      Relative paths in it resolve against its own directory, and flags on \
+                      this command line still win over it."
+    )]
+    config: Option<PathBuf>,
+
+    /// Read no config file at all
+    #[arg(
+        long = "no-config",
+        action = ArgAction::SetTrue,
+        help_heading = "Configuration",
+        long_help = "Read no config file at all: neither ./.volamos, <program-dir>/.volamos \
+                      nor ~/.volamos. Only this command line and the built-in defaults apply, \
+                      which makes a run reproducible on another machine."
+    )]
+    no_config: bool,
+
+    /// Print a completion script for SHELL and exit
+    #[arg(
+        long = "completions",
+        value_name = "SHELL",
+        exclusive = true,
+        help_heading = "Shell integration",
+        long_help = "Print a completion script for SHELL (bash, elvish, fish, powershell or \
+                      zsh) to standard output and exit. No <program> is needed."
+    )]
+    completions: Option<clap_complete::Shell>,
+
+    /// Print the volamos(1) man page and exit
+    #[arg(
+        long = "man-page",
+        action = ArgAction::SetTrue,
+        exclusive = true,
+        help_heading = "Shell integration",
+        long_help = "Print the volamos(1) man page, in roff, to standard output and exit. No \
+                      <program> is needed."
+    )]
+    man_page: bool,
+
     /// Print version information and exit
     #[arg(long = "version", action = ArgAction::Version)]
     version: Option<bool>,
 
     /// The AmigaOS hunk executable to run
-    #[arg(value_name = "program")]
-    program: String,
+    ///
+    /// Required, except with `--completions` or `--man-page`: clap skips
+    /// the required check when an `exclusive` flag is given, so this is
+    /// an `Option` that `main` unwraps once those have been handled.
+    #[arg(value_name = "program", required = true, value_hint = ValueHint::FilePath)]
+    program: Option<String>,
 
     /// Arguments passed verbatim to the guest program's own command line
     ///
     /// Everything after `<program>`, including tokens that look like flags
     /// (e.g. `volamos prog -v`), is passed through untouched -- this is
     /// NOT re-parsed by volamos's own flag parser.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_hint = ValueHint::AnyPath
+    )]
     guest_args: Vec<String>,
 }
 
@@ -1386,6 +1445,21 @@ fn value_flag_spellings() -> &'static [String] {
     })
 }
 
+/// The letters of the value-taking short flags in [`Cli`] (`V`, `a`), from
+/// [`value_flag_spellings`]. Computed once per process.
+fn value_short_letters() -> &'static [char] {
+    static LETTERS: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
+    LETTERS.get_or_init(|| {
+        value_flag_spellings()
+            .iter()
+            .filter_map(|s| {
+                let s = s.strip_prefix('-')?;
+                (!s.starts_with('-') && s.chars().count() == 1).then(|| s.chars().next())?
+            })
+            .collect()
+    })
+}
+
 /// For a grouped short-flag token (`-vV`, `-sa`, `-vVFOO:/tmp`): clap
 /// reads the cluster left to right, and the first flag that takes a
 /// value ends it -- the rest of the token is that value (`-VFOO:/tmp`),
@@ -1400,16 +1474,7 @@ fn short_cluster_takes_next_token(arg: &str) -> Option<bool> {
     if rest.starts_with('-') || rest.chars().count() < 2 {
         return None;
     }
-    static VALUE_SHORTS: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
-    let value_shorts = VALUE_SHORTS.get_or_init(|| {
-        value_flag_spellings()
-            .iter()
-            .filter_map(|s| {
-                let s = s.strip_prefix('-')?;
-                (!s.starts_with('-') && s.chars().count() == 1).then(|| s.chars().next())?
-            })
-            .collect()
-    });
+    let value_shorts = value_short_letters();
     let mut chars = rest.chars().peekable();
     while let Some(c) = chars.next() {
         if value_shorts.contains(&c) {
@@ -1606,7 +1671,8 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
             libs_dir: cli.libs_dir,
             cpu_library: cli.cpu_library,
         },
-        cli.program,
+        cli.program
+            .expect("clap requires <program> unless --completions/--man-page ended the run"),
         cli.guest_args,
     )
 }
@@ -2188,6 +2254,8 @@ fn parse_args_raw(args: impl Iterator<Item = String>) -> Result<RawParsedArgs, S
     // consumed it via `args.next()` before calling this).
     let argv = std::iter::once("volamos".to_string()).chain(before);
     match Cli::try_parse_from(argv) {
+        // Like --help: output instead of a run, so nothing to return.
+        Ok(cli) if cli.completions.is_some() || cli.man_page => Err(String::new()),
         Ok(mut cli) => {
             cli.guest_args = guest_args;
             Ok(cli_to_raw(cli))
@@ -3946,6 +4014,33 @@ impl io::Write for GuestStdout<'_> {
     }
 }
 
+/// `--completions SHELL`: see [`completions`].
+fn print_completions(shell: clap_complete::Shell) -> io::Result<()> {
+    use io::Write;
+    io::stdout().write_all(completions::script(shell).as_bytes())
+}
+
+/// `--man-page`: `volamos(1)` in roff, rendered by clap_mangen from
+/// [`Cli`], so it lists the same flags and long help as `--help`.
+fn print_man_page() -> io::Result<()> {
+    use clap::CommandFactory;
+    clap_mangen::Man::new(Cli::command()).render(&mut io::stdout())
+}
+
+/// The exit status after `--completions`/`--man-page` wrote `what`. A
+/// reader that stops early (`volamos --man-page | head`) closes the pipe,
+/// and that isn't a failure.
+fn generated_output_status(what: &str, written: io::Result<()>) -> ExitCode {
+    match written {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("volamos: couldn't write the {what}: {e}");
+            ExitCode::from(RUNTIME_ERROR_EXIT_CODE)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // Host SIGINT -> guest SIGBREAKF_CTRL_C (Phase 3 stage 5), with
     // SIGTERM/a second SIGINT forcing immediate termination (issue
@@ -3992,6 +4087,17 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
+    if let Some(shell) = cli.completions {
+        return generated_output_status("completion script", print_completions(shell));
+    }
+    if cli.man_page {
+        return generated_output_status("man page", print_man_page());
+    }
+    let config_source = match (cli.config.take(), cli.no_config) {
+        (Some(path), _) => config::ConfigSource::File(path),
+        (None, true) => config::ConfigSource::None,
+        (None, false) => config::ConfigSource::Lookup,
+    };
     if cli.fpsp_emulate_old_spelling {
         eprintln!(
             "volamos: --fpsp-emulate is now called --fpsp (the old name still works) -- \
@@ -4017,7 +4123,7 @@ fn main() -> ExitCode {
         guest_args,
     ) = cli_to_raw(cli);
 
-    let file_overrides = match config::load_all(&program) {
+    let file_overrides = match config::load_from(&config_source, &program) {
         Ok(overrides) => overrides,
         Err(msg) => {
             eprintln!("volamos: {msg}");
@@ -5163,6 +5269,8 @@ mod tests {
             "--libs-dir",
             "--cpu-library",
             "--gdbserver",
+            "--config",
+            "--completions",
         ];
         expected.sort_unstable();
         assert_eq!(spellings, expected);

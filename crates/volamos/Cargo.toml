@@ -15,6 +15,9 @@ path = "src/main.rs"
 volamos-core = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 gdbstub = "0.7"
+# --completions and --man-page generate from the same clap definition.
+clap_complete = "4"
+clap_mangen = "0.3"
 
 # Opens the pseudo-terminal for tests/setmode_raw_e2e.rs (a unix-only test).
 [target.'cfg(unix)'.dev-dependencies]

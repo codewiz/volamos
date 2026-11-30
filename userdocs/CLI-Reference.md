@@ -12,8 +12,10 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--sanitize-uninit] [--sanitize-lowmem] [--sanitize-wild]
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
         [--emu68-debug] [--stack-report] [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net]
-        [--workbench] [--shell]
+        [--workbench] [--shell] [--config FILE|--no-config]
         <program> [args...]
+volamos --completions bash|elvish|fish|powershell|zsh
+volamos --man-page
 ```
 
 `volamos --help` prints this same reference from the binary itself, and
@@ -36,7 +38,8 @@ the next token is `<program>` no matter what it looks like).
 
 Every flag below can also be given a default value in `~/.volamos`/
 `.volamos` instead of retyping it every run — see
-[Configuration Files](Configuration.md).
+[Configuration Files](Configuration.md). `--config` and `--no-config`
+choose which of those files are read.
 
 ## Exit codes
 
@@ -2048,6 +2051,41 @@ from [amiga-tools](https://github.com/sidick/amiga-tools)).
 - Not supported yet: aliases (`Alias` fails with `Can't set`),
   background commands (`Run`) and pipes, which need a second Shell
   process, and more than one Shell (`NewShell`/`NewCLI`).
+
+## `--config FILE`, `--no-config`
+
+By default volamos reads `./.volamos`, the `.volamos` next to
+`<program>` and `~/.volamos` (see [Configuration Files](Configuration.md)).
+
+- `--config FILE` reads `FILE` instead of all three. Unlike those, it
+  must exist: a missing `FILE` is an error (exit code 98). Relative
+  host paths in it resolve against its own directory, like any config
+  file's.
+- `--no-config` reads no config file at all, so only the command line
+  and the built-in defaults apply.
+
+Flags on the command line still win over `FILE`, and the two can't be
+given together. Use either when a run mustn't depend on whose home
+directory or working directory it happens in: a test, a CI job, or a
+bug report that has to reproduce on someone else's machine.
+
+```sh
+volamos --no-config --cpu 68020 crash-repro args
+volamos --config ci/volamos.conf toolchain/PhxAss src/main.s
+```
+
+## `--completions SHELL`, `--man-page`
+
+`--completions SHELL` prints a completion script for `bash`, `elvish`,
+`fish`, `powershell` or `zsh`, and `--man-page` prints the `volamos(1)`
+man page in roff. Both write to standard output, exit, and take no
+`<program>`. See [Installation](Installation.md#shell-completions-and-man-page)
+for where to put them.
+
+In bash, zsh and fish, completion offers volamos's flags only before
+`<program>`. After it, every word is the guest's, so those shells
+complete file names. The elvish and PowerShell scripts still offer
+volamos's flags there.
 
 ## No flags at all
 

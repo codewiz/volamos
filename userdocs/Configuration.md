@@ -7,7 +7,10 @@ binary being launched (in `<program>`'s own containing directory)
 overrides it, so a toolchain installation can carry its own settings;
 a `.volamos` file in the current directory overrides both for
 per-project settings; an explicit flag on the command line always
-wins over all three. No config file can choose *what to run* —
+wins over all three. `--config FILE` and `--no-config` replace the lookup, for runs that
+must not depend on any of these files (see
+[below](#choosing-which-files-are-read)). No config file can choose
+*what to run* —
 `<program>`/`[args...]` are never config-file settable, only the
 scaffolding flags around them.
 
@@ -142,6 +145,22 @@ value wins (`--var` over `./.volamos`, and so on down). Within one
 source the last line for a name wins. Leading and trailing whitespace
 around a config-file value is trimmed, so a value that needs it has to
 be given with `--var`.
+
+## Choosing which files are read
+
+`--config FILE` reads `FILE` as the only config file, in place of
+`./.volamos`, the program-directory file and `~/.volamos`. It follows
+the same grammar, and its relative host paths resolve against its own
+directory. Unlike the usual three, it must exist. `--no-config` reads
+none at all. Either way, flags on the command line still win.
+
+```sh
+# A CI job that ignores whatever ~/.volamos the runner has:
+volamos --config ci/volamos.conf toolchain/PhxAss src/main.s
+
+# A bug report: no config file, every setting on the command line.
+volamos --no-config --cpu 68020 --stack 64K crash-repro args
+```
 
 ## Errors
 

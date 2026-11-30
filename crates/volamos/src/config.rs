@@ -43,6 +43,13 @@
 //! twice: if two sources name the same file (cwd == program dir, or
 //! either == `$HOME`), only the highest-precedence occurrence is
 //! consulted -- see [`load_all`].
+//!
+//! **Choosing the files** (issue #457): `--config FILE` replaces the
+//! three-file lookup with FILE alone, which must exist, and
+//! `--no-config` reads nothing -- see [`ConfigSource`]. Both exist for
+//! runs that must not depend on whoever's home directory or working
+//! directory they happen in: tests, CI, and a bug report that has to
+//! reproduce elsewhere.
 
 use std::path::{Path, PathBuf};
 
@@ -471,6 +478,31 @@ fn load(path: &Path) -> Result<Option<Overrides>, String> {
 pub(crate) fn load_all(program: &str) -> Result<Overrides, String> {
     // Highest precedence first.
     load_candidates([local_path(), program_dir_path(program), global_path()])
+}
+
+/// Which config files a run reads: `--config`/`--no-config` from the
+/// command line, or neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigSource {
+    /// The usual three-file lookup, [`load_all`].
+    Lookup,
+    /// `--config FILE`: this file alone. Being named explicitly, a
+    /// missing one is an error rather than an absent source.
+    File(PathBuf),
+    /// `--no-config`: no file at all.
+    None,
+}
+
+/// Loads the config files `source` selects, for `program`.
+pub(crate) fn load_from(source: &ConfigSource, program: &str) -> Result<Overrides, String> {
+    match source {
+        ConfigSource::Lookup => load_all(program),
+        ConfigSource::File(path) => match load(path)? {
+            Some(overrides) => Ok(overrides),
+            None => Err(format!("config file {} doesn't exist", path.display())),
+        },
+        ConfigSource::None => Ok(Overrides::default()),
+    }
 }
 
 /// [`load_all`]'s environment-free core: loads and merges candidate
@@ -1169,6 +1201,39 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(merged, Overrides::default());
+    }
+
+    // --- ConfigSource: --config / --no-config (issue #457) ---
+
+    #[test]
+    fn an_explicit_config_file_is_read_alone_and_anchored_to_its_directory() {
+        let dir = TempDir::new("explicit");
+        let path = dir.path().join("ci.conf");
+        std::fs::write(&path, "STACK=8K\nVOLUME=SRC:src\n").unwrap();
+        let overrides =
+            load_from(&ConfigSource::File(path), "/nowhere/near/prog").expect("file exists");
+        assert_eq!(overrides.stack_size, Some(8 * 1024));
+        assert_eq!(
+            overrides.volumes,
+            vec![("SRC".to_string(), dir.path().join("src"))]
+        );
+    }
+
+    #[test]
+    fn a_missing_explicit_config_file_is_an_error() {
+        let dir = TempDir::new("explicit-missing");
+        let path = dir.path().join("absent.conf");
+        let err = load_from(&ConfigSource::File(path.clone()), "prog").unwrap_err();
+        assert_eq!(err, format!("config file {} doesn't exist", path.display()));
+    }
+
+    #[test]
+    fn no_config_reads_nothing_even_beside_a_program_dir_file() {
+        let dir = TempDir::new("no-config");
+        std::fs::write(dir.path().join(".volamos"), "STACK=8K\n").unwrap();
+        let program = dir.path().join("prog");
+        let overrides = load_from(&ConfigSource::None, program.to_str().unwrap()).unwrap();
+        assert_eq!(overrides, Overrides::default());
     }
 
     // --- built_in_defaults (issue #43) ---

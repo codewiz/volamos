@@ -128,6 +128,30 @@ propagated its exit code (`0`) back to your shell.
 echo $?   # 0
 ```
 
+## Shell completions and man page
+
+volamos generates its own completion scripts and man page, so they
+always match the binary you have:
+
+```sh
+# bash
+volamos --completions bash > ~/.local/share/bash-completion/completions/volamos
+# zsh: any directory on $fpath; the file must be called _volamos
+volamos --completions zsh > ~/.zfunc/_volamos
+# fish
+volamos --completions fish > ~/.config/fish/completions/volamos.fish
+# PowerShell: add to your $PROFILE
+volamos --completions powershell | Out-String | Invoke-Expression
+
+# man page
+mkdir -p ~/.local/share/man/man1
+volamos --man-page > ~/.local/share/man/man1/volamos.1
+```
+
+`elvish` is supported as well. In bash, zsh and fish, completion stops
+offering volamos's flags after `<program>`, whose arguments belong to
+the guest. See [`--completions`](CLI-Reference.md#-completions-shell-man-page).
+
 ## Next steps
 
 - [Getting Started](Getting-Started.md) — run a guest program that
