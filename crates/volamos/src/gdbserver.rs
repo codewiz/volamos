@@ -912,7 +912,7 @@ impl ConnectionExt for GdbConnection {
 }
 
 impl Drop for GdbConnection {
-    /// gdbstub leaves the acknowledgment of a kill packet unflushed.
+    /// gdbstub does not flush its reply to a kill packet.
     fn drop(&mut self) {
         let _ = Connection::flush(self);
     }
@@ -964,9 +964,8 @@ impl<'a> BlockingEventLoop for EventLoop<'a> {
 /// loopback interface, `ADDR:PORT` (`0.0.0.0:2345`, `[::1]:2345`,
 /// `localhost:2345`) on the given one; a host name resolves to its
 /// first IPv4 address, or its first address if it has none. Anyone who
-/// can reach the port can read and write the
-/// guest's memory and registers, so other interfaces must be requested
-/// explicitly.
+/// can reach the port can read and write the guest's memory and
+/// registers, so other interfaces must be requested explicitly.
 pub fn parse_listen_address(arg: &str) -> Result<SocketAddr, String> {
     // `:PORT` as well as `PORT`, as gdb's `target remote :PORT` has it.
     if let Ok(port) = arg.strip_prefix(':').unwrap_or(arg).parse::<u16>() {
