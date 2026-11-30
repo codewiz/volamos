@@ -58,6 +58,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::Write;
+use std::time::Instant;
 
 use crate::backend::{TRAP_TABLE_BASE, TRAP_TABLE_END};
 use crate::bsdsocket::BsdSocketState;
@@ -2507,6 +2508,60 @@ impl From<DispatchError> for RuntimeError {
     }
 }
 
+/// Stop conditions for [`Runtime::run_debug`].
+///
+/// Not `Copy`: the budget is decremented in place, and a copy would
+/// keep the stale count.
+#[derive(Debug)]
+pub struct DebugLimits<'a> {
+    /// Return before the instruction at any of these addresses
+    /// ([`DebugStop::Breakpoint`]).
+    pub breakpoints: &'a [u32],
+    /// Return once this many instructions have executed
+    /// ([`DebugStop::BudgetExhausted`]). Decremented in place, so the
+    /// caller can read the remainder. With 0, nothing runs.
+    ///
+    /// A library call serviced by the host counts as one instruction.
+    /// Guest code run by a call (a hook, a disk library's function, an
+    /// interrupt server) is counted normally, and breakpoints in it
+    /// stop. The runtime's stubs, which such code returns through, are
+    /// not counted and never reported as a stop.
+    pub budget: u64,
+    /// Return after the first library call that ends past this time,
+    /// also with [`DebugStop::BudgetExhausted`].
+    ///
+    /// The budget bounds the time spent in guest instructions, but not
+    /// in library calls: a guest that sleeps in `Delay` between a few
+    /// instructions would take days to exhaust a budget sized for a
+    /// fraction of a second. A caller that must poll something else
+    /// meanwhile, such as a debugger's connection, sets both.
+    pub deadline: Option<Instant>,
+}
+
+/// Whether `pc` is one of the runtime's stubs. Guest code returns
+/// through them, and they are hidden from a debugger.
+fn is_runtime_stub(pc: u32) -> bool {
+    matches!(
+        pc,
+        EXIT_STUB_ADDR | CONTINUATION_STUB_ADDR | TASK_EXIT_STUB_ADDR | LINE_F_DECLINE_STUB_ADDR
+    )
+}
+
+/// Why [`Runtime::run_debug`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugStop {
+    /// The guest program ended, with this exit code.
+    Exited(i32),
+    /// Execution reached a breakpoint. The instruction there has not
+    /// executed.
+    Breakpoint {
+        /// The breakpoint's address, which is the current program counter.
+        pc: u32,
+    },
+    /// The budget is exhausted, or the deadline passed.
+    BudgetExhausted,
+}
+
 /// Start-up configuration for [`Runtime::new`]: everything about a guest
 /// program invocation that isn't already implied by the loaded hunks
 /// themselves (the CPU and memory are supplied separately).
@@ -2679,6 +2734,19 @@ pub struct Runtime<C: Cpu> {
     /// default: it costs a `BTreeMap` lookup per dispatched library call,
     /// which every run that doesn't want the report shouldn't pay for.
     stack_report_enabled: bool,
+    /// The address of the [`DebugStop::Breakpoint`] the last
+    /// [`Self::run_debug`] returned, if any: resuming from it executes
+    /// the instruction under the breakpoint.
+    stopped_at_breakpoint: Option<u32>,
+    /// The vector of a retried call that the last [`Self::run_debug`]
+    /// stopped on before the retry: a `run_debug` that starts there
+    /// performs it, without reporting a breakpoint on the vector again.
+    /// Separate from [`Self::stopped_at_breakpoint`], which
+    /// [`Self::forget_breakpoint_stop`] clears.
+    parked_retry: Option<u32>,
+    /// The address of the trap being handled, or of the last one
+    /// handled: see [`Self::failure_pc`].
+    trap_pc: u32,
     /// `--timeout`/`--max-instructions` (issue #453), shared with the
     /// CPU: see [`Self::set_run_limits`].
     run_limits: crate::cpu::RunLimits,
@@ -3570,6 +3638,9 @@ impl<C: Cpu + 'static> Runtime<C> {
             timers: exectask::PendingTimers::new(),
             host_break_folding: false,
             stack_report_enabled: false,
+            stopped_at_breakpoint: None,
+            parked_retry: None,
+            trap_pc: 0,
             run_limits: crate::cpu::RunLimits::default(),
             stack_usage: BTreeMap::new(),
             top_seglist: 0,
@@ -4276,16 +4347,8 @@ impl<C: Cpu + 'static> Runtime<C> {
         let Some(library) = self.registry.loaded_library(name) else {
             return Vec::new();
         };
-        self.dos
-            .seglists
-            .get(&library.seglist_bptr)
-            .into_iter()
-            .flatten()
-            .filter_map(|&alloc| {
-                self.heap
-                    .size_of_live_alloc(alloc)
-                    .map(|size| (alloc, alloc + size))
-            })
+        self.seglist_allocations(library.seglist_bptr)
+            .map(|(alloc, size)| (alloc, alloc + size))
             .collect()
     }
 
@@ -4544,6 +4607,74 @@ impl<C: Cpu + 'static> Runtime<C> {
         &self.mem
     }
 
+    /// The CPU, for a debugger to read the registers of a stopped guest.
+    pub fn cpu(&self) -> &C {
+        &self.cpu
+    }
+
+    /// Mutable access to the CPU, for a debugger to change the registers
+    /// of a stopped guest.
+    pub fn cpu_mut(&mut self) -> &mut C {
+        &mut self.cpu
+    }
+
+    /// Forgets that the last [`Self::run_debug`] returned a
+    /// [`DebugStop::Breakpoint`], so the next call compares its start
+    /// address normally. For a caller that ran the guest to an address
+    /// with a breakpoint of its own before handing it to a debugger.
+    pub fn forget_breakpoint_stop(&mut self) {
+        self.stopped_at_breakpoint = None;
+    }
+
+    /// The libraries loaded from disk so far, sorted by name, each with
+    /// the address and size of its segments' contents in hunk order, for
+    /// a debugger to locate a library's code and data.
+    pub fn loaded_library_segments(&self) -> Vec<(String, Vec<(u32, u32)>)> {
+        let mut libraries: Vec<_> = self
+            .registry
+            .loaded
+            .iter()
+            .map(|(name, library)| {
+                let segments = self
+                    .seglist_allocations(library.seglist_bptr)
+                    .map(|(alloc, size)| {
+                        let header = crate::dosseg::SEG_HEADER_SIZE;
+                        (alloc + header, size.saturating_sub(header))
+                    })
+                    .collect();
+                (name.clone(), segments)
+            })
+            .collect();
+        libraries.sort();
+        libraries
+    }
+
+    /// The address and size of each allocation of the segment list at
+    /// `seglist_bptr` as recorded by the loader, header included.
+    fn seglist_allocations(&self, seglist_bptr: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.dos
+            .seglists
+            .get(&seglist_bptr)
+            .into_iter()
+            .flatten()
+            .filter_map(|&alloc| {
+                self.heap
+                    .size_of_live_alloc(alloc)
+                    .map(|size| (alloc, size))
+            })
+    }
+
+    /// The address of the faulting instruction of a run that ended in
+    /// `error`, for a debugger to show: the program counter is already
+    /// past an instruction that trapped.
+    pub fn failure_pc(&self, error: &RuntimeError) -> u32 {
+        match error {
+            RuntimeError::UnexpectedStop { pc, .. } | RuntimeError::LimitReached { pc, .. } => *pc,
+            // Raised while handling a trap: a library's vector, mostly.
+            RuntimeError::Dispatch(_) => self.trap_pc,
+        }
+    }
+
     /// The guest's accumulated emulated cycle count, and the clock rate
     /// it was counted at in Hz -- `None` unless the run was configured
     /// with a clock rate (`--clock-mhz`, see
@@ -4757,8 +4888,82 @@ impl<C: Cpu + 'static> Runtime<C> {
     pub fn run(
         &mut self,
         out: &mut dyn Write,
-        mut trace: Option<&mut dyn FnMut(&TraceEvent)>,
+        trace: Option<&mut dyn FnMut(&TraceEvent)>,
     ) -> Result<i32, RuntimeError> {
+        match self.run_until_stop(out, trace, None)? {
+            DebugStop::Exited(code) => Ok(code),
+            stop => Err(RuntimeError::UnexpectedStop {
+                reason: format!("the CPU reported a debugger's stop ({stop:?}) to a run with none"),
+                pc: self.cpu.pc(),
+            }),
+        }
+    }
+
+    /// Runs the guest program for a debugger: like [`Runtime::run`], but
+    /// also stops on the conditions in `limits` (see [`DebugLimits`]).
+    ///
+    /// Call it again to resume from a [`DebugStop::Breakpoint`] or a
+    /// [`DebugStop::BudgetExhausted`]. After a `Breakpoint`, the
+    /// instruction under it executes even if the breakpoint is still
+    /// set, so the call makes progress, unless the caller has changed
+    /// the program counter since. Any other start address is compared
+    /// against the breakpoints: one on the program's entry point stops
+    /// the first call. A budget of `1` is a single step.
+    ///
+    /// An `Err` leaves the registers and memory in the state of the
+    /// failure, for the debugger to show.
+    pub fn run_debug(
+        &mut self,
+        out: &mut dyn Write,
+        trace: Option<&mut dyn FnMut(&TraceEvent)>,
+        limits: &mut DebugLimits<'_>,
+    ) -> Result<DebugStop, RuntimeError> {
+        self.run_until_stop(out, trace, Some(limits))
+    }
+
+    fn run_until_stop(
+        &mut self,
+        out: &mut dyn Write,
+        mut trace: Option<&mut dyn FnMut(&TraceEvent)>,
+        mut debug: Option<&mut DebugLimits<'_>>,
+    ) -> Result<DebugStop, RuntimeError> {
+        use crate::cpu::WatchStart;
+        self.tasks.set_debugged(debug.is_some());
+        // A budget of 0 runs nothing and keeps the resume state: the next
+        // call still gets past a breakpoint it stopped at.
+        if let Some(limits) = &debug
+            && limits.budget == 0
+        {
+            let pc = self.cpu.pc();
+            if self.stopped_at_breakpoint != Some(pc) {
+                // The caller has changed the program counter since: a
+                // return to that address stops there again.
+                self.stopped_at_breakpoint = None;
+                if self.parked_retry != Some(pc)
+                    && limits.breakpoints.contains(&pc)
+                    && !is_runtime_stub(pc)
+                {
+                    self.stopped_at_breakpoint = Some(pc);
+                    return Ok(DebugStop::Breakpoint { pc });
+                }
+            }
+            return Ok(DebugStop::BudgetExhausted);
+        }
+        // The `WatchStart` of the next `Cpu::run_watched` call.
+        let pc = self.cpu.pc();
+        let past_a_breakpoint = self.stopped_at_breakpoint.take() == Some(pc);
+        // Cleared even if it is for another address: a run that starts
+        // elsewhere abandons that retry.
+        let calling_again = self.parked_retry.take() == Some(pc);
+        let mut start = if past_a_breakpoint || calling_again {
+            WatchStart::Resume
+        } else {
+            WatchStart::Fresh
+        };
+        let mut handled_trap = false;
+        // Set while the budget holds one extra instruction, added to run
+        // a stub's trap and removed once the trap has run.
+        let mut stub_credit = false;
         loop {
             // Issue #237: `self.tasks.commit()` (inside `apply_pending_
             // task_switch`/its `tc_Switch`-deferred continuation) is the
@@ -4769,10 +4974,89 @@ impl<C: Cpu + 'static> Runtime<C> {
             // `self.task` is always correct by the time anything below
             // uses it, however a switch got here.
             self.task = self.tasks.current();
-            match self.cpu.run(&mut self.mem) {
+            let stop = match &mut debug {
+                None => self.cpu.run(&mut self.mem),
+                Some(limits) => {
+                    // The trap handling below ends by setting the program
+                    // counter (a library call's return, a task switch, an
+                    // exception vector), which retires the trapping
+                    // instruction. The exception is a retried call: its
+                    // vector is the resume address, the call has not
+                    // completed, and its breakpoint was already reported.
+                    if handled_trap {
+                        // A stub's trap is not a guest instruction, and
+                        // is not counted.
+                        let stub = is_runtime_stub(self.trap_pc);
+                        start = if self.tasks.take_retry(self.task, self.cpu.pc()) {
+                            WatchStart::Resume
+                        } else if stub {
+                            WatchStart::Fresh
+                        } else {
+                            WatchStart::AfterTrap
+                        };
+                    }
+                    // Past the deadline, grant only the budget needed to
+                    // count the trapping instruction (if it is counted)
+                    // and compare the address: no guest instruction runs.
+                    let late = handled_trap
+                        && limits
+                            .deadline
+                            .is_some_and(|deadline| Instant::now() >= deadline);
+                    let granted = match (late, start) {
+                        (false, _) => limits.budget,
+                        (true, WatchStart::AfterTrap) => limits.budget.min(1),
+                        (true, _) => 0,
+                    };
+                    let mut left = granted;
+                    let stop =
+                        self.cpu
+                            .run_watched(&mut self.mem, limits.breakpoints, &mut left, start);
+                    limits.budget -= granted - left;
+                    // A retry the budget did not reach stays pending: the
+                    // next `run_debug` that starts there performs it.
+                    let pc = self.cpu.pc();
+                    if start == WatchStart::Resume && granted == 0 && !is_runtime_stub(pc) {
+                        self.parked_retry = Some(pc);
+                    }
+                    stop
+                }
+            };
+            handled_trap = true;
+            match stop {
                 StopReason::Step => unreachable!(
                     "Cpu::run only returns once execution stops (Trap or Halted), never Step"
                 ),
+                // The runtime's stubs are hidden from the debugger, which
+                // can have a breakpoint on one: the return address of
+                // `main`, or of a hook. The stub's trap runs, and the
+                // breakpoint is not reported.
+                StopReason::WatchedPc { pc } if is_runtime_stub(pc) => {
+                    start = WatchStart::Resume;
+                    handled_trap = false;
+                    continue;
+                }
+                StopReason::WatchedPc { pc } => {
+                    self.stopped_at_breakpoint = Some(pc);
+                    return Ok(DebugStop::Breakpoint { pc });
+                }
+                StopReason::BudgetExhausted => {
+                    // A step does not end on a stub either: the stub's
+                    // trap runs as part of the same step.
+                    let at_stub = is_runtime_stub(self.cpu.pc());
+                    match &mut debug {
+                        Some(limits) if at_stub => {
+                            // A budget of `u64::MAX` was not exhausted:
+                            // the deadline passed. It needs no extra
+                            // instruction, and adding one would overflow.
+                            stub_credit = limits.budget < u64::MAX;
+                            limits.budget += u64::from(stub_credit);
+                            start = WatchStart::Resume;
+                            handled_trap = false;
+                            continue;
+                        }
+                        _ => return Ok(DebugStop::BudgetExhausted),
+                    }
+                }
                 StopReason::Halted => {
                     return Err(RuntimeError::UnexpectedStop {
                         reason: "CPU halted".to_string(),
@@ -4798,9 +5082,17 @@ impl<C: Cpu + 'static> Runtime<C> {
                     });
                 }
                 StopReason::Trap(info) => {
+                    self.trap_pc = info.pc;
+                    // The stub's trap has run: remove the extra
+                    // instruction, before any return below.
+                    if std::mem::take(&mut stub_credit)
+                        && let Some(limits) = debug.as_deref_mut()
+                    {
+                        limits.budget -= 1;
+                    }
                     if info.pc == EXIT_STUB_ADDR {
                         let code = self.cpu.data_register(DataRegister(0)) as i32;
-                        return Ok(code);
+                        return Ok(DebugStop::Exited(code));
                     }
 
                     let TrapKind::ALine { opcode } = info.kind else {
@@ -5257,6 +5549,308 @@ mod tests {
             mem.write_u16(offset, w);
             offset += 2;
         }
+    }
+
+    /// `FindTask`'s offset below the exec.library base.
+    const LVO_FIND_TASK: u32 = 294;
+
+    /// A runtime about to run, from [`TRAP_TABLE_END`]:
+    /// `move.l #EXEC_LIBRARY_BASE,a6; jsr -294(a6); moveq #7,d0; rts`.
+    /// `FindTask(NULL)` is the library call: it has no side effects.
+    fn runtime_with_a_library_call() -> Runtime<M68kCpu> {
+        runtime_with_program(&[
+            0x2C7C,
+            (EXEC_LIBRARY_BASE >> 16) as u16,
+            EXEC_LIBRARY_BASE as u16,
+            0x4EAE,
+            (-(LVO_FIND_TASK as i16)) as u16,
+            0x7007,
+            0x4E75,
+        ])
+    }
+
+    /// Breakpoints and a budget, with no deadline.
+    fn limits(breakpoints: &[u32], budget: u64) -> DebugLimits<'_> {
+        DebugLimits {
+            breakpoints,
+            budget,
+            deadline: None,
+        }
+    }
+
+    /// Test: a deadline that has passed returns control after the next
+    /// library call, with the budget far from used up, and never between
+    /// two of the guest's own instructions. The budget is counted down in
+    /// place.
+    #[test]
+    fn run_debug_returns_after_a_library_call_that_ends_past_the_deadline() {
+        let mut rt = runtime_with_a_library_call();
+        let mut out = Vec::new();
+        let mut limits = DebugLimits {
+            breakpoints: &[],
+            budget: 1000,
+            deadline: Some(Instant::now()),
+        };
+
+        let stop = rt.run_debug(&mut out, None, &mut limits);
+
+        assert_eq!(stop, Ok(DebugStop::BudgetExhausted));
+        assert_eq!(
+            rt.cpu().pc(),
+            TRAP_TABLE_END + 10,
+            "at the library call's return address"
+        );
+        assert_eq!(limits.budget, 997, "the move, the jsr and the call");
+        assert_eq!(
+            rt.run_debug(&mut out, None, &mut limits),
+            Ok(DebugStop::Exited(7))
+        );
+    }
+
+    /// Test: past the deadline, a breakpoint on the library call's return
+    /// address is still what the stop reports.
+    #[test]
+    fn run_debug_past_the_deadline_still_stops_at_a_breakpoint_on_the_return_address() {
+        let mut rt = runtime_with_a_library_call();
+        let after_call = TRAP_TABLE_END + 10;
+        let mut out = Vec::new();
+        let mut limits = DebugLimits {
+            breakpoints: &[after_call],
+            budget: 1000,
+            deadline: Some(Instant::now()),
+        };
+
+        let stop = rt.run_debug(&mut out, None, &mut limits);
+
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: after_call }));
+    }
+
+    /// Test: a budget of 0 runs nothing, and says so.
+    #[test]
+    fn run_debug_with_no_budget_runs_nothing() {
+        let mut rt = runtime_with_a_library_call();
+        let mut out = Vec::new();
+
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[], 0));
+
+        assert_eq!(stop, Ok(DebugStop::BudgetExhausted));
+        assert_eq!(rt.cpu().pc(), TRAP_TABLE_END);
+    }
+
+    /// Test: a budget of one instruction single-steps, and a library call
+    /// is one step: the `jsr` lands on the library's vector, and the next
+    /// step runs the handler and comes back at the `jsr`'s return address.
+    /// The last `rts` steps through the runtime's exit stub.
+    #[test]
+    fn run_debug_with_a_budget_of_one_single_steps_across_a_library_call() {
+        let mut rt = runtime_with_a_library_call();
+        let entry = TRAP_TABLE_END;
+        let mut out = Vec::new();
+        let mut step = |rt: &mut Runtime<M68kCpu>| {
+            let stop = rt
+                .run_debug(&mut out, None, &mut limits(&[], 1))
+                .expect("step");
+            (stop, rt.cpu().pc())
+        };
+
+        assert_eq!(step(&mut rt), (DebugStop::BudgetExhausted, entry + 6));
+        assert_eq!(
+            step(&mut rt),
+            (
+                DebugStop::BudgetExhausted,
+                EXEC_LIBRARY_BASE - LVO_FIND_TASK
+            )
+        );
+        let task = rt.current_task();
+        assert_eq!(step(&mut rt), (DebugStop::BudgetExhausted, entry + 10));
+        assert_eq!(
+            rt.cpu().data_register(DataRegister(0)),
+            task,
+            "FindTask(NULL) must have run"
+        );
+        assert_eq!(step(&mut rt), (DebugStop::BudgetExhausted, entry + 12));
+        assert_eq!(step(&mut rt).0, DebugStop::Exited(7));
+    }
+
+    /// Test: a breakpoint at a library call's return address stops there.
+    /// No instruction jumps to that address (the runtime performs the
+    /// return itself, after the handler), so the CPU's own comparison,
+    /// which is made after each instruction, never sees it.
+    #[test]
+    fn run_debug_stops_at_a_breakpoint_on_a_library_call_return_address() {
+        let mut rt = runtime_with_a_library_call();
+        let after_call = TRAP_TABLE_END + 10;
+        let mut out = Vec::new();
+
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[after_call], u64::MAX));
+
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: after_call }));
+        assert_eq!(rt.cpu().pc(), after_call);
+        assert_eq!(
+            rt.cpu().data_register(DataRegister(0)),
+            rt.current_task(),
+            "the moveq at the breakpoint must not have executed"
+        );
+
+        // Going on from the breakpoint runs the instruction under it.
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[after_call], u64::MAX));
+
+        assert_eq!(stop, Ok(DebugStop::Exited(7)));
+    }
+
+    /// Test: a breakpoint inside straight-line guest code stops before its
+    /// instruction, and the same runtime then runs to its normal exit.
+    #[test]
+    fn run_debug_stops_before_a_breakpoint_and_then_runs_to_exit() {
+        let mut rt = runtime_with_a_library_call();
+        let jsr = TRAP_TABLE_END + 6;
+        let mut out = Vec::new();
+
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[jsr], u64::MAX));
+
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: jsr }));
+        assert_eq!(
+            rt.cpu().address_register(AddressRegister(6)),
+            EXEC_LIBRARY_BASE
+        );
+
+        assert_eq!(rt.run(&mut out, None), Ok(7));
+    }
+
+    /// Test: a breakpoint on the program's first instruction stops the
+    /// first call, before anything has run, and going on from it runs
+    /// the program.
+    #[test]
+    fn run_debug_stops_at_a_breakpoint_on_the_entry_point() {
+        let mut rt = runtime_with_a_library_call();
+        let entry = TRAP_TABLE_END;
+        let mut out = Vec::new();
+
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[entry], u64::MAX));
+
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: entry }));
+        assert_ne!(
+            rt.cpu().address_register(AddressRegister(6)),
+            EXEC_LIBRARY_BASE,
+            "the move at the breakpoint must not have executed"
+        );
+
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[entry], u64::MAX));
+
+        assert_eq!(stop, Ok(DebugStop::Exited(7)));
+    }
+
+    /// Test: a call with no budget in between does not undo that: the
+    /// next one still gets past the breakpoint.
+    #[test]
+    fn run_debug_gets_past_a_breakpoint_after_a_call_that_ran_nothing() {
+        let mut rt = runtime_with_a_library_call();
+        let jsr = TRAP_TABLE_END + 6;
+        let mut out = Vec::new();
+
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[jsr], u64::MAX));
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: jsr }));
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[jsr], 0));
+        assert_eq!(stop, Ok(DebugStop::BudgetExhausted));
+
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[jsr], u64::MAX));
+        assert_eq!(stop, Ok(DebugStop::Exited(7)));
+    }
+
+    /// Test: the program's last instruction is counted like the others,
+    /// whether the budget ends on it or not: the exit stub it returns to
+    /// costs nothing, and leaves nothing behind in the budget.
+    #[test]
+    fn run_debug_counts_the_instruction_that_ends_the_program() {
+        // The move, the jsr, the call, the moveq and the rts.
+        for (budget, left) in [(5, 0), (6, 1)] {
+            let mut rt = runtime_with_a_library_call();
+            let mut out = Vec::new();
+            let mut limits = limits(&[], budget);
+
+            let stop = rt.run_debug(&mut out, None, &mut limits);
+
+            assert_eq!(stop, Ok(DebugStop::Exited(7)));
+            assert_eq!(limits.budget, left);
+        }
+    }
+
+    /// Test: a breakpoint on the address `main` returns to, which is the
+    /// runtime's exit stub, is not a stop: the program exits.
+    #[test]
+    fn run_debug_runs_through_a_breakpoint_on_a_stub() {
+        let mut rt = runtime_with_a_library_call();
+        let mut out = Vec::new();
+
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[EXIT_STUB_ADDR], u64::MAX));
+
+        assert_eq!(stop, Ok(DebugStop::Exited(7)));
+    }
+
+    /// Test: a caller that moves the program counter back onto a
+    /// breakpoint it was stopped at is stopped there again: only going on
+    /// from where the stop was reported runs the instruction under it.
+    #[test]
+    fn run_debug_stops_again_at_a_breakpoint_the_caller_jumped_back_to() {
+        let mut rt = runtime_with_a_library_call();
+        let entry = TRAP_TABLE_END;
+        let jsr = entry + 6;
+        let mut out = Vec::new();
+
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[entry, jsr], u64::MAX));
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: entry }));
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[entry, jsr], u64::MAX));
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: jsr }));
+
+        rt.cpu_mut().set_pc(entry);
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[entry, jsr], u64::MAX));
+
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: entry }));
+
+        // So is one that it left, looked at with no budget, and came
+        // back to.
+        rt.cpu_mut().set_pc(jsr + 4);
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[entry, jsr], 0));
+        assert_eq!(stop, Ok(DebugStop::BudgetExhausted));
+        rt.cpu_mut().set_pc(entry);
+        let stop = rt.run_debug(&mut out, None, &mut limits(&[entry, jsr], u64::MAX));
+
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: entry }));
+    }
+
+    /// Test: a library call that returns onto a library vector, because
+    /// the guest pushed one as its return address, is a new call there: a
+    /// breakpoint on the vector stops for it, and the call that returned
+    /// is counted.
+    #[test]
+    fn run_debug_stops_at_a_vector_a_library_call_returns_to() {
+        let vector = EXEC_LIBRARY_BASE - LVO_FIND_TASK;
+        let mut rt = runtime_with_program(&[
+            0x2C7C,
+            (EXEC_LIBRARY_BASE >> 16) as u16,
+            EXEC_LIBRARY_BASE as u16, // movea.l #exec,a6
+            0x486E,
+            (-(LVO_FIND_TASK as i16)) as u16, // pea -294(a6)
+            0x4EEE,
+            (-(LVO_FIND_TASK as i16)) as u16, // jmp -294(a6)
+        ]);
+        let mut out = Vec::new();
+        let breakpoints = [vector];
+        let mut limits = limits(&breakpoints, 1000);
+
+        // Reached by the jmp.
+        let stop = rt.run_debug(&mut out, None, &mut limits);
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: vector }));
+        assert_eq!(limits.budget, 997, "the move, the pea and the jmp");
+
+        // Reached again by the first call's return.
+        let stop = rt.run_debug(&mut out, None, &mut limits);
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: vector }));
+        assert_eq!(limits.budget, 996, "the first call");
+
+        // The second call returns to the exit stub.
+        let stop = rt.run_debug(&mut out, None, &mut limits);
+        assert!(matches!(stop, Ok(DebugStop::Exited(_))), "{stop:?}");
     }
 
     /// Issue #181 symptom 1: a denormal `double` round-tripped through an

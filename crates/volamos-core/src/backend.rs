@@ -337,6 +337,45 @@ pub struct M68kCpu {
     allowance: u32,
     /// Instructions run since the shared count was last updated.
     unpublished: u32,
+    /// Stop conditions of [`Cpu::run_watched`].
+    watch: Watch,
+    /// Whether [`Self::limits`] is set or [`Self::watch`] is active, kept
+    /// as one flag because [`Self::limited_batch`] tests it once per
+    /// batch, which under `--no-jit` is once per guest instruction.
+    limited: bool,
+}
+
+/// Reason for [`M68kCpu::limited_batch`] to end the batch loop. Kept
+/// small: one is returned per guest instruction under `--no-jit`.
+#[derive(Debug, Clone, Copy)]
+enum BatchStop {
+    /// One of [`M68kCpu::limits`] was reached.
+    Limit(crate::cpu::LimitKind),
+    /// The program counter is one of [`Watch::pcs`].
+    WatchedPc,
+    /// [`Watch::budget`] is exhausted.
+    BudgetExhausted,
+}
+
+/// Stop conditions of [`Cpu::run_watched`]. Persistent, to reuse the
+/// allocation of [`Self::pcs`]: a debugger calls `run_watched` after
+/// every library call.
+#[derive(Debug, Default)]
+struct Watch {
+    /// Set while `run_watched` runs.
+    active: bool,
+    /// Stop before the instruction at any of these addresses. Sorted, for
+    /// a binary search before every instruction.
+    pcs: Vec<u32>,
+    /// Stop once this many more instructions have retired.
+    budget: u64,
+    /// Count one retired instruction before the next batch. Set after
+    /// every batch, and initially for [`WatchStart::AfterTrap`].
+    completed: bool,
+    /// Compare the program counter before the next batch. Set after
+    /// every batch, and initially unless the start is
+    /// [`WatchStart::Resume`].
+    compare: bool,
 }
 
 impl M68kCpu {
@@ -535,16 +574,63 @@ impl M68kCpu {
             limits: None,
             allowance: 0,
             unpublished: 0,
+            watch: Watch::default(),
+            limited: false,
         }
     }
 
-    /// How many instructions the next batch may run under
-    /// [`Self::limits`]: `want`, cut down to this CPU's
-    /// [`Self::allowance`]; or the limit that has been reached. An
-    /// exhausted allowance is renewed from the shared state -- at most
-    /// [`LIMIT_CHECK_BATCH`], and no more than is left of the budget.
-    fn limited_batch(&mut self, want: u32) -> Result<u32, crate::cpu::LimitKind> {
+    /// How many instructions the next batch may run: `want`, unless
+    /// something limits it, or the reason to stop instead.
+    ///
+    /// Under an active [`Self::watch`] a batch is one instruction, and
+    /// this counts the retired instruction and compares the program
+    /// counter before each batch. [`WatchStart`] decides both for the
+    /// first batch.
+    ///
+    /// Under [`Self::limits`], `want` is cut down to this CPU's
+    /// [`Self::allowance`]. An exhausted allowance is renewed from the
+    /// shared state -- at most [`LIMIT_CHECK_BATCH`], and no more than is
+    /// left of the budget.
+    ///
+    /// `#[inline(always)]` for the fast path, a single test in an
+    /// unlimited run: without it the compiler stopped inlining this
+    /// function once the watch was added, which cost an ordinary
+    /// `--no-jit` run 0.8% more host instructions.
+    #[inline(always)]
+    fn limited_batch(&mut self, want: u32) -> Result<u32, BatchStop> {
+        if !self.limited {
+            return Ok(want);
+        }
+        self.limited_batch_slow(want)
+    }
+
+    /// Per-instruction check of an active [`Self::watch`]: counts the
+    /// retired instruction, compares the program counter, and checks the
+    /// budget.
+    fn watch_check(&mut self) -> Result<(), BatchStop> {
+        let watch = &mut self.watch;
+        if watch.completed {
+            watch.budget = watch.budget.saturating_sub(1);
+        }
+        if watch.compare && watch.pcs.binary_search(&self.core.pc).is_ok() {
+            return Err(BatchStop::WatchedPc);
+        }
+        if watch.budget == 0 {
+            return Err(BatchStop::BudgetExhausted);
+        }
+        watch.completed = true;
+        watch.compare = true;
+        Ok(())
+    }
+
+    /// Slow path of [`Self::limited_batch`].
+    #[inline(never)]
+    fn limited_batch_slow(&mut self, mut want: u32) -> Result<u32, BatchStop> {
         use std::sync::atomic::Ordering;
+        if self.watch.active {
+            self.watch_check()?;
+            want = 1;
+        }
         if self.limits.is_none() {
             return Ok(want);
         }
@@ -556,19 +642,53 @@ impl M68kCpu {
                 .as_ref()
                 .is_some_and(|s| s.load(Ordering::Relaxed))
             {
-                return Err(crate::cpu::LimitKind::Stopped);
+                return Err(BatchStop::Limit(crate::cpu::LimitKind::Stopped));
             }
             let mut allowance = LIMIT_CHECK_BATCH;
             if let Some(max) = limits.max_instructions {
                 let left = max.saturating_sub(limits.used.load(Ordering::Relaxed));
                 if left == 0 {
-                    return Err(crate::cpu::LimitKind::Instructions);
+                    return Err(BatchStop::Limit(crate::cpu::LimitKind::Instructions));
                 }
                 allowance = allowance.min(u32::try_from(left).unwrap_or(u32::MAX));
             }
             self.allowance = allowance;
         }
         Ok(want.min(self.allowance))
+    }
+
+    /// Maps a [`BatchStop`] to the [`StopReason`] [`Cpu::run`] returns.
+    fn batch_stop_reason(&self, stop: BatchStop) -> StopReason {
+        match stop {
+            BatchStop::Limit(kind) => StopReason::LimitReached(kind),
+            BatchStop::WatchedPc => StopReason::WatchedPc { pc: self.core.pc },
+            BatchStop::BudgetExhausted => StopReason::BudgetExhausted,
+        }
+    }
+
+    /// Stop reason for a program counter outside memory.
+    ///
+    /// Under [`Cpu::run_watched`] the instruction that jumped there has
+    /// retired, and is counted first. If that exhausts the budget, the
+    /// stop is `BudgetExhausted`: a single step over a wild jump
+    /// completes, and the next call reports the address.
+    ///
+    /// The address is not compared against the watch list: there is no
+    /// instruction to stop before.
+    #[cold]
+    fn pc_out_of_bounds(&mut self, pc: u32) -> StopReason {
+        if self.watch.active {
+            self.watch.compare = false;
+            if let Err(stop) = self.watch_check() {
+                return self.batch_stop_reason(stop);
+            }
+        }
+        StopReason::PcOutOfBounds { pc }
+    }
+
+    /// Recomputes [`Self::limited`].
+    fn refresh_limited(&mut self) {
+        self.limited = self.limits.is_some() || self.watch.active;
     }
 
     /// Counts `n` retired instructions, which took `cost` out of
@@ -636,11 +756,11 @@ impl M68kCpu {
             // Two bytes: an opcode word. Mapped means in any RAM segment,
             // not just below the primary one's length (issue #332).
             if !AddressSpace::is_mapped(mem, pc, 2) {
-                return StopReason::PcOutOfBounds { pc };
+                return self.pc_out_of_bounds(pc);
             }
             let max_instructions = match self.limited_batch(max_instructions) {
                 Ok(n) => n,
-                Err(kind) => return StopReason::LimitReached(kind),
+                Err(stop) => return self.batch_stop_reason(stop),
             };
             // See `Cpu::step`'s matching comment -- same "publish before
             // executing" reasoning applies per batch here.
@@ -969,7 +1089,7 @@ impl M68kCpu {
             // Two bytes: an opcode word. Mapped means in any RAM segment,
             // not just below the primary one's length (issue #332).
             if !AddressSpace::is_mapped(mem, pc, 2) {
-                return StopReason::PcOutOfBounds { pc };
+                return self.pc_out_of_bounds(pc);
             }
             // With limits, a batch is at most as many *cycles* as there
             // are instructions left: every instruction takes at least
@@ -977,7 +1097,7 @@ impl M68kCpu {
             // exactly where the interpreter's would.
             let budget = match self.limited_batch(CYCLE_BUDGET as u32) {
                 Ok(n) => n as i32,
-                Err(kind) => return StopReason::LimitReached(kind),
+                Err(stop) => return self.batch_stop_reason(stop),
             };
             let result = self.core.run_for_cycles(mem, budget);
             self.spend(
@@ -1114,6 +1234,55 @@ impl Cpu for M68kCpu {
         let reason = self.run_batches(mem);
         self.publish();
         reason
+    }
+
+    /// Runs [`Cpu::run`]'s loop with the watch active (see
+    /// [`Self::limited_batch`]), one instruction per batch, so a debugged
+    /// guest executes through the same calls into the `m68k` crate as
+    /// under `--no-jit`. The JIT is disabled meanwhile.
+    ///
+    /// It reuses `run`'s loop instead of a second loop around
+    /// [`m68k::CpuCore::run_batch`] or [`Cpu::step`] for two reasons.
+    /// `step` emulates differently: it models the 68000/68010 prefetch,
+    /// which `run_batch` does not, so a guest could behave differently
+    /// under the debugger. And `run`'s speed depends on the compiler
+    /// inlining `run_batch` and its callees into this one loop, which it
+    /// does only while they have a single caller: a second `run_batch`
+    /// call site, even with a separate bus type, slowed every ordinary
+    /// `--no-jit` run by 9% to 19%.
+    fn run_watched(
+        &mut self,
+        mem: &mut Self::Memory,
+        watch_pcs: &[u32],
+        budget: &mut u64,
+        start: crate::cpu::WatchStart,
+    ) -> StopReason {
+        use crate::cpu::WatchStart;
+        if *budget == 0 {
+            // Nothing runs, but a watched start address is still
+            // reported.
+            let pc = self.core.pc;
+            return if start != WatchStart::Resume && watch_pcs.contains(&pc) {
+                StopReason::WatchedPc { pc }
+            } else {
+                StopReason::BudgetExhausted
+            };
+        }
+        self.watch.pcs.clear();
+        self.watch.pcs.extend_from_slice(watch_pcs);
+        if !self.watch.pcs.is_sorted() {
+            self.watch.pcs.sort_unstable();
+        }
+        self.watch.budget = *budget;
+        self.watch.completed = start == WatchStart::AfterTrap;
+        self.watch.compare = start != WatchStart::Resume;
+        self.watch.active = true;
+        self.refresh_limited();
+        let stop = self.run(mem);
+        self.watch.active = false;
+        self.refresh_limited();
+        *budget = self.watch.budget;
+        stop
     }
 
     fn data_register(&self, reg: DataRegister) -> u32 {
@@ -1304,6 +1473,7 @@ impl Cpu for M68kCpu {
         // Whatever ran under the old limits is theirs.
         self.publish();
         self.limits = limits.active().then_some(limits);
+        self.refresh_limited();
     }
 
     fn clock_hz(&self) -> Option<f64> {
@@ -1314,6 +1484,7 @@ impl Cpu for M68kCpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::WatchStart;
     use crate::sanitize::AccessSite;
 
     /// Loads `words` (big-endian opcode/operand words) into `mem` starting
@@ -1991,6 +2162,283 @@ mod tests {
         let reason = cpu.run(&mut mem);
 
         assert_eq!(reason, StopReason::PcOutOfBounds { pc: 0xFFFF_FFD1 });
+    }
+
+    /// Three `MOVEQ`s into D0-D2, then an A-line trap.
+    fn load_three_moveqs(mem: &mut FlatMemory, start: u32) {
+        load_words(
+            mem,
+            start,
+            &[
+                0x7001, // MOVEQ #1, D0
+                0x7202, // MOVEQ #2, D1
+                0x7403, // MOVEQ #3, D2
+                0xA000, // A-line trap
+            ],
+        );
+    }
+
+    #[test]
+    fn run_watched_stops_before_a_watched_address_and_resumes_past_it() {
+        let (mut cpu, mut mem) = new_cpu_with_memory(TEST_MEM_SIZE);
+        let start = cpu.pc();
+        load_three_moveqs(&mut mem, start);
+        let watched = start + 4;
+        let mut budget = u64::MAX;
+
+        let reason = cpu.run_watched(&mut mem, &[watched], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::WatchedPc { pc: watched });
+        assert_eq!(cpu.pc(), watched);
+        assert_eq!(cpu.data_register(DataRegister(1)), 2);
+        assert_eq!(
+            cpu.data_register(DataRegister(2)),
+            0,
+            "the instruction at the watched address must not have executed"
+        );
+
+        // A fresh start there is a stop there again, with nothing run.
+        let reason = cpu.run_watched(&mut mem, &[watched], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::WatchedPc { pc: watched });
+        assert_eq!(cpu.data_register(DataRegister(2)), 0);
+
+        // Resuming runs the instruction, on to the trap.
+        let reason = cpu.run_watched(&mut mem, &[watched], &mut budget, WatchStart::Resume);
+
+        assert_eq!(
+            reason,
+            StopReason::Trap(TrapInfo {
+                kind: TrapKind::ALine { opcode: 0xA000 },
+                pc: start + 6,
+            })
+        );
+        assert_eq!(cpu.data_register(DataRegister(2)), 3);
+    }
+
+    #[test]
+    fn run_watched_counts_retired_instructions_against_its_budget() {
+        let (mut cpu, mut mem) = new_cpu_with_memory(TEST_MEM_SIZE);
+        let start = cpu.pc();
+        load_three_moveqs(&mut mem, start);
+        let mut budget = 2;
+
+        let reason = cpu.run_watched(&mut mem, &[], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::BudgetExhausted);
+        assert_eq!(budget, 0);
+        assert_eq!(cpu.pc(), start + 4);
+
+        // With nothing left, nothing runs.
+        let reason = cpu.run_watched(&mut mem, &[], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::BudgetExhausted);
+        assert_eq!(cpu.pc(), start + 4);
+
+        // A watched address it would start at is still what it reports,
+        // unless it is to resume from it.
+        let here = [start + 4];
+        let reason = cpu.run_watched(&mut mem, &here, &mut budget, WatchStart::Fresh);
+        assert_eq!(reason, StopReason::WatchedPc { pc: start + 4 });
+        let reason = cpu.run_watched(&mut mem, &here, &mut budget, WatchStart::Resume);
+        assert_eq!(reason, StopReason::BudgetExhausted);
+
+        // The trapping instruction is not counted.
+        budget = 5;
+        let reason = cpu.run_watched(&mut mem, &[], &mut budget, WatchStart::Fresh);
+
+        assert!(matches!(reason, StopReason::Trap(_)), "{reason:?}");
+        assert_eq!(budget, 4, "one MOVEQ retired, the A-line did not");
+    }
+
+    #[test]
+    fn run_watched_reports_a_watched_address_reached_as_the_budget_ends() {
+        // The next call would start at the watched address without
+        // comparing it, so reporting the budget instead would lose the stop.
+        let (mut cpu, mut mem) = new_cpu_with_memory(TEST_MEM_SIZE);
+        let start = cpu.pc();
+        load_three_moveqs(&mut mem, start);
+        let mut budget = 2;
+
+        let reason = cpu.run_watched(&mut mem, &[start + 4], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::WatchedPc { pc: start + 4 });
+    }
+
+    #[test]
+    fn run_watched_stops_at_a_loop_head_on_every_pass_even_with_the_jit_on() {
+        // Enough passes for the trace JIT to compile the loop, were it
+        // allowed to: a watched run must stay on batches of one
+        // instruction, or it would run past the address inside a trace.
+        let passes = 5000u16;
+        let words: &[u16] = &[
+            0x303C,
+            passes - 1, // MOVE.W #passes-1, D0
+            0x4E71,     // [loop] NOP
+            0x51C8,
+            0xFFFC, // DBRA D0, loop (disp = -4)
+            0xA000, // A-line trap: stop here
+        ];
+        let mut mem = FlatMemory::new(TEST_MEM_SIZE);
+        load_words(&mut mem, TRAP_TABLE_END, words);
+        let mut cpu = M68kCpu::new();
+        cpu.set_jit(true);
+        cpu.set_pc(TRAP_TABLE_END);
+        let loop_head = TRAP_TABLE_END + 4;
+        let mut budget = u64::MAX;
+
+        let mut stops = 0;
+        let mut start = WatchStart::Fresh;
+        loop {
+            match cpu.run_watched(&mut mem, &[loop_head], &mut budget, start) {
+                StopReason::WatchedPc { pc } => {
+                    assert_eq!(pc, loop_head);
+                    stops += 1;
+                    start = WatchStart::Resume;
+                }
+                StopReason::Trap(_) => break,
+                other => panic!("unexpected stop: {other:?}"),
+            }
+        }
+        assert_eq!(stops, passes);
+
+        // And an ordinary run afterwards is not watched any more.
+        cpu.set_pc(TRAP_TABLE_END);
+        assert!(matches!(cpu.run(&mut mem), StopReason::Trap(_)));
+    }
+
+    #[test]
+    fn run_watched_after_a_trap_counts_it_and_compares_where_it_starts() {
+        // The caller handled a trap and moved the program counter: that
+        // address is compared before anything runs.
+        let (mut cpu, mut mem) = new_cpu_with_memory(TEST_MEM_SIZE);
+        let start = cpu.pc();
+        load_three_moveqs(&mut mem, start);
+        let mut budget = 5;
+
+        let reason = cpu.run_watched(&mut mem, &[start], &mut budget, WatchStart::AfterTrap);
+
+        assert_eq!(reason, StopReason::WatchedPc { pc: start });
+        assert_eq!(budget, 4, "the trapping instruction is counted now");
+        assert_eq!(cpu.data_register(DataRegister(0)), 0, "nothing ran");
+
+        // And the budget may end on it: nothing runs then either.
+        let mut budget = 1;
+        let reason = cpu.run_watched(&mut mem, &[], &mut budget, WatchStart::AfterTrap);
+
+        assert_eq!(reason, StopReason::BudgetExhausted);
+        assert_eq!(budget, 0);
+        assert_eq!(cpu.pc(), start);
+    }
+
+    #[test]
+    fn run_watched_takes_its_addresses_in_any_order() {
+        let (mut cpu, mut mem) = new_cpu_with_memory(TEST_MEM_SIZE);
+        let start = cpu.pc();
+        load_three_moveqs(&mut mem, start);
+        let watched = [start + 4, start + 6, start + 2];
+        let mut budget = u64::MAX;
+
+        for expected in [start + 2, start + 4, start + 6] {
+            let reason = cpu.run_watched(&mut mem, &watched, &mut budget, WatchStart::Resume);
+            assert_eq!(reason, StopReason::WatchedPc { pc: expected });
+        }
+    }
+
+    #[test]
+    fn run_watched_reports_pc_out_of_bounds_like_run() {
+        let (mut cpu, mut mem) = new_cpu_with_memory(TEST_MEM_SIZE);
+        cpu.set_pc(0xFFFF_FFD1);
+        let mut budget = u64::MAX;
+
+        let reason = cpu.run_watched(&mut mem, &[], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::PcOutOfBounds { pc: 0xFFFF_FFD1 });
+    }
+
+    #[test]
+    fn run_watched_ends_a_step_over_a_wild_jump_before_reporting_the_address() {
+        let (mut cpu, mut mem) = new_cpu_with_memory(TEST_MEM_SIZE);
+        let start = cpu.pc();
+        let wild = 0x00F0_0000;
+        load_words(&mut mem, start, &[0x4EF9, 0x00F0, 0x0000]); // JMP $F00000
+        let mut budget = 1;
+
+        let reason = cpu.run_watched(&mut mem, &[], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::BudgetExhausted);
+        assert_eq!(budget, 0);
+        assert_eq!(cpu.pc(), wild);
+
+        // Going on from there is the error.
+        let mut budget = 1;
+        let reason = cpu.run_watched(&mut mem, &[], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::PcOutOfBounds { pc: wild });
+
+        // And with budget to spare it is reported at once, watched or not:
+        // there is no instruction there to stop before.
+        cpu.set_pc(start);
+        let mut budget = 5;
+        let reason = cpu.run_watched(&mut mem, &[wild], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::PcOutOfBounds { pc: wild });
+        assert_eq!(budget, 4);
+
+        // As `run` does, with a run limit reached on the same instruction.
+        cpu.set_pc(start);
+        cpu.set_run_limits(crate::cpu::RunLimits {
+            max_instructions: Some(1),
+            ..Default::default()
+        });
+        let mut budget = 5;
+        let reason = cpu.run_watched(&mut mem, &[], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::PcOutOfBounds { pc: wild });
+    }
+
+    #[test]
+    fn run_watched_stops_on_the_cycle_counting_path_too() {
+        // `--clock-mhz` runs cycle-budgeted batches: under a watch each is
+        // cut to one instruction, and the cycles are still counted.
+        let (mut cpu, mut mem) = new_cpu_with_memory(TEST_MEM_SIZE);
+        let start = cpu.pc();
+        load_three_moveqs(&mut mem, start);
+        cpu.set_clock_mhz(Some(7.09));
+        let mut budget = u64::MAX;
+
+        let reason = cpu.run_watched(&mut mem, &[start + 4], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::WatchedPc { pc: start + 4 });
+        assert_eq!(cpu.data_register(DataRegister(2)), 0);
+        assert!(cpu.emulated_cycles() > 0, "two MOVEQs take cycles");
+
+        let mut budget = 1;
+        let reason = cpu.run_watched(&mut mem, &[], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(reason, StopReason::BudgetExhausted);
+        assert_eq!(cpu.pc(), start + 6);
+    }
+
+    #[test]
+    fn run_watched_honours_the_run_limits_too() {
+        // `--max-instructions` covers a debugged run as it does any other.
+        let (mut cpu, mut mem) = new_cpu_with_memory(TEST_MEM_SIZE);
+        let start = cpu.pc();
+        load_three_moveqs(&mut mem, start);
+        cpu.set_run_limits(crate::cpu::RunLimits {
+            max_instructions: Some(2),
+            ..Default::default()
+        });
+        let mut budget = u64::MAX;
+
+        let reason = cpu.run_watched(&mut mem, &[], &mut budget, WatchStart::Fresh);
+
+        assert_eq!(
+            reason,
+            StopReason::LimitReached(crate::cpu::LimitKind::Instructions)
+        );
+        assert_eq!(cpu.pc(), start + 4);
     }
 
     #[test]

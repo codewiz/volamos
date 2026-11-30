@@ -343,6 +343,7 @@ pub(crate) fn retry_after_softints<C: Cpu + 'static>(
     let sp = ctx.cpu.address_register(AddressRegister(7)).wrapping_sub(4);
     ctx.mem.write_u32(sp, ctx.trap_pc);
     ctx.cpu.set_address_register(AddressRegister(7), sp);
+    ctx.tasks.note_retry(ctx.trap_pc);
     run_pending_softints(ctx)?;
     Ok(true)
 }
@@ -771,14 +772,17 @@ mod tests {
         assert_eq!(m.read_u32(RES_A6), EXEC_LIBRARY_BASE);
     }
 
-    #[test]
-    fn a_timer_reply_to_a_pa_softint_port_runs_its_handler_before_wait_blocks() {
-        // OpenDevice("timer.device"); SendIO(a 50 ms TR_ADDREQUEST whose
-        // reply port is PA_SOFTINT); Wait(0x10). The interrupt Signal()s
-        // the task with 0x10: the only thing that ever can. Without it
-        // run, Wait reports a deadlock.
+    /// The timer request of [`wait_woken_by_a_timer_softint`].
+    const IOREQ: u32 = 0x1_3300;
+
+    /// A runtime about to run: OpenDevice("timer.device"); SendIO(a 50 ms
+    /// TR_ADDREQUEST whose reply port is PA_SOFTINT); Wait(0x10), with the
+    /// result stored at [`RES_D2`]. The interrupt Signal()s the task with
+    /// 0x10, and nothing else does: if the interrupt does not run, Wait
+    /// reports a deadlock. `Wait` traps twice: the first trap runs the
+    /// interrupt, and the call is then retried.
+    fn wait_woken_by_a_timer_softint() -> Runtime<M68kCpu> {
         const NAME: u32 = 0x1_3200;
-        const IOREQ: u32 = 0x1_3300;
         const H_SIGNAL: u32 = 0x1_1300;
         let w = vec![
             0x2C7C,
@@ -836,10 +840,70 @@ mod tests {
         );
         let task = rt.current_task();
         rt.memory_mut().write_u32(node(0) + IS_DATA, task);
+        rt
+    }
+
+    #[test]
+    fn a_timer_reply_to_a_pa_softint_port_runs_its_handler_before_wait_blocks() {
+        let mut rt = wait_woken_by_a_timer_softint();
         let mut out = Vec::new();
         rt.run(&mut out, None).expect("the interrupt wakes Wait");
         assert_eq!(rt.memory().read_u32(RES_D2), 0x10, "Wait's result");
         assert_eq!(rt.memory().read_u32(PORT + 20), IOREQ, "reply queued");
+    }
+
+    #[test]
+    fn a_breakpoint_on_a_vector_stops_once_for_a_call_that_is_retried() {
+        // The runtime rewinds the program counter to Wait's vector to
+        // retry the call after the interrupt. It is the same call, and
+        // its breakpoint was already reported.
+        use crate::dispatch::{DebugLimits, DebugStop};
+        let wait = EXEC_LIBRARY_BASE - 318;
+        let mut rt = wait_woken_by_a_timer_softint();
+        let mut out = Vec::new();
+        let mut limits = DebugLimits {
+            breakpoints: &[wait],
+            budget: u64::MAX,
+            deadline: None,
+        };
+
+        let stop = rt.run_debug(&mut out, None, &mut limits);
+        assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: wait }));
+
+        let stop = rt.run_debug(&mut out, None, &mut limits);
+        assert_eq!(stop, Ok(DebugStop::Exited(0)));
+        assert_eq!(rt.memory().read_u32(RES_D2), 0x10, "Wait's result");
+    }
+
+    #[test]
+    fn the_runtimes_stubs_cost_a_debugger_no_instructions() {
+        // The interrupt server returns through the continuation stub,
+        // which is not a guest instruction: the instruction count of a
+        // run equals the number of single steps it takes.
+        use crate::dispatch::{DebugLimits, DebugStop};
+        let run_to_exit = |budget: u64| {
+            let mut rt = wait_woken_by_a_timer_softint();
+            let mut out = Vec::new();
+            let (mut calls, mut counted) = (0u64, 0u64);
+            loop {
+                let mut limits = DebugLimits {
+                    breakpoints: &[],
+                    budget,
+                    deadline: None,
+                };
+                let stop = rt.run_debug(&mut out, None, &mut limits).expect("run");
+                calls += 1;
+                counted += budget - limits.budget;
+                if let DebugStop::Exited(_) = stop {
+                    return (calls, counted);
+                }
+            }
+        };
+
+        let (steps, _) = run_to_exit(1);
+        let (_, counted) = run_to_exit(1_000_000);
+
+        assert_eq!(steps, counted);
     }
 
     #[test]

@@ -312,9 +312,47 @@ pub struct TaskScheduler {
     /// Software interrupts queued by `Cause` or a `PA_SOFTINT` port and
     /// not yet run (issue #463): see [`crate::execint::SoftInts`].
     pub(crate) softints: crate::execint::SoftInts,
+    /// Pending retried library calls, as (task, vector address): the
+    /// task blocked in the call, or the call is retried after pending
+    /// software interrupts ran. A task can have several entries,
+    /// including duplicates: an interrupt server run for one call may
+    /// block in another, or in the same one. Used by the debugger, for
+    /// which the second trap on the vector is still the same call: see
+    /// [`Self::take_retry`]. Recorded only while a debugger runs the
+    /// guest ([`Self::set_debugged`]).
+    retries: Vec<(u32, u32)>,
+    /// Whether a debugger is running the guest.
+    debugged: bool,
 }
 
 impl TaskScheduler {
+    /// Sets whether a debugger runs the guest. Without one no retries
+    /// are recorded, and existing entries are dropped: nothing consumes
+    /// them, and they would be stale for the next debug session.
+    pub(crate) fn set_debugged(&mut self, debugged: bool) {
+        if !debugged && self.debugged {
+            self.retries.clear();
+        }
+        self.debugged = debugged;
+    }
+
+    /// Records that the current task retries the call at `vector`.
+    pub(crate) fn note_retry(&mut self, vector: u32) {
+        if self.debugged {
+            self.retries.push((self.current, vector));
+        }
+    }
+
+    /// Whether `task` arrived at `pc` to retry a call recorded by
+    /// [`Self::note_retry`]. Consumes one entry.
+    pub(crate) fn take_retry(&mut self, task: u32, pc: u32) -> bool {
+        let found = self.retries.iter().position(|&entry| entry == (task, pc));
+        if let Some(at) = found {
+            self.retries.swap_remove(at);
+        }
+        found.is_some()
+    }
+
     /// Starts tracking with `main_task` as the sole, currently-running
     /// task -- called once from [`crate::dispatch::Runtime::new`].
     pub fn new(main_task: u32) -> Self {
@@ -333,6 +371,8 @@ impl TaskScheduler {
             incoming_disable_nest: 0,
             semaphore_grants: std::collections::BTreeSet::new(),
             softints: crate::execint::SoftInts::default(),
+            retries: Vec::new(),
+            debugged: false,
         }
     }
 
@@ -553,6 +593,7 @@ impl TaskScheduler {
     /// from knowing about it.
     pub fn remove(&mut self, task: u32) {
         self.others.remove(&task);
+        self.retries.retain(|&(owner, _)| owner != task);
     }
 
     /// The stack bounds [`Self::spawn_ready`] recorded for `task`, if
@@ -676,6 +717,7 @@ impl TaskScheduler {
         };
         let mut snapshot = crate::cpu::capture(cpu);
         snapshot.pc = pc;
+        self.note_retry(pc);
         let blocking = self.current;
         let (blocking_sp_lower, blocking_sp_upper) = Self::read_stack_bounds(mem, blocking);
         self.others.insert(
