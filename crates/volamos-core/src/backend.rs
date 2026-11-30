@@ -268,15 +268,15 @@ impl AddressBus for FlatMemory {
     /// takes at most [`m68k::MAX_FAST_MEM_REGIONS`], so with more
     /// segments than that the largest get the windows (the likeliest to
     /// be hot); the rest are served by the bus methods, which are
-    /// always correct, just slower.
+    /// always correct, just slower. [`FlatMemory::window_segments_mut`]
+    /// has them in that order already: the crate asks once per batch,
+    /// which without the JIT is one instruction.
     fn fast_mem_regions(&mut self) -> [Option<m68k::FastMemRegion>; m68k::MAX_FAST_MEM_REGIONS] {
         let mut out = [None; m68k::MAX_FAST_MEM_REGIONS];
         if self.shadow().is_some() || self.has_store_ports() {
             return out;
         }
-        let mut segments: Vec<_> = self.extra_segments_mut().collect();
-        segments.sort_by_key(|&(_, _, len)| std::cmp::Reverse(len));
-        for (slot, (base, ptr, len)) in out.iter_mut().zip(segments) {
+        for (slot, (base, ptr, len)) in out.iter_mut().zip(self.window_segments_mut()) {
             *slot = Some(m68k::FastMemRegion {
                 ptr,
                 base,
@@ -1531,6 +1531,88 @@ mod tests {
         mem.enable_sanitizer();
 
         assert!(AddressBus::fast_mem(&mut mem).is_none());
+    }
+
+    /// The base of the `i`th extra segment of [`memory_with_extra_segments`].
+    fn segment_base(i: u32) -> u32 {
+        0x1000_0000 + i * 0x100_0000
+    }
+
+    /// Chip RAM plus one Zorro III segment of `n * REGION_GRANULE` bytes for
+    /// each of `sizes`, 16 MiB apart so that no two merge.
+    fn memory_with_extra_segments(sizes: &[u32]) -> FlatMemory {
+        use crate::memmap::{MemoryLayout, MemoryRegion, REGION_GRANULE, RegionKind};
+        let mut regions = vec![MemoryRegion::new(RegionKind::Chip, 0, 0x10_0000)];
+        for (i, &n) in (0u32..).zip(sizes) {
+            regions.push(MemoryRegion::new(
+                RegionKind::Zorro3,
+                segment_base(i),
+                n * REGION_GRANULE,
+            ));
+        }
+        let mut mem = FlatMemory::from_layout(&MemoryLayout::new(regions).unwrap());
+        for i in 0..sizes.len() as u32 {
+            AddressSpace::write_u8(&mut mem, segment_base(i), i as u8);
+        }
+        mem
+    }
+
+    /// The windows as `(index of the segment, size)`, checking that each
+    /// pointer is that segment's memory.
+    fn windows(mem: &mut FlatMemory) -> Vec<(u32, u32)> {
+        AddressBus::fast_mem_regions(mem)
+            .iter()
+            .flatten()
+            .map(|r| {
+                let i = (r.base - segment_base(0)) / 0x100_0000;
+                assert_eq!(r.base, segment_base(i));
+                // SAFETY: the pointer is the segment's memory, which `mem` owns.
+                assert_eq!(unsafe { *r.ptr }, i as u8, "pointer of segment {i}");
+                (i, r.len / crate::memmap::REGION_GRANULE)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fast_mem_regions_are_the_extra_segments_largest_first() {
+        let mut mem = memory_with_extra_segments(&[2, 5, 1]);
+        assert_eq!(windows(&mut mem), [(1, 5), (0, 2), (2, 1)]);
+
+        // Equal sizes keep their address order.
+        let mut mem = memory_with_extra_segments(&[3, 5, 3, 5]);
+        assert_eq!(windows(&mut mem), [(1, 5), (3, 5), (0, 3), (2, 3)]);
+
+        // As many segments as windows.
+        let mut mem = memory_with_extra_segments(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            windows(&mut mem),
+            [
+                (7, 8),
+                (6, 7),
+                (5, 6),
+                (4, 5),
+                (3, 4),
+                (2, 3),
+                (1, 2),
+                (0, 1)
+            ]
+        );
+
+        // More segments than windows: the smallest go without.
+        let mut mem = memory_with_extra_segments(&[3, 10, 1, 7, 4, 9, 2, 8, 5, 6]);
+        assert_eq!(
+            windows(&mut mem),
+            [
+                (1, 10),
+                (5, 9),
+                (7, 8),
+                (3, 7),
+                (9, 6),
+                (8, 5),
+                (4, 4),
+                (0, 3)
+            ]
+        );
     }
 
     /// A sanitized memory with both guest-access detectors on, for the
