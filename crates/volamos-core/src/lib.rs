@@ -74,6 +74,9 @@ pub mod mathlibs;
 pub mod memmap;
 pub mod memory;
 pub mod sanitize;
+pub mod sasc;
+#[cfg(test)]
+mod sasc_testdata;
 pub mod scsidev;
 pub mod taskswitch;
 pub mod termin;

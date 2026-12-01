@@ -1882,7 +1882,7 @@ Supported:
     kind, or about libraries: subtract a library hunk's address from an
     address in it to get an offset that `m68k-amigaos-objdump -d` or
     `nm` can resolve.
-- **Source lines without `-g`.** A program built with SAS/C
+- **SAS/C and PhxAss programs.** A program built with SAS/C
   (`DEBUG=LINE` or more) or assembled with `LINEDEBUG` carries its line
   numbers in `LINE` debug hunks, which gdb does not read. volamos
   gives gdb the program's symbols over the debugging connection, built
@@ -1899,14 +1899,25 @@ Supported:
     ```
 
     Breakpoints by line and by function, `step`, `next`, `backtrace` and
-    `list` work. gdb opens the source on the host: a name such as
+    `list` work. SAS/C built with `DEBUG=SYMBOL` or `FULL` adds the
+    functions `static` ones included, their parameters and locals
+    (`info args`, `info locals`, `print`, `up`, `down`, `finish`), and
+    their types: the basic types, pointers, arrays, structures and
+    typedefs. gdb opens the source on the host: a name such as
     `WORK:src/prog.c` is looked up as the program would, through its
     [volumes and assigns](Volumes-and-Assigns.md), so give
-    [`-V`](#-v-volume-namehostdir) the volume the program was built on. Only
-    the first code hunk is covered. Variables and types are not
-    (`print`, `info locals`). A program with no `LINE` data, such as a
-    gcc build, gets no file from volamos, and gdb reads the symbols from
-    the file it is given, as above.
+    [`-V`](#-v-volume-namehostdir) the volume the program was built on.
+    The format is described in [SAS/C Debug Information](SAS-C-Debug-Format.md).
+
+    Not covered: global and `static` variables at file scope, unions,
+    bit-fields, arrays inside structures, a program with more than one code
+    hunk (only the first is used), and a variable that moves between
+    registers in optimised code. Unwinding relies on SAS/C's habit of
+    pushing a call's arguments and popping them again, and in a function
+    that pushes for several calls and pops once at the end, a caller's
+    locals can show the wrong values (`up` from inside the callee). A
+    program with no `LINE` data, such as a gcc build, gets no file from
+    volamos, and gdb reads the symbols from the file it is given, as above.
 - **Errors.** A run that would end with a volamos error (exit code 98 --
   see [Exit codes](#exit-codes)) stops in gdb instead, as `SIGSEGV`, or
   as `SIGABRT` for an unimplemented or failed library call, with the

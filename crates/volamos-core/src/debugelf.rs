@@ -36,7 +36,10 @@
 //! program, version 2 header) and section 7 (compile unit header). The
 //! ELF is the minimum gdb accepts: ET_EXEC, EM_68K, big-endian, 32-bit.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::loader::{HunkFile, HunkKind};
+use crate::sasc::{self, Encoding, Location, Module, Type, Var, base_type};
 
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
@@ -70,11 +73,30 @@ pub fn build(file: &HunkFile, source_path: &dyn Fn(&str) -> String) -> Option<Ve
         .unwrap_or(".")
         .to_string();
 
-    let (abbrev, info) = debug_info(&comp_name, &comp_dir, code_size);
+    // The modules compiled with `DEBUG=SYMBOL` or more.
+    let modules: Vec<Module> = hunk
+        .debug_blocks
+        .iter()
+        .filter(|b| sasc::is_src6(b))
+        .filter_map(|b| sasc::parse(b))
+        .collect();
+    let mut funcs = functions(code_size, &modules, hunk.symbol_table().entries());
+    for f in &mut funcs {
+        if let Some((mi, fi)) = f.src6 {
+            let function = &modules[mi].functions[fi];
+            f.unwind_known =
+                frame_instructions(&hunk.data, f.low, f.high, function.frame, &function.saved)
+                    .is_some();
+        }
+    }
+
+    let abbrev = abbreviations();
+    let info = debug_info(&comp_name, &comp_dir, code_size, &funcs, &modules);
     let line = line_program(&lines, code_size);
-    let (symtab, strtab) = symbols(hunk.symbol_table().entries(), code_size);
+    let frame = debug_frame(&hunk.data, &funcs, &modules);
+    let (symtab, strtab) = symbols(&funcs);
     Some(write_elf(
-        &hunk.data, &abbrev, &info, &line, &symtab, &strtab,
+        &hunk.data, &abbrev, &info, &line, &frame, &symtab, &strtab,
     ))
 }
 
@@ -162,59 +184,751 @@ fn line_program(lines: &[(String, u32, u32)], code_size: u32) -> Vec<u8> {
     out
 }
 
-/// `.debug_abbrev` and `.debug_info`: one compile unit, with a name, the
-/// directory it was built in, the code's address range, and the line
-/// table at offset 0 of `.debug_line`.
-fn debug_info(name: &str, comp_dir: &str, code_size: u32) -> (Vec<u8>, Vec<u8>) {
-    // Abbreviation 1: DW_TAG_compile_unit, no children, with
-    // DW_AT_name, comp_dir (strings), low_pc, high_pc (addresses),
-    // stmt_list (4 bytes) and language (1 byte).
-    let abbrev = vec![
-        1, 0x11, 0, 0x03, 0x08, 0x1B, 0x08, 0x11, 0x01, 0x12, 0x01, 0x10, 0x06, 0x13, 0x0B, 0, 0, 0,
+/// A function of the program: its extent, and, if SAS/C's `SRC6` block named
+/// it, where that block's parameters and locals are.
+struct Func {
+    name: String,
+    low: u32,
+    high: u32,
+    /// `(module, function)` in the decoded `SRC6` modules.
+    src6: Option<(usize, usize)>,
+    /// Whether the call frame information could be worked out for it. If
+    /// not, a variable on the stack has no place to be found from, and is
+    /// left out.
+    unwind_known: bool,
+}
+
+/// The functions of the code hunk: those `SRC6` names (statics too), and
+/// the `HUNK_SYMBOL` symbols at other addresses. A function runs to the
+/// next start, so labels at one address (aliases) all get the whole size.
+fn functions(code_size: u32, modules: &[Module], table: &[(String, u32)]) -> Vec<Func> {
+    let names: HashSet<&str> = table.iter().map(|(n, _)| n.as_str()).collect();
+    let has = |name: &str| names.contains(name);
+    // SAS/C puts `_` before every C name: drop it when the table has
+    // `_main` and no `main`, unless that would collide with another symbol.
+    let strip = has("_main") && !has("main");
+    let shown = |name: &str| match name.strip_prefix('_') {
+        Some(rest) if strip && !rest.is_empty() && !has(rest) => rest.to_string(),
+        _ => name.to_string(),
+    };
+
+    let mut symbols: Vec<(u32, &str)> = table
+        .iter()
+        .filter(|(_, v)| *v < code_size)
+        .map(|(n, v)| (*v, n.as_str()))
+        .collect();
+    symbols.sort();
+    let mut starts: Vec<u32> = symbols.iter().map(|&(v, _)| v).collect();
+    for m in modules {
+        starts.extend(m.functions.iter().map(|f| m.base.saturating_add(f.offset)));
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    let next_start = |after: u32| {
+        let at = starts.partition_point(|&s| s <= after);
+        starts.get(at).copied().unwrap_or(code_size)
+    };
+
+    let mut out = Vec::new();
+    for (mi, m) in modules.iter().enumerate() {
+        for (fi, f) in m.functions.iter().enumerate() {
+            let low = m.base.saturating_add(f.offset);
+            if low >= code_size {
+                continue;
+            }
+            let high = m
+                .base
+                .saturating_add(f.end)
+                .min(next_start(low))
+                .min(code_size);
+            out.push(Func {
+                name: f.name.clone(),
+                low,
+                high,
+                src6: Some((mi, fi)),
+                unwind_known: true,
+            });
+        }
+    }
+    let covered: HashSet<u32> = out.iter().map(|f| f.low).collect();
+    for &(value, name) in &symbols {
+        if !covered.contains(&value) {
+            out.push(Func {
+                name: shown(name),
+                low: value,
+                high: next_start(value),
+                src6: None,
+                unwind_known: true,
+            });
+        }
+    }
+    out.sort_by(|a, b| (a.low, &a.name).cmp(&(b.low, &b.name)));
+    out
+}
+
+/// The symbol table and its strings.
+fn symbols(funcs: &[Func]) -> (Vec<u8>, Vec<u8>) {
+    let mut symtab = vec![0u8; 16];
+    let mut strtab = vec![0u8];
+    for f in funcs {
+        symtab.extend((strtab.len() as u32).to_be_bytes());
+        symtab.extend(f.low.to_be_bytes());
+        symtab.extend((f.high - f.low).to_be_bytes());
+        symtab.extend([STT_FUNC_GLOBAL, 0, 0, 1]); // info, other, section 1 (.text)
+        cstr(&f.name, &mut strtab);
+    }
+    (symtab, strtab)
+}
+
+// DWARF constants for the entries written below.
+const DW_TAG_ARRAY_TYPE: u8 = 0x01;
+const DW_TAG_FORMAL_PARAMETER: u8 = 0x05;
+const DW_TAG_MEMBER: u8 = 0x0D;
+const DW_TAG_POINTER_TYPE: u8 = 0x0F;
+const DW_TAG_COMPILE_UNIT: u8 = 0x11;
+const DW_TAG_STRUCTURE_TYPE: u8 = 0x13;
+const DW_TAG_SUBRANGE_TYPE: u8 = 0x21;
+const DW_TAG_BASE_TYPE: u8 = 0x24;
+const DW_TAG_TYPEDEF: u8 = 0x16;
+const DW_TAG_SUBPROGRAM: u8 = 0x2E;
+const DW_TAG_VARIABLE: u8 = 0x34;
+const DW_AT_LOCATION: u8 = 0x02;
+const DW_AT_NAME: u8 = 0x03;
+const DW_AT_BYTE_SIZE: u8 = 0x0B;
+const DW_AT_STMT_LIST: u8 = 0x10;
+const DW_AT_LOW_PC: u8 = 0x11;
+const DW_AT_HIGH_PC: u8 = 0x12;
+const DW_AT_LANGUAGE: u8 = 0x13;
+const DW_AT_COMP_DIR: u8 = 0x1B;
+const DW_AT_PRODUCER: u8 = 0x25;
+const DW_AT_UPPER_BOUND: u8 = 0x2F;
+const DW_AT_ENCODING: u8 = 0x3E;
+const DW_AT_EXTERNAL: u8 = 0x3F;
+const DW_AT_FRAME_BASE: u8 = 0x40;
+const DW_AT_TYPE: u8 = 0x49;
+const DW_AT_DATA_MEMBER_LOCATION: u8 = 0x38;
+const DW_FORM_ADDR: u8 = 0x01;
+const DW_FORM_BLOCK1: u8 = 0x0A;
+const DW_FORM_DATA1: u8 = 0x0B;
+const DW_FORM_DATA4: u8 = 0x06;
+const DW_FORM_FLAG: u8 = 0x0C;
+const DW_FORM_STRING: u8 = 0x08;
+const DW_FORM_REF4: u8 = 0x13;
+const DW_OP_PLUS_UCONST: u8 = 0x23;
+const DW_OP_REG0: u8 = 0x50;
+const DW_OP_FBREG: u8 = 0x91;
+const DW_OP_CALL_FRAME_CFA: u8 = 0x9C;
+
+// Abbreviation codes, in the order `abbreviations` writes them.
+const AB_COMPILE_UNIT: u8 = 1;
+const AB_SUBPROGRAM: u8 = 2;
+const AB_SUBPROGRAM_VARS: u8 = 3;
+const AB_VARIABLE: u8 = 4;
+const AB_PARAMETER: u8 = 5;
+const AB_BASE_TYPE: u8 = 6;
+const AB_POINTER: u8 = 7;
+const AB_STRUCT: u8 = 8;
+const AB_MEMBER: u8 = 9;
+const AB_TYPEDEF: u8 = 10;
+const AB_ARRAY: u8 = 11;
+const AB_SUBRANGE: u8 = 12;
+const AB_SUBRANGE_OPEN: u8 = 13;
+
+/// `.debug_abbrev`: the shapes of the entries `debug_info` writes.
+fn abbreviations() -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut abbrev = |code: u8, tag: u8, children: bool, attrs: &[(u8, u8)]| {
+        out.extend([code, tag, u8::from(children)]);
+        for &(attr, form) in attrs {
+            out.extend([attr, form]);
+        }
+        out.extend([0, 0]);
+    };
+    abbrev(
+        AB_COMPILE_UNIT,
+        DW_TAG_COMPILE_UNIT,
+        true,
+        &[
+            (DW_AT_PRODUCER, DW_FORM_STRING),
+            (DW_AT_LANGUAGE, DW_FORM_DATA1),
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_COMP_DIR, DW_FORM_STRING),
+            (DW_AT_LOW_PC, DW_FORM_ADDR),
+            (DW_AT_HIGH_PC, DW_FORM_ADDR),
+            (DW_AT_STMT_LIST, DW_FORM_DATA4),
+        ],
+    );
+    abbrev(
+        AB_SUBPROGRAM,
+        DW_TAG_SUBPROGRAM,
+        false,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_LOW_PC, DW_FORM_ADDR),
+            (DW_AT_HIGH_PC, DW_FORM_ADDR),
+            (DW_AT_EXTERNAL, DW_FORM_FLAG),
+        ],
+    );
+    abbrev(
+        AB_SUBPROGRAM_VARS,
+        DW_TAG_SUBPROGRAM,
+        true,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_LOW_PC, DW_FORM_ADDR),
+            (DW_AT_HIGH_PC, DW_FORM_ADDR),
+            (DW_AT_FRAME_BASE, DW_FORM_BLOCK1),
+        ],
+    );
+    let variable = [
+        (DW_AT_NAME, DW_FORM_STRING),
+        (DW_AT_TYPE, DW_FORM_REF4),
+        (DW_AT_LOCATION, DW_FORM_BLOCK1),
     ];
+    abbrev(AB_VARIABLE, DW_TAG_VARIABLE, false, &variable);
+    abbrev(AB_PARAMETER, DW_TAG_FORMAL_PARAMETER, false, &variable);
+    abbrev(
+        AB_BASE_TYPE,
+        DW_TAG_BASE_TYPE,
+        false,
+        &[
+            (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+            (DW_AT_ENCODING, DW_FORM_DATA1),
+            (DW_AT_NAME, DW_FORM_STRING),
+        ],
+    );
+    abbrev(
+        AB_POINTER,
+        DW_TAG_POINTER_TYPE,
+        false,
+        &[(DW_AT_BYTE_SIZE, DW_FORM_DATA1), (DW_AT_TYPE, DW_FORM_REF4)],
+    );
+    abbrev(
+        AB_STRUCT,
+        DW_TAG_STRUCTURE_TYPE,
+        true,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_BYTE_SIZE, DW_FORM_DATA4),
+        ],
+    );
+    abbrev(
+        AB_MEMBER,
+        DW_TAG_MEMBER,
+        false,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_TYPE, DW_FORM_REF4),
+            (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_BLOCK1),
+        ],
+    );
+    abbrev(
+        AB_TYPEDEF,
+        DW_TAG_TYPEDEF,
+        false,
+        &[(DW_AT_NAME, DW_FORM_STRING), (DW_AT_TYPE, DW_FORM_REF4)],
+    );
+    abbrev(
+        AB_ARRAY,
+        DW_TAG_ARRAY_TYPE,
+        true,
+        &[(DW_AT_TYPE, DW_FORM_REF4)],
+    );
+    abbrev(
+        AB_SUBRANGE,
+        DW_TAG_SUBRANGE_TYPE,
+        false,
+        &[(DW_AT_UPPER_BOUND, DW_FORM_DATA4)],
+    );
+    abbrev(AB_SUBRANGE_OPEN, DW_TAG_SUBRANGE_TYPE, false, &[]);
+    out.push(0);
+    out
+}
+
+/// A type of one module, as the DIE for it is looked up.
+type TypeKey = (usize, Type);
+
+/// Writes the DIEs of types, each once, dependencies first. A cycle (a
+/// structure with a pointer to itself) refers forward to a DIE not yet
+/// written: those references are patched at the end.
+struct TypeDies<'a> {
+    modules: &'a [Module],
+    /// The compile unit's DIEs; offsets into the unit count its 11-byte header.
+    dies: Vec<u8>,
+    at: HashMap<TypeKey, u32>,
+    fixups: Vec<(usize, TypeKey)>,
+    building: HashSet<TypeKey>,
+}
+
+/// The size of a unit header, which DIE offsets count from.
+const UNIT_HEADER: u32 = 11;
+
+impl TypeDies<'_> {
+    fn dependencies(&self, module: usize, ty: &Type) -> Vec<Type> {
+        let types = &self.modules[module].types;
+        match ty {
+            Type::Pointer(inner) | Type::Array(inner, _) => vec![(**inner).clone()],
+            Type::Typedef(o) => vec![types.typedef(*o).expect("a checked typedef").1.clone()],
+            Type::Struct(o) => types
+                .structure(*o)
+                .expect("a checked structure")
+                .members
+                .iter()
+                .map(|m| m.ty.clone())
+                .collect(),
+            Type::Base(_) => Vec::new(),
+        }
+    }
+
+    /// The reference to `dep`'s DIE, to be written at `position` of the
+    /// unit's DIEs, or a placeholder if it is not written yet.
+    fn reference(&mut self, dep: &TypeKey, position: usize) -> [u8; 4] {
+        match self.at.get(dep) {
+            Some(offset) => offset.to_be_bytes(),
+            None => {
+                self.fixups.push((position, dep.clone()));
+                [0; 4]
+            }
+        }
+    }
+
+    fn build(&mut self, module: usize, ty: &Type) -> TypeKey {
+        let key = (module, ty.clone());
+        if self.at.contains_key(&key) || self.building.contains(&key) {
+            return key;
+        }
+        self.building.insert(key.clone());
+        let deps: Vec<TypeKey> = self
+            .dependencies(module, ty)
+            .iter()
+            .map(|d| self.build(module, d))
+            .collect();
+        self.building.remove(&key);
+
+        let here = self.dies.len();
+        let mut body: Vec<u8> = Vec::new();
+        match ty {
+            Type::Pointer(_) => {
+                body.extend([AB_POINTER, 4]);
+                let r = self.reference(&deps[0], here + body.len());
+                body.extend(r);
+            }
+            Type::Typedef(o) => {
+                let name = self.modules[module]
+                    .types
+                    .typedef(*o)
+                    .expect("checked")
+                    .0
+                    .to_string();
+                body.push(AB_TYPEDEF);
+                cstr(&name, &mut body);
+                let r = self.reference(&deps[0], here + body.len());
+                body.extend(r);
+            }
+            Type::Struct(o) => {
+                let s = self.modules[module]
+                    .types
+                    .structure(*o)
+                    .expect("checked")
+                    .clone();
+                body.push(AB_STRUCT);
+                cstr(&s.name, &mut body);
+                body.extend(s.size.to_be_bytes());
+                for (member, dep) in s.members.iter().zip(&deps) {
+                    body.push(AB_MEMBER);
+                    cstr(&member.name, &mut body);
+                    let r = self.reference(dep, here + body.len());
+                    body.extend(r);
+                    let mut location = vec![DW_OP_PLUS_UCONST];
+                    uleb(member.offset, &mut location);
+                    body.push(location.len() as u8);
+                    body.extend(location);
+                }
+                body.push(0);
+            }
+            Type::Array(_, length) => {
+                body.push(AB_ARRAY);
+                let r = self.reference(&deps[0], here + body.len());
+                body.extend(r);
+                match length {
+                    Some(n) if *n > 0 => {
+                        body.push(AB_SUBRANGE);
+                        body.extend((n - 1).to_be_bytes());
+                    }
+                    _ => body.push(AB_SUBRANGE_OPEN),
+                }
+                body.push(0);
+            }
+            Type::Base(code) => {
+                let (name, size, encoding) = base_type(*code).expect("a decoded base type");
+                let dwarf = match encoding {
+                    Encoding::Float => 4,
+                    Encoding::Signed => 5,
+                    Encoding::SignedChar => 6,
+                    Encoding::Unsigned => 7,
+                    Encoding::UnsignedChar => 8,
+                };
+                body.extend([AB_BASE_TYPE, size, dwarf]);
+                cstr(name, &mut body);
+            }
+        }
+        self.at.insert(key.clone(), UNIT_HEADER + here as u32);
+        self.dies.extend(body);
+        key
+    }
+
+    /// The offset of `ty`'s DIE, written if need be.
+    fn type_ref(&mut self, module: usize, ty: &Type) -> u32 {
+        let key = self.build(module, ty);
+        self.at[&key]
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for (position, key) in std::mem::take(&mut self.fixups) {
+            let offset = self.at[&key];
+            self.dies[position..position + 4].copy_from_slice(&offset.to_be_bytes());
+        }
+        self.dies
+    }
+}
+
+/// The DWARF location of a variable: its register, or an offset from the
+/// frame base, which is the CFA. SAS/C's offsets count from the stack
+/// pointer on entry, where the return address is, and the CFA is 4 above.
+fn location(var: &Var) -> Vec<u8> {
+    match var.location {
+        Location::Register(r) => vec![DW_OP_REG0 + r],
+        Location::Stack(offset) => {
+            let mut out = vec![DW_OP_FBREG];
+            sleb(offset.saturating_sub(4), &mut out);
+            out
+        }
+    }
+}
+
+/// `.debug_info` (DWARF 2): one compile unit with a subprogram per function,
+/// and for those that `SRC6` described, their parameters and locals with
+/// their types. The compile unit has the name, the directory it was built
+/// in, the code's address range, and the line table at offset 0 of
+/// `.debug_line`.
+fn debug_info(
+    name: &str,
+    comp_dir: &str,
+    code_size: u32,
+    funcs: &[Func],
+    modules: &[Module],
+) -> Vec<u8> {
+    let mut unit = vec![AB_COMPILE_UNIT];
+    cstr("volamos", &mut unit);
+    unit.push(1); // DW_LANG_C89
+    cstr(name, &mut unit);
+    cstr(comp_dir, &mut unit);
+    unit.extend(0u32.to_be_bytes());
+    unit.extend(code_size.to_be_bytes());
+    unit.extend(0u32.to_be_bytes()); // stmt_list
+    let mut types = TypeDies {
+        modules,
+        dies: unit,
+        at: HashMap::new(),
+        fixups: Vec::new(),
+        building: HashSet::new(),
+    };
+
+    for f in funcs {
+        let vars: Vec<(u8, &Var, usize)> = match f.src6 {
+            Some((mi, fi)) => {
+                let function = &modules[mi].functions[fi];
+                function
+                    .params
+                    .iter()
+                    .map(|v| (AB_PARAMETER, v, mi))
+                    .chain(function.autos.iter().map(|v| (AB_VARIABLE, v, mi)))
+                    // Without a frame table a stack variable has no place.
+                    .filter(|(_, v, _)| {
+                        f.unwind_known || matches!(v.location, Location::Register(_))
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        if vars.is_empty() {
+            let entry = &mut types.dies;
+            entry.push(AB_SUBPROGRAM);
+            cstr(&f.name, entry);
+            entry.extend(f.low.to_be_bytes());
+            entry.extend(f.high.to_be_bytes());
+            entry.push(1); // external
+            continue;
+        }
+        // The types first: their DIEs can't nest in the subprogram's.
+        let refs: Vec<u32> = vars
+            .iter()
+            .map(|(_, v, mi)| types.type_ref(*mi, &v.ty))
+            .collect();
+        let entry = &mut types.dies;
+        entry.push(AB_SUBPROGRAM_VARS);
+        cstr(&f.name, entry);
+        entry.extend(f.low.to_be_bytes());
+        entry.extend(f.high.to_be_bytes());
+        entry.extend([1, DW_OP_CALL_FRAME_CFA]);
+        for ((code, v, _), r) in vars.iter().zip(&refs) {
+            let expr = location(v);
+            entry.push(*code);
+            cstr(&v.name, entry);
+            entry.extend(r.to_be_bytes());
+            entry.push(expr.len() as u8);
+            entry.extend(expr);
+        }
+        entry.push(0);
+    }
+    types.dies.push(0);
+    let dies = types.finish();
+
     let mut body = 2u16.to_be_bytes().to_vec(); // version
     body.extend(0u32.to_be_bytes()); // abbrev offset
     body.push(4); // address size
-    body.push(1); // abbreviation 1
-    cstr(name, &mut body);
-    cstr(comp_dir, &mut body);
-    body.extend(0u32.to_be_bytes());
-    body.extend(code_size.to_be_bytes());
-    body.extend(0u32.to_be_bytes()); // stmt_list
-    body.push(1); // DW_LANG_C89
+    body.extend(dies);
     let mut info = (body.len() as u32).to_be_bytes().to_vec();
     info.extend(body);
-    (abbrev, info)
+    info
 }
 
-/// The symbol table and its strings, from the hunk's symbols.
-fn symbols(table: &[(String, u32)], code_size: u32) -> (Vec<u8>, Vec<u8>) {
-    let has = |name: &str| table.iter().any(|(n, _)| n == name);
-    let strip = has("_main") && !has("main");
-    // A name that would collide with another symbol keeps its prefix.
-    let stripped = |name: &str| -> String {
-        match name.strip_prefix('_') {
-            Some(rest) if strip && !rest.is_empty() && !has(rest) => rest.to_string(),
-            _ => name.to_string(),
+// --- Call frame information ---
+//
+// SAS/C code has no frame pointer, so gdb cannot unwind it from the
+// registers alone. `.debug_frame` says where the return address is for each
+// function that `SRC6` described, from its frame size and saved registers
+// and a look at the prologue and the code around calls.
+
+/// DWARF register numbers for the m68k: D0-D7 are 0-7, A0-A7 8-15, and the
+/// return address column (the PC) 24. A7 is the stack pointer.
+const SP: u8 = 15;
+const RA: u8 = 24;
+/// How far into a function to look for its stack adjustments.
+const PROLOGUE_BYTES: u32 = 48;
+/// How far after a call to look for the code that pops its arguments.
+const CLEANUP_WINDOW: usize = 16;
+
+fn word(code: &[u8], at: usize) -> Option<u16> {
+    let s = code.get(at..at.checked_add(2)?)?;
+    Some(u16::from_be_bytes([s[0], s[1]]))
+}
+
+fn long(code: &[u8], at: usize) -> Option<u32> {
+    let s = code.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// `(bytes, length)` if the word at `at` starts an instruction SAS/C uses in
+/// a prologue to make room on the stack (`subq #n,sp`, `suba #n,sp`,
+/// `lea -n(sp),sp`) or to save registers (`movem.l regs,-(sp)`,
+/// `move.l reg,-(sp)`): the number of bytes it pushes and its length.
+fn stack_change(code: &[u8], at: usize) -> Option<(u32, usize)> {
+    let w = word(code, at)?;
+    match w {
+        0x48E7 => Some((4 * word(code, at + 2)?.count_ones(), 4)), // movem.l regs,-(sp)
+        0x9EFC => Some((u32::from(word(code, at + 2)?), 4)),       // suba.w #n,sp
+        0x9FFC => Some((long(code, at + 2)?, 6)),                  // suba.l #n,sp
+        0x4FEF => {
+            let disp = word(code, at + 2)? as i16; // lea -n(sp),sp
+            (disp < 0).then(|| (u32::from(disp.unsigned_abs()), 4))
         }
+        _ if w & 0xFFF0 == 0x2F00 => Some((4, 2)), // move.l Dn/An,-(sp)
+        _ if matches!(w & 0xF1FF, 0x514F | 0x518F) => {
+            let n = u32::from((w >> 9) & 7); // subq #n,sp
+            Some((if n == 0 { 8 } else { n }, 2))
+        }
+        _ => None,
+    }
+}
+
+/// The address after the stack adjustments of a function's prologue, found
+/// by adding them up until they come to `frame` (the bytes of stack the
+/// function uses below its return address, from `SRC6`): scanning on past
+/// that would take an argument push in the body for a register save. `None`
+/// if they don't add up.
+fn prologue_end(code: &[u8], low: u32, high: u32, frame: u32) -> Option<u32> {
+    let end = high.min(low + PROLOGUE_BYTES) as usize;
+    let (mut at, mut total) = (low as usize, 0u32);
+    while at + 2 <= end.min(code.len()) {
+        let Some((bytes, length)) = stack_change(code, at) else {
+            at += 2;
+            continue;
+        };
+        total += bytes;
+        at += length;
+        if total == frame {
+            return Some(at as u32);
+        }
+        if total > frame {
+            return None;
+        }
+    }
+    None
+}
+
+/// The address after the call instruction at `at`, or `None` if it isn't
+/// one: `bsr.s`/`.w`, `jsr abs.l`, `jsr d16(An)` or `d16(pc)`.
+fn call_end(code: &[u8], at: usize) -> Option<usize> {
+    let w = word(code, at)?;
+    if w & 0xFF00 == 0x6100 {
+        return Some(at + if w & 0xFF == 0 { 4 } else { 2 });
+    }
+    if w == 0x4EB9 {
+        return Some(at + 6);
+    }
+    (w & 0xFFF8 == 0x4EA8 || w == 0x4EBA).then_some(at + 4)
+}
+
+/// `(bytes, length)` if the instruction at `at` pops bytes from the stack
+/// after a call (`addq #n,sp`, `lea n(sp),sp`, `adda #n,sp`), else `(0, 0)`.
+fn cleanup(code: &[u8], at: usize) -> (u32, usize) {
+    let Some(w) = word(code, at) else {
+        return (0, 0);
     };
-    let mut symtab = vec![0u8; 16];
-    let mut strtab = vec![0u8];
-    for (i, (name, value)) in table.iter().enumerate() {
-        if *value >= code_size {
+    if matches!(w & 0xF1FF, 0x504F | 0x508F) {
+        let n = u32::from((w >> 9) & 7);
+        return (if n == 0 { 8 } else { n }, 2);
+    }
+    match word(code, at + 2) {
+        Some(arg) if w == 0x4FEF && arg < 0x8000 => (u32::from(arg), 4),
+        Some(arg) if w == 0xDEFC => (u32::from(arg), 4),
+        _ => (0, 0),
+    }
+}
+
+/// `DW_CFA_advance_loc` for `delta` bytes (the code alignment is 2).
+fn advance(delta: u32, out: &mut Vec<u8>) {
+    let mut units = delta / 2;
+    while units > 0 {
+        let step = units.min(0xFFFF);
+        match step {
+            1..=0x3F => out.push(0x40 | step as u8),
+            0x40..=0xFF => out.extend([0x02, step as u8]),
+            _ => {
+                out.push(0x03);
+                out.extend((step as u16).to_be_bytes());
+            }
+        }
+        units -= step;
+    }
+}
+
+/// CFI for a function: the CFA is `sp+4` on entry; once the prologue has
+/// made its room and saved its registers it is `sp+4+frame`, with the
+/// registers at the bottom of the frame. SAS/C callers push arguments and
+/// pop them after the call, so around each call the stack pointer is lower
+/// than the frame says.
+fn frame_instructions(
+    code: &[u8],
+    low: u32,
+    high: u32,
+    frame: u16,
+    saved: &[u8],
+) -> Option<Vec<u8>> {
+    let end = if frame != 0 {
+        prologue_end(code, low, high, u32::from(frame))
+    } else {
+        None
+    };
+    if frame != 0 && end.is_none() {
+        return None; // not the shape this knows: no table, rather than a wrong one
+    }
+    let mut out = Vec::new();
+    let (mut at, mut base) = (low, 4u32);
+    if let Some(end) = end {
+        let total = 4 + u32::from(frame);
+        advance(end - at, &mut out);
+        out.push(0x0E); // DW_CFA_def_cfa_offset
+        uleb(total, &mut out);
+        for (index, reg) in saved.iter().enumerate() {
+            out.push(0x80 | reg); // DW_CFA_offset: lowest register at the lowest address
+            uleb(total.saturating_sub(4 * index as u32) / 4, &mut out);
+        }
+        at = end;
+        base = total;
+    }
+    let mut cursor = at as usize;
+    let limit = (high as usize).min(code.len());
+    let mut at = at as usize;
+    while cursor + 2 <= limit {
+        let Some(stop) = call_end(code, cursor) else {
+            cursor += 2;
+            continue;
+        };
+        // SAS/C pops a call's arguments itself, not always at once: look
+        // for the `addq #n,sp` (or the like) in the next few instructions,
+        // giving up at another call, which would make the amount ambiguous.
+        let (mut popped, mut after) = (0, 0);
+        let mut probe = stop;
+        while probe + 2 <= limit.min(stop + CLEANUP_WINDOW) {
+            if call_end(code, probe).is_some() {
+                break;
+            }
+            let (bytes, length) = cleanup(code, probe);
+            if bytes != 0 {
+                (popped, after) = (bytes, probe + length);
+                break;
+            }
+            probe += 2;
+        }
+        if popped == 0 {
+            cursor = stop;
             continue;
         }
-        let end = table
-            .get(i + 1)
-            .map_or(code_size, |(_, v)| (*v).min(code_size));
-        let shown = stripped(name);
-        symtab.extend((strtab.len() as u32).to_be_bytes());
-        symtab.extend(value.to_be_bytes());
-        symtab.extend(end.saturating_sub(*value).to_be_bytes());
-        symtab.extend([STT_FUNC_GLOBAL, 0, 0, 1]); // info, other, section 1 (.text)
-        cstr(&shown, &mut strtab);
+        advance((cursor - at) as u32, &mut out);
+        out.push(0x0E);
+        uleb(base + popped, &mut out); // arguments pushed
+        advance((after - cursor) as u32, &mut out);
+        out.push(0x0E);
+        uleb(base, &mut out); // popped again
+        at = after;
+        cursor = after;
     }
-    (symtab, strtab)
+    Some(out)
+}
+
+/// `.debug_frame` (DWARF 2): one CIE and an FDE per function that `SRC6`
+/// described, so gdb can unwind through them without a frame pointer.
+fn debug_frame(code: &[u8], funcs: &[Func], modules: &[Module]) -> Vec<u8> {
+    fn pad(mut blob: Vec<u8>) -> Vec<u8> {
+        while !blob.len().is_multiple_of(4) {
+            blob.push(0);
+        }
+        blob
+    }
+    let mut cie = 0xFFFF_FFFFu32.to_be_bytes().to_vec(); // the CIE id
+    cie.extend([1, 0]); // version, no augmentation
+    uleb(2, &mut cie); // code alignment
+    sleb(-4, &mut cie); // data alignment
+    cie.push(RA);
+    cie.push(0x0C); // DW_CFA_def_cfa: sp + 4
+    uleb(u32::from(SP), &mut cie);
+    uleb(4, &mut cie);
+    cie.push(0x80 | RA); // DW_CFA_offset: the return address at cfa-4
+    uleb(1, &mut cie);
+    let cie = pad(cie);
+    let mut out = (cie.len() as u32).to_be_bytes().to_vec();
+    out.extend(cie);
+    if funcs.iter().all(|f| f.src6.is_none()) {
+        return Vec::new();
+    }
+    for f in funcs {
+        let Some((mi, fi)) = f.src6 else { continue };
+        let function = &modules[mi].functions[fi];
+        let mut fde = 0u32.to_be_bytes().to_vec(); // the CIE, at offset 0
+        fde.extend(f.low.to_be_bytes());
+        fde.extend((f.high - f.low).to_be_bytes());
+        let Some(rows) = frame_instructions(code, f.low, f.high, function.frame, &function.saved)
+        else {
+            continue; // no FDE: the default row would say a wrong CFA everywhere
+        };
+        fde.extend(rows);
+        let fde = pad(fde);
+        out.extend((fde.len() as u32).to_be_bytes());
+        out.extend(fde);
+    }
+    out
 }
 
 /// One ELF section to write: its name, type, flags, content, and the
@@ -234,6 +948,7 @@ fn write_elf(
     abbrev: &[u8],
     info: &[u8],
     line: &[u8],
+    frame: &[u8],
     symtab: &[u8],
     strtab: &[u8],
 ) -> Vec<u8> {
@@ -246,7 +961,7 @@ fn write_elf(
         info: 0,
         entsize: 0,
     };
-    let sections = [
+    let mut sections = vec![
         Section {
             flags: SHF_ALLOC_EXEC,
             ..plain(".text", code)
@@ -268,6 +983,9 @@ fn write_elf(
             ..plain(".strtab", strtab)
         },
     ];
+    if !frame.is_empty() {
+        sections.push(plain(".debug_frame", frame));
+    }
     let mut names = vec![0u8];
     let mut name_at = Vec::new();
     for section in &sections {
@@ -345,6 +1063,8 @@ fn write_elf(
 mod tests {
     use super::*;
     use crate::loader::{Hunk, HunkMemory};
+    use crate::sasc;
+    use std::collections::HashMap;
 
     /// A `LINE` payload: the base word, the tag, the name's length in
     /// longwords and the name, and `(line, offset)` pairs, each with
@@ -400,8 +1120,11 @@ mod tests {
         name.to_string()
     }
 
+    /// A section of an ELF built here: name, type, flags and content.
+    type ElfSection = (String, u32, u32, Vec<u8>);
+
     /// The sections of an ELF built here, by name.
-    fn sections(elf: &[u8]) -> Vec<(String, u32, u32, Vec<u8>)> {
+    fn sections(elf: &[u8]) -> Vec<ElfSection> {
         let u32_at = |at: usize| u32::from_be_bytes(elf[at..at + 4].try_into().unwrap());
         let shoff = u32_at(32) as usize;
         let count = u16::from_be_bytes(elf[48..50].try_into().unwrap()) as usize;
@@ -681,5 +1404,540 @@ mod tests {
         let all = sections(&build(&f, &identity).unwrap());
         assert_eq!(all.last().unwrap().0, ".shstrtab");
         assert_eq!(all[0].0, "", "section 0 is the null section");
+    }
+
+    // --- Variables, types and frame information from SRC6 ---
+
+    use crate::sasc_testdata as src6;
+
+    /// A DIE read back from `.debug_info`: its tag, its attributes by
+    /// code, its offset in the unit, and its children.
+    #[derive(Debug)]
+    struct Die {
+        offset: u32,
+        tag: u8,
+        attrs: Vec<(u8, Value)>,
+        children: Vec<Die>,
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Value {
+        Str(String),
+        Num(u32),
+        Block(Vec<u8>),
+    }
+
+    impl Die {
+        fn attr(&self, code: u8) -> Option<&Value> {
+            self.attrs.iter().find(|(c, _)| *c == code).map(|(_, v)| v)
+        }
+        fn name(&self) -> String {
+            match self.attr(DW_AT_NAME) {
+                Some(Value::Str(s)) => s.clone(),
+                _ => String::new(),
+            }
+        }
+        fn num(&self, code: u8) -> u32 {
+            match self.attr(code) {
+                Some(Value::Num(n)) => *n,
+                other => panic!("no number for {code:#x}: {other:?}"),
+            }
+        }
+        fn block(&self, code: u8) -> Vec<u8> {
+            match self.attr(code) {
+                Some(Value::Block(b)) => b.clone(),
+                other => panic!("no block for {code:#x}: {other:?}"),
+            }
+        }
+    }
+
+    fn read_uleb(b: &[u8], at: &mut usize) -> u32 {
+        let (mut v, mut shift) = (0u32, 0);
+        loop {
+            let byte = b[*at];
+            *at += 1;
+            v |= u32::from(byte & 0x7F) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                return v;
+            }
+        }
+    }
+
+    /// The DIE tree of the one compile unit in `.debug_info`, read with the
+    /// abbreviations in `.debug_abbrev`: a reader that shares nothing with
+    /// the writer but the format.
+    fn parse_dies(abbrev: &[u8], info: &[u8]) -> Die {
+        let mut table = HashMap::new(); // code -> (tag, children, [(attr, form)])
+        let mut at = 0;
+        while abbrev[at] != 0 {
+            let code = read_uleb(abbrev, &mut at);
+            let tag = read_uleb(abbrev, &mut at) as u8;
+            let children = abbrev[at] != 0;
+            at += 1;
+            let mut attrs = Vec::new();
+            while abbrev[at] != 0 || abbrev[at + 1] != 0 {
+                attrs.push((
+                    read_uleb(abbrev, &mut at) as u8,
+                    read_uleb(abbrev, &mut at) as u8,
+                ));
+            }
+            at += 2;
+            table.insert(code, (tag, children, attrs));
+        }
+        let unit_end = 4 + u32::from_be_bytes(info[..4].try_into().unwrap()) as usize;
+        assert_eq!(unit_end, info.len(), "the unit's length");
+        assert_eq!(&info[4..6], &[0, 2], "DWARF 2");
+        assert_eq!(info[10], 4, "4-byte addresses");
+        let mut at = 11;
+        let mut stack: Vec<Die> = Vec::new();
+        let mut root = None;
+        while at < unit_end {
+            let offset = at as u32;
+            let code = read_uleb(info, &mut at);
+            if code == 0 {
+                let done = stack.pop().expect("a terminator closes a DIE");
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(done),
+                    None => root = Some(done),
+                }
+                continue;
+            }
+            let (tag, children, attrs) = &table[&code];
+            let mut die = Die {
+                offset,
+                tag: *tag,
+                attrs: Vec::new(),
+                children: Vec::new(),
+            };
+            for &(attr, form) in attrs {
+                let value = match form {
+                    DW_FORM_STRING => {
+                        let end = at + info[at..].iter().position(|&b| b == 0).unwrap();
+                        let s = String::from_utf8(info[at..end].to_vec()).unwrap();
+                        at = end + 1;
+                        Value::Str(s)
+                    }
+                    DW_FORM_DATA1 | DW_FORM_FLAG => {
+                        at += 1;
+                        Value::Num(u32::from(info[at - 1]))
+                    }
+                    DW_FORM_DATA4 | DW_FORM_ADDR | DW_FORM_REF4 => {
+                        at += 4;
+                        Value::Num(u32::from_be_bytes(info[at - 4..at].try_into().unwrap()))
+                    }
+                    DW_FORM_BLOCK1 => {
+                        let len = usize::from(info[at]);
+                        at += 1 + len;
+                        Value::Block(info[at - len..at].to_vec())
+                    }
+                    other => panic!("form {other:#x}"),
+                };
+                die.attrs.push((attr, value));
+            }
+            if *children {
+                stack.push(die);
+            } else {
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(die),
+                    None => root = Some(die),
+                }
+            }
+        }
+        assert!(stack.is_empty(), "every parent is closed");
+        root.expect("a compile unit")
+    }
+
+    /// The compile unit of the ELF `build` makes for a code hunk with line
+    /// info and the given `SRC6` block.
+    ///
+    /// The code is `nop`s with, at each function `SRC6` describes, the
+    /// prologue it says it has: room on the stack for the locals, then a
+    /// push of each saved register, so that the frame information can be
+    /// worked out. See [`unit_with_code`] for any other code.
+    fn unit_for(src6_hex: &str, code: usize, symbols: &[(&str, u32)]) -> (Die, Vec<ElfSection>) {
+        let module = sasc::parse(&crate::sasc_testdata::bytes(src6_hex)).unwrap();
+        let mut bytes = code_of(&vec![0x4E71; code / 2]);
+        for f in &module.functions {
+            let mut words = Vec::new();
+            let locals = f.frame - 4 * f.saved.len() as u16;
+            if locals > 0 {
+                words.extend([0x9EFC, locals]); // suba.w #locals,sp
+            }
+            for reg in &f.saved {
+                words.push(0x2F00 | u16::from(*reg)); // move.l reg,-(sp)
+            }
+            let at = (module.base + f.offset) as usize;
+            bytes[at..at + 2 * words.len()].copy_from_slice(&code_of(&words));
+        }
+        unit_with_code(src6_hex, bytes, symbols)
+    }
+
+    /// As [`unit_for`], with this code.
+    fn unit_with_code(
+        src6_hex: &str,
+        code: Vec<u8>,
+        symbols: &[(&str, u32)],
+    ) -> (Die, Vec<ElfSection>) {
+        let mut h = hunk(
+            HunkKind::Code,
+            0,
+            vec![
+                line_block("a.c", &[(1, 0)]),
+                crate::sasc_testdata::bytes(src6_hex),
+            ],
+            vec![symbol_block(symbols)],
+        );
+        h.reserved_size = code.len();
+        h.data = code;
+        let all = sections(&build(&file(h), &identity).unwrap());
+        let die = parse_dies(section(&all, ".debug_abbrev"), section(&all, ".debug_info"));
+        (die, all)
+    }
+
+    fn walk<'a>(die: &'a Die, out: &mut Vec<&'a Die>) {
+        out.push(die);
+        die.children.iter().for_each(|c| walk(c, out));
+    }
+
+    fn child<'a>(die: &'a Die, name: &str) -> &'a Die {
+        die.children
+            .iter()
+            .find(|c| c.name() == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    fn type_of<'a>(unit: &'a Die, die: &Die) -> &'a Die {
+        let target = die.num(DW_AT_TYPE);
+        let mut all = Vec::new();
+        walk(unit, &mut all);
+        all.into_iter()
+            .find(|d| d.offset == target)
+            .unwrap_or_else(|| panic!("no DIE at {target}"))
+    }
+
+    #[test]
+    fn functions_that_src6_described_get_their_parameters_and_locals_with_locations() {
+        let (unit, _) = unit_for(src6::D, 0x2C, &[("_main", 0x16)]);
+        let two = child(&unit, "two");
+        assert_eq!(two.tag, DW_TAG_SUBPROGRAM);
+        assert_eq!((two.num(DW_AT_LOW_PC), two.num(DW_AT_HIGH_PC)), (0, 0x16));
+        assert_eq!(two.block(DW_AT_FRAME_BASE), [DW_OP_CALL_FRAME_CFA]);
+        let n = child(two, "n");
+        assert_eq!(n.tag, DW_TAG_FORMAL_PARAMETER);
+        assert_eq!(n.block(DW_AT_LOCATION), [DW_OP_REG0 + 7], "in D7");
+        let int = type_of(&unit, n);
+        assert_eq!(
+            (
+                int.name().as_str(),
+                int.num(DW_AT_BYTE_SIZE),
+                int.num(DW_AT_ENCODING)
+            ),
+            ("int", 4, 5)
+        );
+        // `main` has no variables: a plain subprogram, from the symbol table's address.
+        let main = child(&unit, "main");
+        assert_eq!(
+            (
+                main.num(DW_AT_LOW_PC),
+                main.num(DW_AT_HIGH_PC),
+                main.children.len()
+            ),
+            (0x16, 0x2C, 0)
+        );
+    }
+
+    #[test]
+    fn a_stack_variable_is_an_offset_from_the_frame_base_4_below_the_entry_sp() {
+        let (unit, _) = unit_for(src6::T, 0x40, &[]);
+        let main = child(&unit, "main");
+        // `c1` is at sp-4 on entry: the CFA is the entry sp + 4, so -8 from it.
+        assert_eq!(child(main, "c1").block(DW_AT_LOCATION), [DW_OP_FBREG, 0x78]);
+        // `i1` at sp-68 is -72: a two-byte signed LEB128.
+        assert_eq!(
+            child(main, "i1").block(DW_AT_LOCATION),
+            [DW_OP_FBREG, 0xB8, 0x7F]
+        );
+        let names: Vec<String> = main.children.iter().map(Die::name).collect();
+        assert_eq!(names.len(), 13);
+        assert_eq!(child(main, "d1").tag, DW_TAG_VARIABLE);
+    }
+
+    #[test]
+    fn structures_typedefs_pointers_and_arrays_become_types() {
+        let (unit, _) = unit_for(src6::AGG, 0x80, &[]);
+        let main = child(&unit, "main");
+        let p = type_of(&unit, child(main, "p"));
+        assert_eq!(
+            (p.tag, p.name(), p.num(DW_AT_BYTE_SIZE)),
+            (DW_TAG_STRUCTURE_TYPE, "pt".to_string(), 8)
+        );
+        let members: Vec<(String, u32, Vec<u8>)> = p
+            .children
+            .iter()
+            .map(|m| {
+                (
+                    m.name(),
+                    type_of(&unit, m).num(DW_AT_BYTE_SIZE),
+                    m.block(DW_AT_DATA_MEMBER_LOCATION),
+                )
+            })
+            .collect();
+        assert_eq!(
+            members,
+            vec![
+                ("x".to_string(), 4, vec![DW_OP_PLUS_UCONST, 0]),
+                ("y".to_string(), 4, vec![DW_OP_PLUS_UCONST, 4])
+            ]
+        );
+        let q = type_of(&unit, child(main, "q"));
+        assert_eq!((q.tag, q.name()), (DW_TAG_TYPEDEF, "PT".to_string()));
+        assert_eq!(
+            type_of(&unit, q).offset,
+            p.offset,
+            "PT is a typedef of the same structure"
+        );
+        let arr = type_of(&unit, child(main, "arr"));
+        assert_eq!(arr.tag, DW_TAG_ARRAY_TYPE);
+        assert_eq!(
+            arr.children[0].num(DW_AT_UPPER_BOUND),
+            2,
+            "int[3] ends at index 2"
+        );
+        let pp = type_of(&unit, child(main, "pp"));
+        assert_eq!(
+            (pp.tag, type_of(&unit, pp).offset),
+            (DW_TAG_POINTER_TYPE, p.offset)
+        );
+        let name = type_of(&unit, child(main, "name"));
+        assert_eq!(type_of(&unit, name).name(), "char");
+    }
+
+    #[test]
+    fn every_type_reference_points_at_a_die_including_a_structure_that_points_to_itself() {
+        // `FILE` is `struct __iobuf`, which has a pointer to itself.
+        let (unit, _) = unit_for(src6::FP, 0xF0, &[]);
+        let mut all = Vec::new();
+        walk(&unit, &mut all);
+        let offsets: HashSet<u32> = all.iter().map(|d| d.offset).collect();
+        let mut refs = 0;
+        for die in &all {
+            if let Some(Value::Num(target)) = die.attr(DW_AT_TYPE) {
+                refs += 1;
+                assert!(
+                    offsets.contains(target),
+                    "{die:?} refers to {target}, which is no DIE"
+                );
+            }
+        }
+        assert!(refs > 0);
+        let self_referential = all.iter().find(|d| {
+            d.tag == DW_TAG_STRUCTURE_TYPE
+                && d.children.iter().any(|m| {
+                    let t = type_of(&unit, m);
+                    t.tag == DW_TAG_POINTER_TYPE && type_of(&unit, t).offset == d.offset
+                })
+        });
+        assert!(
+            self_referential.is_some(),
+            "a structure with a pointer to itself"
+        );
+    }
+
+    #[test]
+    fn a_function_only_src6_knows_still_gets_a_symbol() {
+        let (_, all) = unit_for(src6::D, 0x2C, &[("_main", 0x16)]);
+        let strtab = section(&all, ".strtab");
+        let text = String::from_utf8_lossy(strtab);
+        assert!(
+            text.contains("\0two\0") && text.contains("main"),
+            "{text:?}"
+        );
+        let symtab = section(&all, ".symtab");
+        assert_eq!(symtab.len(), 16 * 3, "the null symbol and two functions");
+    }
+
+    #[test]
+    fn frame_information_is_written_only_when_src6_described_a_function() {
+        let (_, with) = unit_for(src6::D, 0x2C, &[]);
+        assert!(with.iter().any(|s| s.0 == ".debug_frame"));
+        let f = file(hunk(
+            HunkKind::Code,
+            16,
+            vec![line_block("a.c", &[(1, 0)])],
+            vec![],
+        ));
+        let without = sections(&build(&f, &identity).unwrap());
+        assert!(!without.iter().any(|s| s.0 == ".debug_frame"));
+    }
+
+    fn code_of(words: &[u16]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+
+    #[test]
+    fn the_cfa_moves_down_by_the_frame_once_the_prologue_has_made_its_room() {
+        // move.l d7,-(sp); rts: one saved register, frame 4.
+        let code = code_of(&[0x2F07, 0x4E75]);
+        assert_eq!(
+            frame_instructions(&code, 0, 4, 4, &[7]).unwrap(),
+            // advance 2 bytes, CFA = sp+8, D7 at CFA-8 (offset 2 words from CFA)
+            vec![0x41, 0x0E, 0x08, 0x87, 0x02]
+        );
+    }
+
+    #[test]
+    fn a_calls_pushed_arguments_are_in_the_cfa_until_they_are_popped() {
+        // move.l d0,-(sp); bsr.w; addq.w #4,sp; rts, with no frame of its own.
+        let code = code_of(&[0x2F00, 0x6100, 0x0010, 0x584F, 0x4E75]);
+        assert_eq!(
+            frame_instructions(&code, 0, 10, 0, &[]).unwrap(),
+            vec![0x41, 0x0E, 0x08, 0x43, 0x0E, 0x04],
+            "sp+8 from the call to just after the pop, then sp+4 again"
+        );
+    }
+
+    #[test]
+    fn a_call_followed_by_another_before_any_pop_gets_no_rows_but_the_last_call_does() {
+        // SAS/C pushes for several calls and pops once, at the end: the
+        // amount for each call is not known, so the first gets no row. The
+        // second, with the pop after it, does: that is as far as this goes.
+        let code = code_of(&[0x6100, 0x0010, 0x6100, 0x0010, 0x504F, 0x4E75]);
+        assert_eq!(
+            frame_instructions(&code, 0, 12, 0, &[]).unwrap(),
+            vec![0x42, 0x0E, 0x0C, 0x43, 0x0E, 0x04],
+            "sp+12 from the second call to its pop, then sp+4 again"
+        );
+        // No pop anywhere: no rows at all.
+        let none = code_of(&[0x6100, 0x0010, 0x6100, 0x0010, 0x4E75]);
+        assert_eq!(frame_instructions(&none, 0, 10, 0, &[]), Some(vec![]));
+    }
+
+    #[test]
+    fn a_prologue_that_does_not_add_up_to_the_frame_gives_no_frame_information() {
+        let code = code_of(&[0x4E71, 0x4E71, 0x4E75]);
+        assert_eq!(frame_instructions(&code, 0, 6, 8, &[]), None);
+        assert!(
+            frame_instructions(&code, 0, 6, 4, &[7]).is_none(),
+            "no push of 4 bytes found"
+        );
+    }
+
+    #[test]
+    fn stack_adjustments_of_every_prologue_form_are_counted() {
+        assert_eq!(
+            stack_change(&code_of(&[0x48E7, 0x3E00]), 0),
+            Some((20, 4)),
+            "movem.l of five registers"
+        );
+        assert_eq!(
+            stack_change(&code_of(&[0x2F0D]), 0),
+            Some((4, 2)),
+            "move.l a5,-(sp)"
+        );
+        assert_eq!(
+            stack_change(&code_of(&[0x594F]), 0),
+            Some((4, 2)),
+            "subq.w #4,sp"
+        );
+        assert_eq!(
+            stack_change(&code_of(&[0x514F]), 0),
+            Some((8, 2)),
+            "subq #8,sp, encoded as 0"
+        );
+        assert_eq!(
+            stack_change(&code_of(&[0x9EFC, 0x0028]), 0),
+            Some((40, 4)),
+            "suba.w #40,sp"
+        );
+        assert_eq!(
+            stack_change(&code_of(&[0x9FFC, 0, 0x100]), 0),
+            Some((256, 6)),
+            "suba.l #256,sp"
+        );
+        assert_eq!(
+            stack_change(&code_of(&[0x4FEF, 0xFFF0]), 0),
+            Some((16, 4)),
+            "lea -16(sp),sp"
+        );
+        assert_eq!(
+            stack_change(&code_of(&[0x4FEF, 0x0010]), 0),
+            None,
+            "lea +16(sp),sp is a pop"
+        );
+        assert_eq!(stack_change(&code_of(&[0x4E75]), 0), None);
+    }
+
+    #[test]
+    fn the_frame_table_has_a_cie_then_a_length_prefixed_fde_for_each_described_function() {
+        let (_, all) = unit_for(src6::D, 0x2C, &[]);
+        let frame = section(&all, ".debug_frame");
+        let u32_at = |at: usize| u32::from_be_bytes(frame[at..at + 4].try_into().unwrap());
+        let cie_len = u32_at(0) as usize;
+        assert_eq!(u32_at(4), 0xFFFF_FFFF, "the CIE id");
+        let mut at = 4 + cie_len;
+        let mut ranges = Vec::new();
+        while at < frame.len() {
+            let len = u32_at(at) as usize;
+            assert_eq!(u32_at(at + 4), 0, "points at the CIE");
+            ranges.push((u32_at(at + 8), u32_at(at + 12)));
+            at += 4 + len;
+        }
+        assert_eq!(at, frame.len(), "no stray bytes");
+        assert_eq!(ranges, vec![(0, 0x16), (0x16, 0x16)], "`two`, then `main`");
+    }
+
+    #[test]
+    fn a_function_whose_prologue_is_not_recognised_has_no_frame_table_and_no_stack_variables() {
+        // `two` has `n` in D7 and frame 4; `main` has no variables. Code that
+        // is all `nop`s has no prologue for the frame to be found from.
+        let nops = code_of(&[0x4E71; 22]);
+        let (unit, all) = unit_with_code(src6::D, nops, &[]);
+        let two = child(&unit, "two");
+        assert_eq!(
+            child(two, "n").block(DW_AT_LOCATION),
+            [DW_OP_REG0 + 7],
+            "a register needs no frame"
+        );
+        let frame = section(&all, ".debug_frame");
+        let cie_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        assert_eq!(
+            frame.len(),
+            4 + cie_len + 16,
+            "the CIE, and an FDE for `main` only, which has no frame"
+        );
+
+        // `T`'s variables are all on the stack: with no frame table they are left out.
+        let (unit, _) = unit_with_code(src6::T, code_of(&[0x4E71; 32]), &[]);
+        assert!(child(&unit, "main").children.is_empty());
+    }
+
+    #[test]
+    fn pointer_to_pointer_pointers_to_arrays_arrays_of_pointers_and_matrices_decode() {
+        let m = sasc::parse(&crate::sasc_testdata::bytes(src6::P5)).unwrap();
+        let types = &m.types;
+        let var = |name: &str| {
+            m.functions[0]
+                .params
+                .iter()
+                .chain(&m.functions[0].autos)
+                .find(|v| v.name == name)
+                .unwrap_or_else(|| panic!("no {name}"))
+                .ty
+                .clone()
+        };
+        let ptr = |t| sasc::Type::Pointer(Box::new(t));
+        let arr = |t, n| sasc::Type::Array(Box::new(t), Some(n));
+        let (char_, int) = (sasc::Type::Base(0x00), sasc::Type::Base(0x02));
+        assert_eq!(var("argv"), ptr(ptr(char_.clone())), "char **argv");
+        assert_eq!(var("a"), arr(ptr(char_.clone()), 3), "char *a[3]");
+        assert_eq!(var("pa"), ptr(arr(char_, 3)), "char (*pa)[3]");
+        assert_eq!(var("m"), arr(arr(int.clone(), 3), 2), "int m[2][3]");
+        assert_eq!(var("ip"), arr(arr(ptr(int), 4), 2), "int *ip[2][4]");
+        let sasc::Type::Pointer(inner) = var("sp") else {
+            panic!("struct s **sp")
+        };
+        assert!(matches!(*inner, sasc::Type::Pointer(_)));
+        let _ = types;
     }
 }

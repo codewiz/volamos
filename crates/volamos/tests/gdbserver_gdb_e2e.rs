@@ -201,3 +201,54 @@ fn gdb_given_no_file_gets_line_numbers_from_the_server() {
     assert_eq!(program_output, "Hello from linetest\n");
     assert_eq!(code, Some(0));
 }
+
+#[test]
+#[ignore = "needs m68k-amigaos-gdb: on the PATH, or named by VOLAMOS_TEST_GDB"]
+fn gdb_given_no_file_shows_the_parameters_and_locals_of_a_sasc_program() {
+    let gdb = gdb().expect("no m68k-amigaos-gdb on the PATH and no VOLAMOS_TEST_GDB");
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+
+    // `triple()` is `static`, so no `HUNK_SYMBOL` names it: only the
+    // `SRC6` block does, with its parameter `n` in D7 and local `r` on the
+    // stack. `main()`'s `i` and `total` are seen from `triple()`'s caller.
+    let (output, program_output, code) = run_session(
+        &gdb,
+        &format!("{fixtures}/sasc_debug"),
+        false,
+        &["-V", &format!("WORK:{fixtures}")],
+        &[
+            "break triple",
+            "continue",
+            "info args",
+            "info locals",
+            "bt",
+            "up",
+            "info locals",
+            "delete",
+            "continue",
+        ],
+    );
+
+    let expected = [
+        "Breakpoint 1 at 0x",
+        "Breakpoint 1, triple (n=0) at ",
+        "sasc_debug.c:",
+        "n = 0",
+        "r = 0",
+        "#0  triple (n=0) at ",
+        "#1  0x",
+        " in main () at ",
+        "i = 0",
+        "total = 0",
+        "exited normally",
+    ];
+    let mut rest = output.as_str();
+    for text in expected {
+        let Some(at) = rest.find(text) else {
+            panic!("{text:?} missing, or out of order, in gdb's output:\n{output}");
+        };
+        rest = &rest[at + text.len()..];
+    }
+    assert_eq!(program_output, "total=9\n");
+    assert_eq!(code, Some(0));
+}

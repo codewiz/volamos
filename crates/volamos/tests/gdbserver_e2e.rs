@@ -223,7 +223,8 @@ impl Session {
         self.byte();
         self.byte();
         self.stream.write_all(b"+").unwrap();
-        String::from_utf8(text).unwrap()
+        // Binary replies (host I/O) are not UTF-8; what is asserted on them is ASCII.
+        String::from_utf8_lossy(&text).into_owned()
     }
 
     fn request(&mut self, packet: &str) -> String {
@@ -1129,6 +1130,13 @@ fn a_program_with_line_info_offers_gdb_its_debug_information_as_a_file() {
         gdb.request(&format!("vFile:fstat:{fd}"))
             .starts_with("F40;")
     );
+    // Opened twice, closed once: still there until the last close.
+    assert_eq!(
+        gdb.request(&format!("vFile:open:{SYMBOLS_PATH_HEX},0,0")),
+        opened
+    );
+    assert_eq!(gdb.request(&format!("vFile:close:{fd}")), "F0");
+    assert_eq!(gdb.request(&format!("vFile:pread:{fd},4,0")), "F04;\x7fELF");
     assert_eq!(gdb.request(&format!("vFile:close:{fd}")), "F0");
     assert_eq!(
         gdb.request(&format!("vFile:pread:{fd},4,0")),

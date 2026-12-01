@@ -383,8 +383,9 @@ struct Debugger<'a> {
     offsets: Option<ProgramOffsets>,
     /// The program's debug information, served to gdb as a file.
     symbols: Option<&'a [u8]>,
-    /// Whether gdb has the symbols file open (host I/O's descriptor).
-    symbols_open: bool,
+    /// How many times gdb has the symbols file open: it is one descriptor,
+    /// opened again for each open and closed by the last close.
+    symbols_open: u32,
     /// The program's own hunks, for `monitor segments`. Empty when the
     /// program was loaded through `LoadSeg`.
     program: &'a [(HunkKind, Segment)],
@@ -1182,7 +1183,7 @@ fn session(
         trace,
         offsets: layout.offsets,
         symbols: layout.symbols.as_deref(),
-        symbols_open: false,
+        symbols_open: 0,
         program: &layout.program,
         breakpoints: Vec::new(),
         resume: Resume::Continue,
@@ -1619,7 +1620,7 @@ impl Debugger<'_> {
     /// The debug information behind descriptor `fd`.
     fn symbols_file(&self, fd: u32) -> HostIoResult<&[u8], Self> {
         self.symbols
-            .filter(|_| fd == SYMBOLS_FD && self.symbols_open)
+            .filter(|_| fd == SYMBOLS_FD && self.symbols_open > 0)
             .ok_or(HostIoError::Errno(HostIoErrno::EBADF))
     }
 }
@@ -1676,7 +1677,7 @@ impl HostIoOpen for Debugger<'_> {
         if filename == SYMBOLS_PATH && flags.intersects(writes) {
             Err(HostIoError::Errno(HostIoErrno::EROFS))
         } else if filename == SYMBOLS_PATH {
-            self.symbols_open = true;
+            self.symbols_open += 1;
             Ok(SYMBOLS_FD)
         } else {
             Err(HostIoError::Errno(HostIoErrno::ENOENT))
@@ -1687,7 +1688,7 @@ impl HostIoOpen for Debugger<'_> {
 impl HostIoClose for Debugger<'_> {
     fn close(&mut self, fd: u32) -> HostIoResult<(), Self> {
         self.symbols_file(fd)?;
-        self.symbols_open = false;
+        self.symbols_open -= 1;
         Ok(())
     }
 }

@@ -1456,6 +1456,22 @@ names `gdbdemo.c` without a path). Used by
 `crates/volamos/tests/gdbserver_gdb_e2e.rs`, which needs an
 `m68k-amigaos-gdb` and is ignored by default for that.
 
+## SAS/C debug fixture: `sasc_debug`
+
+`sasc_debug.c` built and linked with the real SAS/C 6.58 (`sc DEBUG=FULL`,
+`slink ... ADDSYM`), for `--gdbserver` to give gdb its line numbers,
+functions, parameters and locals (the `SRC6` block: see
+`userdocs/SAS-C-Debug-Format.md`). A `static` function `triple()` with a
+parameter and a local, called three times from a loop in `main()`, and a
+`printf()`. Prints `total=9`, exit 0. The binary includes SAS/C's startup
+code and library, as a compiler's output does.
+
+Source of truth: `sasc_debug.c`, built with SAS/C itself (under volamos,
+with `WORK:` assigned to `fixtures/`, so the debug information names
+`WORK:sasc_debug.c`). There is no generator. Used by
+`crates/volamos/tests/gdbserver_gdb_e2e.rs`, which needs an
+`m68k-amigaos-gdb` and is ignored by default for that.
+
 ## issue #461 fixture: `addtask`
 
 Source: `addtask.s` (vasm only, no `gen_*.py`). amiga.lib's
