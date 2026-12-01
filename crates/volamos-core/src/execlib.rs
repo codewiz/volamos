@@ -241,6 +241,8 @@ pub struct MadeLibrary {
     /// The library base address: what a caller stores in `A6` and calls
     /// negative-offset vectors against.
     pub base: u32,
+    /// The size of the allocation at [`Self::alloc_addr`].
+    pub size: u32,
 }
 
 /// Errors [`make_library`] can report. Both non-heap variants are the
@@ -521,7 +523,11 @@ fn build_library(
     mem.write_u16(base.wrapping_add(LIB_NEGSIZE_OFFSET), negsize as u16);
     mem.write_u16(base.wrapping_add(LIB_POSSIZE_OFFSET), d_size as u16);
 
-    Ok(MadeLibrary { alloc_addr, base })
+    Ok(MadeLibrary {
+        alloc_addr,
+        base,
+        size: block_size,
+    })
 }
 
 /// Writes one `JMP abs.l` per entry of `vectors`, walking downward from
@@ -644,10 +650,10 @@ struct PendingOpen {
     /// The name `OpenLibrary` was called with (for diagnostics and
     /// [`crate::dispatch::LibraryRegistry::register_loaded`]).
     name: String,
-    /// [`MadeLibrary::alloc_addr`] -- freed via [`GuestHeap::free`] if
-    /// `initFunc` refuses (returns `NULL`). `None` for a non-AUTOINIT
-    /// library, which builds (and frees) its own base.
-    alloc_addr: Option<u32>,
+    /// [`MadeLibrary::alloc_addr`] and [`MadeLibrary::size`] -- freed via
+    /// [`GuestHeap::free`] if `initFunc` refuses (returns `NULL`). `None`
+    /// for a non-AUTOINIT library, which builds (and frees) its own base.
+    alloc: Option<(u32, u32)>,
     /// The `BPTR` [`crate::dosfile::DosState::load_seg`] returned --
     /// unloaded via [`crate::dosfile::DosState::unload_seg`] if
     /// `initFunc` refuses, otherwise handed to
@@ -770,7 +776,7 @@ pub fn begin_open<C: Cpu>(
 
     let pending = PendingOpen {
         name: name.to_string(),
-        alloc_addr: Some(made.alloc_addr),
+        alloc: Some((made.alloc_addr, made.size)),
         seglist_bptr,
         requested_version,
         caller_a6,
@@ -844,7 +850,7 @@ fn after_init<C: Cpu>(
         // `testlib_initfail` fixture) gets the block reclaimed here
         // instead, so neither style of failing library leaks.
         let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, pending.seglist_bptr);
-        if let Some(alloc_addr) = pending.alloc_addr {
+        if let Some((alloc_addr, _)) = pending.alloc {
             let _ = ctx.heap.free(alloc_addr);
         }
         ctx.cpu
@@ -873,12 +879,8 @@ fn after_init<C: Cpu>(
             ctx.registry.unregister_loaded(&prev);
         }
     }
-    ctx.registry.register_loaded(
-        &pending.name,
-        base,
-        pending.seglist_bptr,
-        pending.alloc_addr,
-    );
+    ctx.registry
+        .register_loaded(&pending.name, base, pending.seglist_bptr, pending.alloc);
 
     // Real Kickstart checks `lib_Version` with a 68000 `CMP.W`, so only
     // the low word of the requested-version register is ever inspected
@@ -932,6 +934,7 @@ fn finish_open<C: Cpu>(
 ) -> Result<(), DispatchError> {
     let result = ctx.cpu.data_register(DataRegister(0));
     ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
+    ctx.registry.record_open(name, result);
     *ctx.call_detail = Some(if result != 0 {
         format!("library {name:?} -> base {result:#010x} (loaded from disk)")
     } else {
@@ -982,15 +985,13 @@ pub fn reopen<C: Cpu>(
 
 // --- L4: CloseLibrary via the Close vector ---
 
-/// `CloseLibrary` for a [`crate::dispatch::LibraryKind::Loaded`] base
+/// `CloseLibrary` for a [`crate::dispatch::LibraryKind::Loaded`] library
 /// (`library-device-loading-plan.md` §2.4): trampolines into the
 /// library's own Close vector (`base - 12`, LVO -12 per plan §1.4 -- `A6`
 /// = libBase is the *only* input register the Close vector's calling
-/// convention documents, unlike Open's `D0` = version). Called by
-/// [`crate::dispatch::close_library_handler`], which has already
-/// established (via [`crate::dispatch::LibraryRegistry::
-/// loaded_library_by_base`]) that `base` really is a loaded library's base
-/// and `name` its registered name.
+/// convention documents, unlike Open's `D0` = version). `base` is
+/// whatever the caller's `OpenLibrary` returned, which may be a
+/// per-opener base, and `name` is the library's registered name.
 ///
 /// Refcounting is the library's own job (its Open/Close vectors maintain
 /// `lib_OpenCnt` themselves, same as [`reopen`]'s doc explains) -- this
@@ -1002,27 +1003,11 @@ pub fn begin_close<C: Cpu>(
     base: u32,
 ) -> Result<(), DispatchError> {
     let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
-    // Captured now (rather than re-looked-up in finish_close) because
-    // once the Close vector actually runs it may, on the last-close path,
-    // be about to have its own registry entry removed -- simpler to carry
-    // the one field finish_close needs than to re-derive it from a
-    // registry that's mid-transition. The `expect` documents an invariant
-    // close_library_handler already established: it only calls this
-    // function for a `name` it just found via `loaded_library_by_base`,
-    // so a `loaded_library` miss here would mean the registry changed
-    // out from under us within a single handler dispatch -- a bug, not a
-    // reachable runtime condition.
-    let alloc_addr: Option<u32> = ctx
-        .registry
-        .loaded_library(name)
-        .expect("begin_close is only called for a name just found in the registry")
-        .alloc_addr;
-
     let name = name.to_string();
     ctx.cpu.set_address_register(AddressRegister(6), base);
     ctx.continuations
         .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(12), move |ctx| {
-            finish_close(ctx, &name, base, alloc_addr, caller_a6)
+            finish_close(ctx, &name, caller_a6)
         });
     Ok(())
 }
@@ -1039,46 +1024,32 @@ pub fn begin_close<C: Cpu>(
 /// `Expunge`/`RemLibrary` itself (`fixtures/testlib.s`'s `CloseFunc` is
 /// exactly this idiom -- see that file's header comment).
 ///
-/// On the delayed-expunge path, mirrors what real exec's own
-/// `CloseLibrary` code does after a non-zero Close result (this is
-/// documented exec behavior, not `RemLibrary`-specific -- RKRM ch. 18):
-/// unlink the base's `struct Node` from `ExecBase.LibList`
+/// On the delayed-expunge path this does what real exec's own
+/// `CloseLibrary` code does after a non-zero Close result (documented
+/// exec behavior, not `RemLibrary`-specific -- RKRM ch. 18), on the
+/// library's own base even when the closed one is a per-opener base:
+/// unlink the library's `struct Node` from `ExecBase.LibList`
 /// ([`crate::execlist::remove_impl`] -- the `AddLibrary`-equivalent
-/// counterpart to [`after_init`]'s `add_tail_impl`), drop both registry
-/// entries via [`crate::dispatch::LibraryRegistry::unregister_loaded`] (a
-/// later `OpenLibrary` of the same name must load fresh from disk, not
-/// resolve to this now-dead base), `UnLoadSeg` the returned segList, then
-/// free the [`make_library`] base allocation.
+/// counterpart to [`after_init`]'s `add_tail_impl`), drop the library's
+/// registry entries and its remaining per-opener bases via
+/// [`crate::dispatch::LibraryRegistry::unregister_loaded`] (a later
+/// `OpenLibrary` of the same name must load fresh from disk, not resolve
+/// to this now-dead base), and `UnLoadSeg` the returned segList.
 ///
-/// # Why the base allocation is freed *here*, not by the library
+/// # The base allocation
 ///
-/// The `structure`/`initFunc` `MakeLibrary` autodoc (plan §1.3 item 4)
-/// makes an *initFunc* that returns `NULL` responsible for freeing the
-/// base itself (see [`after_init`]'s doc) -- but that's a completely
-/// different moment in the library's lifecycle (a refused *open*, before
-/// the library was ever added to `LibList`). Once a library is resident,
-/// the conventional AUTOINIT contract is the reverse: `RemLibrary`
-/// (RKRM ch. 18) is the one that frees `lib_NegSize + lib_PosSize` bytes
-/// around the base *after* `Expunge` returns -- a library's own
-/// Close/Expunge code frees nothing of its own base, only whatever it
-/// separately allocated (here, nothing) plus the seglist. `CloseLibrary`'s
-/// delayed-expunge path is exec performing exactly that `RemLibrary`-style
-/// cleanup itself, immediately, since nothing else will.
+/// A conventional Expunge frees the library's base itself (`FreeMem` of
+/// the `lib_NegSize + lib_PosSize` bytes around it, as libnix4.library's
+/// does) before returning the segList; one that returns it without doing
+/// so leaks the base on real exec. The host frees the [`make_library`]
+/// allocation only if the library has not freed it and no block of
+/// another size has taken its place
+/// ([`crate::dispatch::LoadedLibrary::base_allocation`]).
 ///
-/// # Loud, not best-effort, unlike [`after_init`]'s `NULL`-init cleanup
-///
-/// [`after_init`]'s unwind on a refused open is deliberately best-effort
-/// because a *contract-compliant* library may have already freed its own
-/// base, making a second `free` here an expected double-free to tolerate.
-/// No such ambiguity exists on this path: a library's Close vector
-/// returning a segList is an unambiguous "please unload me" instruction,
-/// with no contract under which the library itself also frees the
-/// seglist or the base -- so an `UnLoadSeg`/`free` failure here really is
-/// the library handing back garbage (an unknown `BPTR`, or -- impossible
-/// under this runtime's own bookkeeping, but not under a hypothetical
-/// corrupted one -- an already-freed base), and per this codebase's usual
+/// An `UnLoadSeg` failure is loud: a segList the runtime doesn't know is
+/// the library handing back garbage, and per this codebase's usual
 /// posture (`crate::dosseg`'s own "loud failure on an unknown seglist"
-/// stance) that's a bug worth surfacing loudly, not swallowing.
+/// stance) that's a bug worth surfacing, not swallowing.
 ///
 /// Real `CloseLibrary` itself returns nothing (`exec.doc`: "RESULT: none"
 /// -- unlike `Open`/`Close`, which are `RESULT: base`/`RESULT: 0 or
@@ -1089,8 +1060,6 @@ pub fn begin_close<C: Cpu>(
 fn finish_close<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     name: &str,
-    base: u32,
-    alloc_addr: Option<u32>,
     caller_a6: u32,
 ) -> Result<(), DispatchError> {
     let close_result = ctx.cpu.data_register(DataRegister(0));
@@ -1102,13 +1071,16 @@ fn finish_close<C: Cpu>(
     }
 
     let seglist_bptr = close_result;
-
-    // A library whose Close vector expunged it itself (RemLibrary-style)
-    // has already unlinked its node; unlinking twice would corrupt the list.
-    if find_lib_node(ctx.mem, |_, node| node == base).is_some() {
-        crate::execlist::remove_impl(ctx.mem, base);
+    // The library's own base: the closed one may be a per-opener base.
+    let library = ctx.registry.loaded_library(name).copied();
+    if let Some(library) = &library {
+        // A library whose Close vector expunged it itself (RemLibrary-style)
+        // has already unlinked its node; unlinking twice would corrupt the list.
+        if find_lib_node(ctx.mem, |_, node| node == library.base).is_some() {
+            crate::execlist::remove_impl(ctx.mem, library.base);
+        }
+        ctx.registry.unregister_loaded(name);
     }
-    ctx.registry.unregister_loaded(name);
 
     ctx.dos
         .unload_seg(ctx.heap, ctx.mem, seglist_bptr)
@@ -1122,7 +1094,11 @@ fn finish_close<C: Cpu>(
             ),
         })?;
 
-    if let Some(alloc_addr) = alloc_addr {
+    let freed_base = library.and_then(|library| {
+        let alloc_addr = library.base_allocation(ctx.heap)?;
+        Some((library.base, alloc_addr))
+    });
+    if let Some((_, alloc_addr)) = freed_base {
         ctx.heap
             .free(alloc_addr)
             .map_err(|e| DispatchError::HandlerFailed {
@@ -1135,9 +1111,12 @@ fn finish_close<C: Cpu>(
             })?;
     }
 
-    *ctx.call_detail = Some(format!(
-        "library {name:?} closed and expunged (base {base:#010x} freed)"
-    ));
+    *ctx.call_detail = Some(match freed_base {
+        Some((library_base, _)) => {
+            format!("library {name:?} closed and expunged (base {library_base:#010x} freed)")
+        }
+        None => format!("library {name:?} closed and expunged"),
+    });
     Ok(())
 }
 
@@ -1180,7 +1159,7 @@ fn find_lib_node_named(mem: &dyn AddressSpace, name: &[u8], skip: u32) -> Option
 /// `InitResident` jumps straight to `rt_Init` with `D0 = 0`, `A0` =
 /// segList, `A6` = ExecBase (`exec.doc` `InitResident`), and that code
 /// builds the library itself (`MakeLibrary` + `AddLibrary`) and returns
-/// the base. There is no `make_library` here, so [`PendingOpen::alloc_addr`]
+/// the base. There is no `make_library` here, so [`PendingOpen::alloc`]
 /// is `None` and the library owns its base's memory.
 ///
 /// `exec.doc` only says `D0` is "usually the library or device base"; a
@@ -1212,7 +1191,7 @@ fn begin_direct_init<C: Cpu>(
 
     let pending = PendingOpen {
         name: name.to_string(),
-        alloc_addr: None,
+        alloc: None,
         seglist_bptr,
         requested_version,
         caller_a6,
@@ -1319,10 +1298,7 @@ fn rem_library_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     else {
         return Ok(());
     };
-    let alloc_addr = ctx
-        .registry
-        .loaded_library(&name)
-        .and_then(|l| l.alloc_addr);
+    let library = ctx.registry.loaded_library(&name).copied();
     let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
     ctx.cpu.set_address_register(AddressRegister(6), base);
     ctx.continuations
@@ -1346,11 +1322,8 @@ fn rem_library_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
                     ),
                 )
             })?;
-            // A conventional Expunge frees its own base; only free what is
-            // still a live host allocation.
-            if let Some(alloc_addr) = alloc_addr
-                && ctx.heap.size_of_live_alloc(alloc_addr).is_some()
-            {
+            // A conventional Expunge frees its own base: see finish_close.
+            if let Some(alloc_addr) = library.and_then(|l| l.base_allocation(ctx.heap)) {
                 ctx.heap.free(alloc_addr).map_err(|e| {
                     handler_failed(
                         -402,
@@ -1476,7 +1449,7 @@ fn init_struct_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// `NT_LIBRARY`, `Enqueue`s the node onto `ExecBase.LibList` by priority,
 /// and registers it in [`crate::dispatch::LibraryRegistry`] (under its
 /// `ln_Name`, with no seglist and no host-owned base allocation -- see
-/// [`crate::dispatch::LoadedLibrary::alloc_addr`]) so a later
+/// [`crate::dispatch::LoadedLibrary::alloc`]) so a later
 /// `OpenLibrary` of that name runs the library's own `Open` vector rather
 /// than going back to disk. If this runs inside a disk load
 /// ([`begin_direct_init`]) [`after_init`] later re-registers the entry
@@ -2327,6 +2300,10 @@ mod loaded_library_e2e {
 
     const TESTLIB: &[u8] = include_bytes!("../../../fixtures/testlib");
     const TESTLIB_INITFAIL: &[u8] = include_bytes!("../../../fixtures/testlib_initfail");
+    const TESTLIB_PEROPEN: &[u8] = include_bytes!("../../../fixtures/testlib_peropen");
+    /// The same library, whose last close frees its own base before it
+    /// returns the segList, as libnix4.library's does.
+    const TESTLIB_PEROPEN_FREE: &[u8] = include_bytes!("../../../fixtures/testlib_peropen_free");
 
     /// Offsets into `fixtures/testlib`'s library base -- must match
     /// `fixtures/testlib.s`'s own `equ` constants exactly.
@@ -3303,6 +3280,195 @@ mod loaded_library_e2e {
              other difference means the expunge path leaked the seglist or the make_library \
              base allocation (the two things CloseLibrary's delayed-expunge path actually owns)"
         );
+    }
+
+    /// Runs `words` against `library` (a build of `fixtures/testlib_peropen.s`)
+    /// as `LIBS:peropen.library`, with the library name's address patched into
+    /// the `movea.l #imm32,a1` at each of `name_at`, and with the sanitizer if
+    /// `sanitize`. `load_end` is fixed, so the heap's free bytes compare
+    /// across programs.
+    fn run_against_peropen(
+        tag: &str,
+        library: &[u8],
+        mut words: Vec<u16>,
+        name_at: &[usize],
+        sanitize: bool,
+    ) -> (Result<i32, RuntimeError>, Runtime<M68kCpu>) {
+        let entry = TRAP_TABLE_END;
+        let load_end = entry + 0x400;
+        let name = b"peropen.library\0";
+        let str_addr = entry + (words.len() as u32) * 2;
+        assert!(str_addr + name.len() as u32 <= load_end);
+        for &i in name_at {
+            words[i + 1] = (str_addr >> 16) as u16;
+            words[i + 2] = str_addr as u16;
+        }
+
+        let mut mem = FlatMemory::new(0x2_0000);
+        if sanitize {
+            mem.enable_sanitizer();
+        }
+        load_words(&mut mem, entry, &words);
+        crate::guestmem::write_c_string(&mut mem, str_addr, name);
+        let (_tmp, vfs) = vfs_with_libs_file(tag, "peropen.library", library);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.set_vfs(vfs);
+        let mut out = Vec::new();
+        let result = rt.run(&mut out, None);
+        (result, rt)
+    }
+
+    /// Opens `peropen.library` twice, keeping the two per-opener bases in
+    /// A2 and A3, closes the first, calls LVO -30 through the second (it
+    /// returns A6) and closes the second, which unloads the library; then
+    /// closes the second again, which must be ignored. Exits with the LVO
+    /// -30 result minus A3, so 0 when the call went through the second
+    /// base.
+    fn open_twice_and_close_both() -> (Vec<u16>, Vec<usize>) {
+        let mut words = Vec::new();
+        let mut name_at = Vec::new();
+        for an in [2, 3] {
+            name_at.push(words.len());
+            movea_imm(&mut words, 1, 0); // A1 = name, patched
+            movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+            words.push(moveq(0, 0));
+            jsr(&mut words, 6, -552); // OpenLibrary
+            words.push(movea_dn(an, 0));
+        }
+        words.push(movea_an(1, 2));
+        movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+        jsr(&mut words, 6, -414); // CloseLibrary(first base)
+        words.push(movea_an(6, 3));
+        jsr(&mut words, 6, -30); // D0 = A6
+        words.push(0x2400); // move.l d0,d2
+        words.push(movea_an(1, 3));
+        movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+        jsr(&mut words, 6, -414); // CloseLibrary(second base), the last
+        words.push(movea_an(1, 3));
+        movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+        jsr(&mut words, 6, -414); // CloseLibrary(second base) again
+        words.push(0x2002); // move.l d2,d0
+        words.push(0x908B); // sub.l a3,d0
+        words.push(RTS);
+        (words, name_at)
+    }
+
+    fn liblist_has(mem: &dyn AddressSpace, name: &[u8]) -> bool {
+        use crate::dispatch::EXEC_BASE_LIBLIST_OFFSET;
+        use crate::execlist::{LH_HEAD, LN_NAME, LN_SUCC};
+        let mut node = mem.read_u32(EXEC_LIBRARY_BASE + EXEC_BASE_LIBLIST_OFFSET + LH_HEAD);
+        while mem.read_u32(node + LN_SUCC) != 0 {
+            if crate::guestmem::read_c_string(mem, mem.read_u32(node + LN_NAME)) == name {
+                return true;
+            }
+            node = mem.read_u32(node + LN_SUCC);
+        }
+        false
+    }
+
+    /// The two builds of the per-opener fixture: one whose last close
+    /// leaves the base for the host to free, and one that frees it itself.
+    const PEROPEN_LIBRARIES: [(&str, &[u8]); 2] = [
+        ("host-frees", TESTLIB_PEROPEN),
+        ("library-frees", TESTLIB_PEROPEN_FREE),
+    ];
+
+    /// A library with per-opener bases: `CloseLibrary` of one must call
+    /// the library's Close, and the last close unloads the library.
+    #[test]
+    fn closing_per_opener_bases_calls_close_and_unloads_the_library() {
+        for (kind, library) in PEROPEN_LIBRARIES {
+            let (words, name_at) = open_twice_and_close_both();
+            let tag = format!("peropen-close-{kind}");
+            let (result, rt) = run_against_peropen(&tag, library, words, &name_at, false);
+            assert_eq!(result.expect("run should succeed"), 0, "{kind}");
+            assert!(
+                !liblist_has(rt.memory(), b"peropen.library"),
+                "{kind}: the last close should have unloaded peropen.library"
+            );
+        }
+    }
+
+    /// Under the sanitizer, the same program reports nothing: closing a
+    /// per-opener base that was freed already reads no guest memory, and
+    /// the host does not free a base the library has freed.
+    #[test]
+    fn closing_per_opener_bases_is_clean_under_the_sanitizer() {
+        for (kind, library) in PEROPEN_LIBRARIES {
+            let (words, name_at) = open_twice_and_close_both();
+            let tag = format!("peropen-sanitize-{kind}");
+            let (result, rt) = run_against_peropen(&tag, library, words, &name_at, true);
+            assert_eq!(result.expect("run should succeed"), 0, "{kind}");
+            let shadow = rt.memory().shadow().expect("the sanitizer is on");
+            assert_eq!(
+                shadow.violation_count(),
+                0,
+                "{kind}: {:?}",
+                shadow.violations()
+            );
+        }
+    }
+
+    /// A per-opener base closed twice while its library is loaded is
+    /// closed once: of the two opens, one is left.
+    #[test]
+    fn a_per_opener_base_closed_twice_is_closed_once() {
+        let mut words = Vec::new();
+        let mut name_at = Vec::new();
+        for an in [2, 3] {
+            name_at.push(words.len());
+            movea_imm(&mut words, 1, 0); // A1 = name, patched
+            movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+            words.push(moveq(0, 0));
+            jsr(&mut words, 6, -552); // OpenLibrary
+            words.push(movea_dn(an, 0));
+        }
+        for _ in 0..2 {
+            words.push(movea_an(1, 2));
+            movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+            jsr(&mut words, 6, -414); // CloseLibrary(first base)
+        }
+        words.extend([0x206B, 0x0026]); // movea.l 38(a3),a0: the library base
+        words.push(moveq(0, 0));
+        move_w_disp(&mut words, 0, 32, 0); // D0 = lib_OpenCnt
+        words.push(RTS);
+
+        let (result, _rt) =
+            run_against_peropen("peropen-twice", TESTLIB_PEROPEN, words, &name_at, false);
+
+        assert_eq!(result.expect("run should succeed"), 1);
+    }
+
+    /// The same open/close cycle leaves the heap as it was: the library
+    /// freed the two per-opener bases, `CloseLibrary` the seglist, and
+    /// the library's own base was freed once, by whichever of the two
+    /// the build leaves it to.
+    #[test]
+    fn closing_per_opener_bases_leaks_nothing() {
+        for (kind, library) in PEROPEN_LIBRARIES {
+            let (words, name_at) = open_twice_and_close_both();
+            let tag = format!("peropen-noleak-{kind}");
+            let (result, mut rt) = run_against_peropen(&tag, library, words, &name_at, false);
+            result.expect("run should succeed");
+            let tag = format!("peropen-baseline-{kind}");
+            let (baseline, mut baseline_rt) =
+                run_against_peropen(&tag, library, vec![RTS], &[], false);
+            baseline.expect("run should succeed");
+            assert_eq!(
+                rt.heap_mut().free_bytes(),
+                baseline_rt.heap_mut().free_bytes(),
+                "{kind}"
+            );
+        }
     }
 
     /// Reload after expunge: opening the same name again after its last

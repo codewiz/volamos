@@ -268,7 +268,11 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   disk gets an auto-created fake base rather than failing outright
   (mirroring `vamos`); a handful of standard Workbench libraries
   (`mathtrans`, `mathieee*`, `locale`, `intuition`) are always present,
-  matching real ROM-resident behavior.
+  matching real ROM-resident behavior. `CloseLibrary` of a library loaded
+  from disk or added with `AddLibrary` calls its Close vector through the
+  base it is given, which may be a per-opener base that its Open returned
+  (`libnix4.library` returns one from each Open). Any other base is
+  ignored, including a per-opener base that has already been closed.
 - `TaggedOpenLibrary` (V39, a private convenience of the ROM's own
   modules; the Kickstart 3.1 Shell opens `dos.library` with it): opens a
   standard library by number, as `OpenLibrary(name, 0)` -- 1 graphics, 2
