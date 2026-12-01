@@ -62,7 +62,7 @@
 //! The agreement is one-directional, though, and only until something
 //! writes the chip: `timer.device`'s `TR_SETSYSTIME` is a no-op in
 //! this runtime (there is no virtual clock to set -- see
-//! [`crate::exectask`]'s `do_io_handler`), so `SetClock LOAD` cannot
+//! [`crate::exectask`]'s `timer_begin_io`), so `SetClock LOAD` cannot
 //! push a written RTC value back into the system clock. After a
 //! `WriteBattClock(t)` with `t` far from now, `ReadBattClock` and
 //! `DateStamp` genuinely disagree, by design, for the rest of the run.

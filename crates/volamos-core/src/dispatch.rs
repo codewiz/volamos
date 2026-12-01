@@ -1146,6 +1146,12 @@ pub struct HandlerContext<'a, C: Cpu> {
     /// `TR_ADDREQUEST` requests `SendIO`'d but not yet due -- see
     /// [`exectask::PendingTimers`]'s docs.
     pub timers: &'a mut exectask::PendingTimers,
+    /// Every host-implemented Exec device (`timer.device`,
+    /// `console.device`), which `OpenDevice` finds by name and
+    /// `DoIO`/`SendIO`/`WaitIO`/`AbortIO` by `io_Device` -- see
+    /// [`crate::execio`]'s module docs. Fixed once [`Runtime::new`] has
+    /// built it.
+    pub devices: &'a crate::execio::DeviceRegistry<C>,
 }
 
 /// A host-side implementation of one AmigaOS library call.
@@ -2791,6 +2797,8 @@ pub struct Runtime<C: Cpu> {
     /// Host-side `timer.device` state -- see [`HandlerContext::
     /// timers`]'s doc.
     timers: exectask::PendingTimers,
+    /// The host devices -- see [`HandlerContext::devices`]'s doc.
+    devices: crate::execio::DeviceRegistry<C>,
     /// When the running task's time slice ends (issue #461): armed while
     /// another task of equal or higher priority is `Ready`
     /// ([`TaskScheduler::has_ready_rival`]), cleared at every committed
@@ -3088,6 +3096,9 @@ impl<C: Cpu + 'static> Runtime<C> {
         }
 
         let mut table = LibraryTable::new();
+        // The host devices (crate::execio's registry): each device's module
+        // adds its own below, exec's device calls dispatch through it.
+        let mut devices = crate::execio::DeviceRegistry::new();
 
         // dos.library file I/O (T10): Open/Close/Read/Write/Seek,
         // Input/Output, IoErr/SetIoErr, and PutStr (reimplemented on top
@@ -3327,7 +3338,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         // keymap.library first: console.device's RawKeyConvert shares its
         // default-keymap state.
         let keymap = crate::keymap::register_keymap_handlers(&mut table, &mut mem);
-        crate::console::register_console_handlers(&mut table, &mut mem, keymap);
+        crate::console::register_console_handlers(&mut table, &mut mem, &mut devices, keymap);
 
         // exec.library list/node primitives and single-threaded message
         // ports (Phase 3 stage 4): AddHead/AddTail/Remove/RemHead/
@@ -3346,7 +3357,12 @@ impl<C: Cpu + 'static> Runtime<C> {
         // AllocSignal/FreeSignal and CheckSignal -- see
         // crate::exectask's module docs. The fake current task struct
         // itself is created further down, once the heap exists.
-        exectask::register_exectask_handlers(&mut table, &mut mem);
+        exectask::register_exectask_handlers(&mut table, &mut mem, &mut devices);
+
+        // exec.library's device I/O: OpenDevice/CloseDevice/DoIO/SendIO/
+        // WaitIO/CheckIO/AbortIO, dispatching to `devices` -- see
+        // crate::execio's module docs.
+        crate::execio::register_execio_handlers(&mut table, &mut mem);
 
         // The shared fake-library-vector handler: bound once, to a slot
         // number every auto-created fake library's jump table reuses
@@ -3408,7 +3424,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         // dl_TimeReq: give dos.library a real (fake) persistent
         // timerequest whose io_Device is TIMER_DEVICE_BASE, exactly as
         // OpenDevice("timer.device") already does for guest-initiated
-        // opens (see exectask::open_device_handler) -- see
+        // opens (see exectask::timer_open) -- see
         // DOS_DL_TIMEREQ_OFFSET's doc for why this matters.
         for addr in DOS_TIMEREQ_ADDR..(DOS_TIMEREQ_ADDR + DOS_TIMEREQ_SIZE) {
             mem.write_u8(addr, 0);
@@ -3416,6 +3432,12 @@ impl<C: Cpu + 'static> Runtime<C> {
         mem.write_u32(
             DOS_TIMEREQ_ADDR + DOS_TIMEREQ_IO_DEVICE_OFFSET,
             TIMER_DEVICE_BASE,
+        );
+        // Marked replied, as OpenDevice leaves a fresh request, so
+        // `CheckIO` reports it done rather than in progress forever.
+        mem.write_u8(
+            DOS_TIMEREQ_ADDR + crate::execlist::LN_TYPE,
+            crate::execlist::NT_REPLYMSG,
         );
         mem.write_u32(DOS_LIBRARY_BASE + DOS_DL_TIMEREQ_OFFSET, DOS_TIMEREQ_ADDR);
 
@@ -3727,6 +3749,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             bsdsocket: BsdSocketState::new(),
             intuition: crate::intuition::IntuitionState::new(),
             timers: exectask::PendingTimers::new(),
+            devices,
             quantum_end: None,
             host_break_poll: None,
             host_break_folding: false,
@@ -4706,6 +4729,14 @@ impl<C: Cpu + 'static> Runtime<C> {
         &mut self.mem
     }
 
+    /// Adds a test-only device to the registry `Runtime::new` built, as
+    /// a device module's `register_*` function does (see
+    /// [`crate::execio::register_device`]).
+    #[cfg(test)]
+    pub(crate) fn register_device_for_test(&mut self, driver: crate::execio::DeviceDriver<C>) {
+        crate::execio::register_device(&mut self.table, &mut self.mem, &mut self.devices, driver);
+    }
+
     pub fn memory(&self) -> &C::Memory {
         &self.mem
     }
@@ -5368,6 +5399,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                         bsdsocket: &mut self.bsdsocket,
                         intuition: &mut self.intuition,
                         timers: &mut self.timers,
+                        devices: &self.devices,
                     };
                     let pushes_before = ctx.continuations.pushes;
                     let call_info = self.table.dispatch(opcode, &mut ctx)?;

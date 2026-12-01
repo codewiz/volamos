@@ -2676,31 +2676,16 @@ pub fn check_stack_bounds<M: AddressSpace>(
     Ok(())
 }
 
-/// `IOERR_OPENFAIL` (`exec/errors.h`): "device/unit failed to open".
-const IOERR_OPENFAIL: i8 = -1;
-/// `IOERR_NOCMD` (`exec/errors.h`): "command not supported by device".
-const IOERR_NOCMD: i8 = -3;
-/// `IOERR_ABORTED` (`exec/errors.h`): "request terminated early" --
-/// what a real `AbortIO`'d request's `io_Error` ends up holding.
-const IOERR_ABORTED: i8 = -2;
+use crate::execio::{BeginIo, DeviceDriver, IoCall, WaitStep};
+pub(crate) use crate::execio::{
+    IO_COMMAND_OFFSET, IO_DEVICE_OFFSET, IO_ERROR_OFFSET, IO_FLAGS_OFFSET, IO_UNIT_OFFSET,
+    IOERR_ABORTED, IOERR_NOCMD, IOF_QUICK,
+};
 
-/// `struct IORequest.io_Device` byte offset.
-pub(crate) const IO_DEVICE_OFFSET: u32 = 20;
-/// `struct IORequest.io_Command` byte offset (`UWORD`).
-const IO_COMMAND_OFFSET: u32 = 28;
-/// `struct IORequest.io_Error` byte offset (`io_Message` is 20 bytes:
-/// `mn_Node` 14 + `mn_ReplyPort` 4 + `mn_Length` 2; then `io_Device` 4,
-/// `io_Unit` 4, `io_Command` 2, `io_Flags` 1, `io_Error` 1 -- 32 bytes
-/// total, the standard `sizeof(struct IORequest)`).
-pub(crate) const IO_ERROR_OFFSET: u32 = 31;
 /// `struct timerequest.tr_time` (a `struct timeval`: `tv_secs`/
 /// `tv_micro`, both `ULONG`) sits right after the 32-byte `IORequest`.
 const TR_TIME_SECS_OFFSET: u32 = 32;
 const TR_TIME_MICRO_OFFSET: u32 = 36;
-
-/// `struct IORequest.io_Unit`: `APTR`, offset 24 (`io_Message` 20 +
-/// `io_Device` 4).
-pub(crate) const IO_UNIT_OFFSET: u32 = 24;
 
 /// `devices/timer.h`'s unit numbers (`UNIT_VBLANK` is 1 and, like
 /// `UNIT_MICROHZ`, takes a plain duration, so it needs no name here).
@@ -2812,103 +2797,62 @@ const TR_SETSYSTIME: u16 = 11;
 /// this runtime's fixed PAL-like identity uses.
 pub(crate) const ECLOCK_PAL_HZ: u32 = 709_379;
 
-/// `exec.library`'s `OpenDevice` (LVO -444: `A0` = device name
-/// `CString*`, `D0` = unit, `A1` = `struct IORequest*`, `D1` = flags).
-/// `D0` = an error code (`0` on success).
+/// `timer.device`'s `Open` (through exec's `OpenDevice`, see
+/// [`crate::execio`]): `io_Device` = the real [`TIMER_DEVICE_BASE`],
+/// whose jump table backs the RKRM-documented `TimerBase = io_Device`
+/// library-call idiom (see that constant's doc), and `io_Unit` = the
+/// unit's token ([`timer_unit_token`]). Always succeeds: a unit above 4
+/// still opens and acts as `UNIT_MICROHZ`, its token replacing whatever
+/// an earlier open of this request left.
 ///
-/// Found missing while running the real Workbench 3.1.4 `C:/Date`
-/// binary, which opens `timer.device` unconditionally at startup, and
-/// the real `PhxAss` assembler (Aminet), which requires it to actually
-/// open -- unlike `Date`'s no-argument form, `PhxAss` treats a failed
-/// open as fatal ("Can't open timer.device (Init)."), so making every
-/// device fail unconditionally (this runtime's original position) was
-/// too broad. `timer.device` -- specifically, only its `TR_GETSYSTIME`/
-/// `TR_SETSYSTIME`/`TR_ADDREQUEST` commands ([`do_io_handler`]) -- has
-/// simple, fully host-implementable semantics (wall clock + sleep),
-/// unlike every other device (a console window, hardware devices...),
-/// which would need real drivers this runtime doesn't have (same "no
-/// real handler processes" scope boundary `crate::dospkt`'s `DoPkt`
-/// and `crate::dosdevproc`'s `GetDeviceProc` establish for
-/// `dos.library` handlers) -- so `timer.device` succeeds, with
-/// `io_Device` set to the real [`TIMER_DEVICE_BASE`] (whose jump table
-/// backs the RKRM-documented `TimerBase = io_Device` library-call idiom
-/// -- see that constant's doc). `console.device` opens for its library
-/// unit (`-1`) only, for `RawKeyConvert` (see [`crate::console`]), and
-/// everything else still fails with
-/// `IOERR_OPENFAIL`, matching the real, documented "device/unit failed
-/// to open" convention for a device this runtime genuinely can't back.
-fn open_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let name_ptr = ctx.cpu.address_register(AddressRegister(0));
-    let ioreq = ctx.cpu.address_register(AddressRegister(1));
-    let name = crate::guestmem::read_c_string(ctx.mem, name_ptr);
-
-    if name.eq_ignore_ascii_case(b"timer.device") {
-        ctx.mem
-            .write_u32(ioreq + IO_DEVICE_OFFSET, TIMER_DEVICE_BASE);
-        // A unit above 4 still opens and acts as `UNIT_MICROHZ`: its token
-        // replaces whatever an earlier open of this request left.
-        let unit = ctx.cpu.data_register(DataRegister(0));
-        let unit = if unit <= UNIT_WAITECLOCK {
-            unit
-        } else {
-            UNIT_MICROHZ
-        };
-        ctx.mem
-            .write_u32(ioreq + IO_UNIT_OFFSET, timer_unit_token(unit));
-        ctx.mem.write_u8(ioreq + IO_ERROR_OFFSET, 0);
-        ctx.cpu.set_data_register(DataRegister(0), 0);
-        return Ok(());
-    }
-
-    // console.device's library unit (issue #425): no console, just the
-    // base whose RawKeyConvert vector the caller wants. The window units
-    // fall through to IOERR_OPENFAIL below -- see crate::console.
-    if name.eq_ignore_ascii_case(crate::console::CONSOLE_NAME.as_bytes())
-        && ctx.cpu.data_register(DataRegister(0)) == crate::console::CONU_LIBRARY
-    {
-        ctx.mem.write_u32(
-            ioreq + IO_DEVICE_OFFSET,
-            crate::dispatch::CONSOLE_DEVICE_BASE,
-        );
-        ctx.mem
-            .write_u32(ioreq + IO_UNIT_OFFSET, crate::console::CONU_LIBRARY);
-        ctx.mem.write_u8(ioreq + IO_ERROR_OFFSET, 0);
-        ctx.cpu.set_data_register(DataRegister(0), 0);
-        return Ok(());
-    }
-
+/// `timer.device` was the first device to open: the real Workbench 3.1.4
+/// `C:/Date` opens it unconditionally at startup, and the real `PhxAss`
+/// treats a failed open as fatal ("Can't open timer.device (Init).").
+/// Its semantics (wall clock + sleep) are fully host-implementable.
+fn timer_open<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    ioreq: u32,
+    unit: u32,
+    _flags: u32,
+) -> Result<i8, DispatchError> {
+    let unit = if unit <= UNIT_WAITECLOCK {
+        unit
+    } else {
+        UNIT_MICROHZ
+    };
     ctx.mem
-        .write_u8(ioreq + IO_ERROR_OFFSET, IOERR_OPENFAIL as u8);
-    ctx.cpu
-        .set_data_register(DataRegister(0), IOERR_OPENFAIL as i32 as u32);
+        .write_u32(ioreq + IO_DEVICE_OFFSET, TIMER_DEVICE_BASE);
+    ctx.mem
+        .write_u32(ioreq + IO_UNIT_OFFSET, timer_unit_token(unit));
+    Ok(0)
+}
+
+/// `timer.device`'s `Close`: nothing to release (no open counts are
+/// kept, as `CloseLibrary` keeps none for the ROM libraries).
+fn timer_close<C: Cpu>(_ctx: &mut HandlerContext<'_, C>, _ioreq: u32) -> Result<(), DispatchError> {
     Ok(())
 }
 
-/// `exec.library`'s `CloseDevice` (LVO -450: `A1` = `struct
-/// IORequest*`). No return value. A true no-op -- this runtime doesn't
-/// refcount device opens (matching [`crate::dispatch`]'s
-/// `CloseLibrary`), and even for `timer.device` there's no real
-/// resource to release. Real callers may call this even after a
-/// *failed* `OpenDevice` (confirmed via the real `C:/Date` binary,
-/// which does exactly that on its own failure path), so this must not
-/// assume `io_Device` is ever non-`NULL`.
-fn close_device_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    Ok(())
+/// `timer.device` as a [`crate::execio`] device: [`timer_begin_io`],
+/// [`timer_abort_io`] and [`timer_wait_io`] behind its standard vectors.
+fn timer_driver<C: Cpu + 'static>() -> DeviceDriver<C> {
+    DeviceDriver {
+        name: "timer.device",
+        base: TIMER_DEVICE_BASE,
+        open: timer_open::<C>,
+        close: timer_close::<C>,
+        begin_io: timer_begin_io::<C>,
+        abort_io: timer_abort_io::<C>,
+        wait_io: timer_wait_io::<C>,
+    }
 }
 
-/// Core of `DoIO`/`SendIO` for a `timer.device` request (`io_Device` ==
-/// [`TIMER_DEVICE_BASE`]): dispatches on `io_Command`, writes the
-/// result into the request, and returns the `io_Error` value. Any
-/// `io_Device` this runtime doesn't recognize (shouldn't happen for a
-/// well-behaved caller: the only other device that opens is
-/// `console.device`'s library unit, and `DoIO`/`SendIO` reject that
-/// first, in [`reject_console_io`]) fails with [`IOERR_NOCMD`] rather
-/// than panicking.
-/// Tracks `TR_ADDREQUEST` requests [`send_io_handler`] handed back
-/// immediately but which haven't reached their deadline yet (issue
-/// #237, sub-problem #2). `DoIO` suspends only its caller until its
-/// deadline, as `Delay` does (see [`do_io_handler`]'s doc), through a
-/// `Delay` entry here rather than one of these -- but `SendIO` must
+/// Tracks `TR_ADDREQUEST` requests sent without `IOF_QUICK` (`SendIO`, or
+/// amiga.lib `BeginIO` with `io_Flags` 0; see [`timer_begin_io`]) which
+/// haven't reached their deadline yet (issue #237, sub-problem #2), and
+/// every task's `Delay` deadline. A quick request (`DoIO`) suspends only
+/// its caller until its deadline, as `Delay` does, through a `Delay`
+/// entry here rather than a request entry -- but `SendIO` must
 /// return immediately, matching its documented
 /// asynchronous contract, which real pthread/newlib condvar-with-
 /// timeout code genuinely relies on: it `SendIO`s a `timerequest`, then
@@ -2932,8 +2876,9 @@ fn close_device_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), 
 /// [`Self::fire_earliest`] is for; see [`wait_handler`]'s retry loop.
 pub struct PendingTimers {
     entries: Vec<PendingTimer>,
-    /// Tasks blocked in `WaitIO`, by the request they wait on (issue
-    /// #295).
+    /// Tasks blocked in `WaitIO` (or `DoIO`'s wait) on any device's
+    /// request, by the request they wait on (issue #295; issue #461 for
+    /// other devices, see `crate::execio`'s "Blocking inside a call").
     io_waiters: std::collections::HashMap<u32, u32>,
 }
 
@@ -3086,14 +3031,6 @@ impl PendingTimers {
         self.io_waiters.remove(&task);
     }
 
-    /// Whether `ioreq` is still pending (not yet completed) -- used by
-    /// [`check_io_handler`]'s "still queued" answer.
-    fn contains(&self, ioreq: u32) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.completion == TimerCompletion::Request(ioreq))
-    }
-
     /// When the still-pending `ioreq` is due, or `None` if it isn't
     /// pending (never sent, already completed, or aborted).
     fn request_deadline(&self, ioreq: u32) -> Option<std::time::Instant> {
@@ -3104,19 +3041,19 @@ impl PendingTimers {
     }
 
     /// Records that `task` is blocked in `WaitIO` on `ioreq`, so
-    /// [`abort_io_handler`] can wake it and `WaitIO`'s re-entry knows it
+    /// [`timer_abort_io`] can wake it and `WaitIO`'s re-entry knows it
     /// is finishing a wait rather than starting one (issue #295).
-    fn set_waiter(&mut self, task: u32, ioreq: u32) {
+    pub(crate) fn set_waiter(&mut self, task: u32, ioreq: u32) {
         self.io_waiters.insert(task, ioreq);
     }
 
     /// Whether `task` is blocked in `WaitIO` on `ioreq`.
-    fn is_waiting(&self, task: u32, ioreq: u32) -> bool {
+    pub(crate) fn is_waiting(&self, task: u32, ioreq: u32) -> bool {
         self.io_waiters.get(&task) == Some(&ioreq)
     }
 
     /// `task`'s `WaitIO` is over (or it never had one).
-    fn clear_waiter(&mut self, task: u32) {
+    pub(crate) fn clear_waiter(&mut self, task: u32) {
         self.io_waiters.remove(&task);
     }
 
@@ -3143,7 +3080,7 @@ impl PendingTimers {
     }
 
     /// Completes and removes `ioreq` right now, regardless of its
-    /// deadline. [`wait_io_handler`] calls it once the request's own
+    /// deadline. [`timer_wait_io`] calls it once the request's own
     /// wait is over; a no-op if `ioreq` isn't (or is no longer) pending.
     fn complete_now<M: AddressSpace>(
         &mut self,
@@ -3292,45 +3229,22 @@ impl PendingTimers {
 }
 
 /// Finishes a `TR_ADDREQUEST` request exactly the way real
-/// `timer.device` does: `io_Error` = 0, the request replied onto its
-/// own `mn_ReplyPort` (via [`crate::execlist::put_msg_impl`], same as
-/// a real `ReplyMsg`), and -- since this runtime's message ports never
-/// carry a real `AllocSignal`'d bit by default (see
-/// [`crate::execlist`]'s module doc), but a hand-built `timerequest`'s
-/// reply port, as real pthread/newlib code constructs one, genuinely
-/// does -- the port's own `mp_SigBit` OR'd into `mp_SigTask`'s
-/// `tc_SigRecvd`, with [`TaskScheduler::wake_if_signal_matches`] run
-/// exactly like [`signal_handler`] already does for a real `Signal()`.
-/// From the woken task's side, a completed timer and a real `Signal()`
-/// are indistinguishable, which is the whole point.
+/// `timer.device` does: `io_Error` = 0 and the request replied onto its
+/// own `mn_ReplyPort` ([`crate::execio::reply_io_request`], a real
+/// `ReplyMsg`: the port's task is signalled and woken, or a `PA_SOFTINT`
+/// port's interrupt `Cause`d). From the woken task's side, a completed
+/// timer and a real `Signal()` are indistinguishable, which is the whole
+/// point.
 fn complete_timer_request<M: AddressSpace>(mem: &mut M, tasks: &mut TaskScheduler, ioreq: u32) {
     mem.write_u8(ioreq + IO_ERROR_OFFSET, 0);
-    reply_timer_request(mem, tasks, ioreq);
+    crate::execio::reply_io_request(mem, tasks, ioreq);
 }
 
-/// Replies `ioreq` onto its reply port and signals the port's task, with
-/// whatever `io_Error` it already holds: `0` for a request that ran its
-/// course ([`complete_timer_request`]), `IOERR_ABORTED` for one
-/// [`abort_io_handler`] cancelled -- real `timer.device` replies both.
-fn reply_timer_request<M: AddressSpace>(mem: &mut M, tasks: &mut TaskScheduler, ioreq: u32) {
-    let reply_port = mem.read_u32(ioreq + crate::execlist::MN_REPLYPORT);
-    if reply_port == 0 {
-        return;
-    }
-    crate::execlist::put_msg_impl(mem, reply_port, ioreq, crate::execlist::NT_REPLYMSG);
-    // Honours `mp_Flags` and range-checks `mp_SigBit`/`mp_SigTask`: the
-    // old inline version OR'd into whatever `mp_SigTask` held (a
-    // `PA_SOFTINT` port's is an `Interrupt*`) and shifted by an
-    // unchecked guest byte (issue #359).
-    crate::execlist::signal_port_task(mem, tasks, reply_port);
-}
-
+/// The commands that complete at once: `TR_GETSYSTIME` and
+/// `TR_SETSYSTIME`, and `IOERR_NOCMD` for anything else.
+/// `TR_ADDREQUEST` never gets here: [`timer_begin_io`] waits for it, or
+/// queues it, and a host sleep here would stall every task.
 fn run_io_request(mem: &mut dyn AddressSpace, ioreq: u32) -> i8 {
-    let device = mem.read_u32(ioreq + IO_DEVICE_OFFSET);
-    if device != TIMER_DEVICE_BASE {
-        return IOERR_NOCMD;
-    }
-
     let command = mem.read_u16(ioreq + IO_COMMAND_OFFSET);
     match command {
         TR_GETSYSTIME => {
@@ -3348,231 +3262,121 @@ fn run_io_request(mem: &mut dyn AddressSpace, ioreq: u32) -> i8 {
             // as this runtime takes elsewhere.
             0
         }
-        // TR_ADDREQUEST never gets here: do_io_handler and
-        // send_io_handler wait for it, or queue it, before they call
-        // this, and a host sleep here would stall every task.
         _ => IOERR_NOCMD,
     }
 }
 
-/// `DoIO`/`SendIO` on a `console.device` request (issue #425): only the
-/// library unit opens, and it has no console to read or write, so a
-/// command sent to it fails the run instead of quietly returning
-/// `IOERR_NOCMD`.
-fn reject_console_io(
-    mem: &dyn AddressSpace,
-    ioreq: u32,
-    lvo: i32,
-    handler: &str,
-) -> Result<(), DispatchError> {
-    if mem.read_u32(ioreq + IO_DEVICE_OFFSET) != crate::dispatch::CONSOLE_DEVICE_BASE {
-        return Ok(());
-    }
-    Err(DispatchError::HandlerFailed {
-        library: "exec.library".to_string(),
-        lvo,
-        handler_name: handler.to_string(),
-        message: format!(
-            "command {} on console.device: only its library unit (-1) opens, for \
-             RawKeyConvert, and it has no console to send commands to",
-            mem.read_u16(ioreq + IO_COMMAND_OFFSET)
-        ),
-    })
-}
-
-/// `exec.library`'s `DoIO` (LVO -456: `A1` = `struct IORequest*`).
-/// `D0` = `io_Error` (also written into the request itself, matching
-/// real `DoIO`). Found missing while running the real `PhxAss`
-/// assembler.
+/// `timer.device`'s `BeginIO` (exec's `DoIO`/`SendIO` and the `-30`
+/// vector, see [`crate::execio`]).
 ///
-/// A `timer.device` `TR_ADDREQUEST` waits for its request's reply, as
-/// real `DoIO` does: it suspends only the calling task, the way `Delay`
-/// does ([`crate::dosdate::block_current_for`]), so the other tasks run
-/// until its time is up -- to the microsecond, so a `sleep_for(100us)`
-/// loop gives them the CPU too. A request already due when it starts
-/// (`{0, 0}`, which code uses as a yield) still gives the other ready
-/// tasks a turn, as the timer's reply does on real hardware. Like
-/// `Delay`, this relies on those tasks reaching a library call
-/// eventually: this runtime doesn't preempt, so a task that busy-waits
-/// on memory without one keeps the CPU, and the `DoIO` caller only runs
-/// again once it traps. The other timer commands complete at once, in
-/// [`run_io_request`].
-fn do_io_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let ioreq = ctx.cpu.address_register(AddressRegister(1));
-    reject_console_io(ctx.mem, ioreq, -456, "DoIO")?;
-    let device = ctx.mem.read_u32(ioreq + IO_DEVICE_OFFSET);
-    let command = ctx.mem.read_u16(ioreq + IO_COMMAND_OFFSET);
-    if device == TIMER_DEVICE_BASE && command == TR_ADDREQUEST {
-        let duration = timer_request_duration(&*ctx.cpu, ctx.mem, ioreq);
-        let retrap = ctx.timers.has_delay(ctx.current_task);
-        if crate::dosdate::block_current_for(ctx, duration) {
-            return Ok(());
-        }
-        ctx.mem.write_u8(ioreq + IO_ERROR_OFFSET, 0);
-        ctx.cpu.set_data_register(DataRegister(0), 0);
-        if !retrap {
-            // Due at once, without blocking: still a turn for the others.
-            ctx.tasks.request_yield();
-        }
-        return Ok(());
+/// `TR_GETSYSTIME`/`TR_SETSYSTIME` (and unknown commands, `IOERR_NOCMD`)
+/// complete at once, in [`run_io_request`]; `crate::execio` replies them
+/// to their port unless they were sent quick.
+///
+/// `TR_ADDREQUEST` through `DoIO` waits here for its time, keeping
+/// `IOF_QUICK`: it suspends only the calling task, the way `Delay` does
+/// ([`crate::dosdate::block_current_for`]), so the other tasks run until
+/// its time is up -- to the microsecond, so a `sleep_for(100us)` loop
+/// gives them the CPU too -- and no message is ever posted, as for any
+/// quick request. A request already due when it starts (`{0, 0}`, which
+/// code uses as a yield) still gives the other ready tasks a turn, as the
+/// timer's reply does on real hardware. Real `timer.device` clears
+/// `IOF_QUICK` and replies later, and `DoIO` then `WaitIO`s; completing it
+/// in place is what the exec autodocs permit any device ("This function
+/// first tries to complete the IO via the 'Quick I/O' mechanism", `DoIO`),
+/// gives the caller the same wait, and leaves the reply port and its
+/// signal bit untouched, as they always have been here.
+///
+/// Every other `TR_ADDREQUEST` -- `SendIO`, and amiga.lib `BeginIO` with
+/// or without `IOF_QUICK` -- is asynchronous, as on real `timer.device`:
+/// `IOF_QUICK` is cleared, the request is kept in [`PendingTimers`] and
+/// completed -- replied -- once its deadline passes (issue #237; see that
+/// type's doc for why it cannot just sleep), and `AbortIO` can cancel it.
+/// A `BeginIO` caller that started a timeout this way must not find
+/// itself asleep inside `BeginIO`.
+fn timer_begin_io<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    ioreq: u32,
+    call: IoCall,
+) -> Result<BeginIo, DispatchError> {
+    if ctx.mem.read_u16(ioreq + IO_COMMAND_OFFSET) != TR_ADDREQUEST {
+        let error = run_io_request(ctx.mem, ioreq);
+        ctx.mem.write_u8(ioreq + IO_ERROR_OFFSET, error as u8);
+        return Ok(BeginIo::Done);
     }
-    let error = run_io_request(ctx.mem, ioreq);
-    ctx.mem.write_u8(ioreq + IO_ERROR_OFFSET, error as u8);
-    ctx.cpu
-        .set_data_register(DataRegister(0), error as i32 as u32);
-    Ok(())
-}
-
-/// `exec.library`'s `SendIO` (LVO -462: `A1` = `struct IORequest*`).
-/// No return value (real `SendIO` is asynchronous and doesn't report
-/// success/failure directly -- the caller finds out via `WaitIO`/
-/// `CheckIO`/the reply message). `TR_GETSYSTIME`/`TR_SETSYSTIME` still
-/// complete immediately, same as `DoIO` -- there's no meaningful delay
-/// to defer. `TR_ADDREQUEST` (issue #237, sub-problem #2) is the one
-/// real asynchronous case: this registers it with [`PendingTimers`]
-/// and returns with the request genuinely still pending, instead of
-/// suspending its caller until the deadline the way [`do_io_handler`]'s
-/// `DoIO` does -- see [`PendingTimers`]'s doc for why `SendIO` can't do
-/// that.
-fn send_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let ioreq = ctx.cpu.address_register(AddressRegister(1));
-    reject_console_io(ctx.mem, ioreq, -462, "SendIO")?;
-    let device = ctx.mem.read_u32(ioreq + IO_DEVICE_OFFSET);
-    let command = ctx.mem.read_u16(ioreq + IO_COMMAND_OFFSET);
-    if device == TIMER_DEVICE_BASE && command == TR_ADDREQUEST {
-        let duration = timer_request_duration(&*ctx.cpu, ctx.mem, ioreq);
+    let duration = timer_request_duration(&*ctx.cpu, ctx.mem, ioreq);
+    let flags = ctx.mem.read_u8(ioreq + IO_FLAGS_OFFSET);
+    if flags & IOF_QUICK == 0 || !call.is_do_io() {
+        // `begin_io` clears `IOF_QUICK` for the kept request.
         ctx.timers.push(
             ioreq,
             std::time::Instant::now() + duration,
             ctx.current_task,
         );
-        return Ok(());
+        return Ok(BeginIo::Pending);
     }
-    let error = run_io_request(ctx.mem, ioreq);
-    ctx.mem.write_u8(ioreq + IO_ERROR_OFFSET, error as u8);
-    Ok(())
+    let retrap = ctx.timers.has_delay(ctx.current_task);
+    if crate::dosdate::block_current_for(ctx, duration) {
+        return Ok(BeginIo::Blocked);
+    }
+    ctx.mem.write_u8(ioreq + IO_ERROR_OFFSET, 0);
+    if !retrap {
+        // Due at once, without blocking: still a turn for the others.
+        ctx.tasks.request_yield();
+    }
+    Ok(BeginIo::Done)
 }
 
-/// `exec.library`'s `WaitIO` (LVO -474: `A1` = `struct IORequest*`).
-/// `D0` = `io_Error`.
-///
-/// Real `WaitIO` waits until the request has been replied, then takes it
-/// off its reply port (`Remove`) -- so a program that sleeps with
-/// `SendIO(TR_ADDREQUEST)` + `WaitIO()` really sleeps, and the port is
-/// empty afterwards (issue #295). For a `SendIO`'d `TR_ADDREQUEST` that is
-/// still pending this suspends only the calling task until the request's
-/// own deadline, the way `DoIO` and `Delay` do (see [`do_io_handler`]), so
-/// other tasks run meanwhile; a request that is already due, or was
-/// already replied, doesn't wait. Having waited, `WaitIO` consumes the
-/// port's signal bit, as the real `Wait` it makes does; a request that
-/// had already been replied leaves the bit as it found it.
-///
-/// Every other request this runtime hands out has completed by the time
-/// `SendIO`/`DoIO` returns and never reaches a reply port, so there is
-/// nothing to wait for or remove: this just reads back `io_Error`. The
-/// reply is only unlinked if it is actually on the port's list, so a
-/// `WaitIO` after the program's own `GetMsg` of the request (which real
-/// exec would turn into a stray `Remove`) is harmless here.
-///
-/// A task blocked here is woken early if another task `AbortIO`s the
-/// request ([`abort_io_handler`]), and returns `IOERR_ABORTED`.
-fn wait_io_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let ioreq = ctx.cpu.address_register(AddressRegister(1));
-    // A task that is already recorded as waiting on this request is
-    // finishing a wait it started on an earlier trap (woken at the
-    // deadline, or by another task's `AbortIO`).
-    let mut waited = ctx.timers.is_waiting(ctx.current_task, ioreq);
-    ctx.timers.fire_due(ctx.mem, ctx.tasks);
-    if let Some(deadline) = ctx.timers.request_deadline(ioreq) {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        ctx.timers.set_waiter(ctx.current_task, ioreq);
-        if crate::dosdate::block_current_for(ctx, remaining) {
-            return Ok(());
-        }
-        ctx.timers.complete_now(ctx.mem, ctx.tasks, ioreq);
-        waited = true;
+/// How a task waits for a `TR_ADDREQUEST` it sent without `IOF_QUICK`
+/// (`WaitIO`, issue #295): real `WaitIO` waits until the request has been
+/// replied, so a program that sleeps with `SendIO(TR_ADDREQUEST)` +
+/// `WaitIO()` really sleeps. This suspends only the calling task until
+/// the request's own deadline, the way `DoIO` and `Delay` do (see
+/// [`timer_begin_io`]), then completes it, so other tasks run meanwhile
+/// and a single task doesn't need the port's signal to be woken. A task
+/// blocked here is woken early if another task `AbortIO`s the request
+/// ([`timer_abort_io`]). A request that isn't pending (never sent) needs
+/// no wait.
+fn timer_wait_io<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    ioreq: u32,
+    _call: IoCall,
+) -> Result<WaitStep, DispatchError> {
+    let Some(deadline) = ctx.timers.request_deadline(ioreq) else {
+        return Ok(WaitStep::Done { waited: false });
+    };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if crate::dosdate::block_current_for(ctx, remaining) {
+        return Ok(WaitStep::Blocked);
     }
-    ctx.timers.clear_waiter(ctx.current_task);
-    let reply_port = ctx.mem.read_u32(ioreq + crate::execlist::MN_REPLYPORT);
-    if waited
-        && let Some((task, bit)) = crate::execlist::port_signal_target(ctx.mem, reply_port)
-        && task == ctx.current_task
-    {
-        let recvd = ctx.mem.read_u32(task + TC_SIGRECVD) & !(1u32 << bit);
-        ctx.mem.write_u32(task + TC_SIGRECVD, recvd);
-    }
-    take_reply_off_port(ctx.mem, ioreq);
-    let error = ctx.mem.read_u8(ioreq + IO_ERROR_OFFSET);
-    ctx.cpu
-        .set_data_register(DataRegister(0), error as i8 as i32 as u32);
-    Ok(())
+    ctx.timers.complete_now(ctx.mem, ctx.tasks, ioreq);
+    Ok(WaitStep::Done { waited: true })
 }
 
-/// Unlinks `ioreq` from its reply port's message list if it is on it. A
-/// request that never reached a port (`ln_Type` not `NT_REPLYMSG`) is
-/// left alone without a scan, and the scan is capped so a corrupt list
-/// of the guest's can't hang the host.
-fn take_reply_off_port<M: AddressSpace>(mem: &mut M, ioreq: u32) {
-    const MAX_SCAN: u32 = 1 << 16;
-    let reply_port = mem.read_u32(ioreq + crate::execlist::MN_REPLYPORT);
-    if reply_port == 0
-        || mem.read_u8(ioreq + crate::execlist::LN_TYPE) != crate::execlist::NT_REPLYMSG
-    {
-        return;
-    }
-    let mut node = mem.read_u32(reply_port + crate::execlist::MP_MSGLIST);
-    // The list ends at its tail marker, whose own `ln_Succ` is NULL.
-    for _ in 0..MAX_SCAN {
-        if node == 0 || mem.read_u32(node + crate::execlist::LN_SUCC) == 0 {
-            return;
-        }
-        if node == ioreq {
-            crate::execlist::remove_impl(mem, ioreq);
-            return;
-        }
-        node = mem.read_u32(node + crate::execlist::LN_SUCC);
-    }
-}
-
-/// `exec.library`'s `CheckIO` (LVO -468: `A1` = `struct IORequest*`).
-/// `D0` = the request pointer (matching real `CheckIO`'s "still
-/// non-`NULL` `A1` on completion" contract) if complete, or `0` if
-/// still pending in [`PendingTimers`] -- the only request this runtime
-/// ever leaves genuinely incomplete (issue #237, sub-problem #2).
-/// Fires anything actually due first, same as [`wait_handler`]/
-/// [`check_signal_handler`].
-fn check_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let ioreq = ctx.cpu.address_register(AddressRegister(1));
-    ctx.timers.fire_due(ctx.mem, ctx.tasks);
-    let result = if ctx.timers.contains(ioreq) { 0 } else { ioreq };
-    ctx.cpu.set_data_register(DataRegister(0), result);
-    Ok(())
-}
-
-/// `exec.library`'s `AbortIO` (LVO -480: `A1` = `struct IORequest*`).
-/// No return value. Every request this runtime hands out other than a
-/// still-pending `TR_ADDREQUEST` has already completed synchronously
-/// by the time `AbortIO` could possibly be called on it, matching real
-/// `AbortIO`'s documented "no effect on an already-completed request"
-/// behavior. A still-pending timer is genuinely cancelled -- removed
-/// from [`PendingTimers`] -- and `io_Error` set to `IOERR_ABORTED`,
-/// matching real `timer.device`, which then replies it to its port like
-/// any other finished request (issue #295: the reply used to be
-/// skipped, so a `GetMsg`/`Wait` loop never saw the aborted request).
-fn abort_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let ioreq = ctx.cpu.address_register(AddressRegister(1));
+/// `timer.device`'s `AbortIO` (exec's `AbortIO` and the `-36` vector).
+/// `D0` = 0. A still-pending `TR_ADDREQUEST` is cancelled -- removed
+/// from [`PendingTimers`] -- with `io_Error` = `IOERR_ABORTED`, and
+/// replied to its port like any other finished request, as real
+/// `timer.device` does (issue #295: the reply used to be skipped, so a
+/// `GetMsg`/`Wait` loop never saw the aborted request); a task blocked in
+/// `WaitIO` on it wakes now, not at the deadline the request will never
+/// reach. Any other request has already completed, and is left alone
+/// ("If a request has already completed when AbortIO() is called, no
+/// action is taken", NDK 3.2 `exec.doc`).
+fn timer_abort_io<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    ioreq: u32,
+) -> Result<u32, DispatchError> {
     if ctx.timers.remove(ioreq) {
         ctx.mem
             .write_u8(ioreq + IO_ERROR_OFFSET, IOERR_ABORTED as u8);
-        reply_timer_request(ctx.mem, ctx.tasks, ioreq);
-        // A task blocked in `WaitIO` on this request wakes now, not at
-        // the deadline the request will never reach.
+        crate::execio::reply_io_request(ctx.mem, ctx.tasks, ioreq);
         for task in ctx.timers.waiters_of(ioreq) {
             ctx.timers.remove_delay(task);
             ctx.tasks.wake_task(task);
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 /// The current wall-clock time as AmigaOS-epoch (1978-01-01) seconds
@@ -3788,20 +3592,22 @@ fn eclock_ticks_now<C: Cpu>(cpu: &C) -> u64 {
 
 /// Registers every implemented task/signal handler: `exec.library`'s
 /// `FindTask`/`SetSignal`/`SetExcept`/`Wait`/`Signal`/`AllocSignal`/
-/// `FreeSignal`/`StackSwap`/`Forbid`/`Permit`/`Disable`/`Enable`/`OpenDevice`/
-/// `CloseDevice`/`DoIO`/`SendIO`/`WaitIO`/`CheckIO`/`AbortIO`, plus
-/// `dos.library`'s `CheckSignal` (registered from here rather than
-/// `dosfile.rs`, so that file needs no edits at all -- see the module
-/// docs), plus `timer.device`'s library-style time functions
+/// `FreeSignal`/`StackSwap`/`Forbid`/`Permit`/`Disable`/`Enable`/
+/// `AddTask`/`RemTask`, plus `dos.library`'s `CheckSignal` and
+/// `CreateNewProc` (registered from here rather than `dosfile.rs`, so
+/// that file needs no edits at all -- see the module docs), plus
+/// `timer.device`: its library-style time functions
 /// (`AddTime`/`SubTime`/`CmpTime`/`ReadEClock`/`GetSysTime`, registered
 /// onto [`TIMER_DEVICE_BASE`] at their real device LVOs -- the six
 /// standard device vectors `-6`..`-36` come first, so the extended
 /// functions start at `-42`, order confirmed against AROS's own
-/// `rom/timer/timer.conf` functionlist). Called unconditionally from
-/// [`crate::dispatch::Runtime::new`].
+/// `rom/timer/timer.conf` functionlist), and the device itself, added to
+/// `devices` with those six vectors ([`crate::execio::register_device`]).
+/// Called unconditionally from [`crate::dispatch::Runtime::new`].
 pub fn register_exectask_handlers<C: Cpu + 'static>(
     table: &mut LibraryTable<C>,
     mem: &mut C::Memory,
+    devices: &mut crate::execio::DeviceRegistry<C>,
 ) {
     macro_rules! reg_exec {
         ($name:literal, $handler:expr) => {
@@ -3833,13 +3639,6 @@ pub fn register_exectask_handlers<C: Cpu + 'static>(
     reg_exec!("Permit", permit_handler::<C>);
     reg_exec!("Disable", disable_handler::<C>);
     reg_exec!("Enable", enable_handler::<C>);
-    reg_exec!("OpenDevice", open_device_handler::<C>);
-    reg_exec!("CloseDevice", close_device_handler::<C>);
-    reg_exec!("DoIO", do_io_handler::<C>);
-    reg_exec!("SendIO", send_io_handler::<C>);
-    reg_exec!("WaitIO", wait_io_handler::<C>);
-    reg_exec!("CheckIO", check_io_handler::<C>);
-    reg_exec!("AbortIO", abort_io_handler::<C>);
 
     macro_rules! reg_dos {
         ($name:literal, $handler:expr) => {
@@ -3879,6 +3678,10 @@ pub fn register_exectask_handlers<C: Cpu + 'static>(
     reg_timer!(-54, "CmpTime", cmp_time_handler::<C>);
     reg_timer!(-60, "ReadEClock", read_eclock_handler::<C>);
     reg_timer!(-66, "GetSysTime", get_sys_time_handler::<C>);
+
+    // The six standard device vectors (-6..-36, BeginIO and AbortIO
+    // among them) and exec's DoIO/SendIO/WaitIO/AbortIO dispatch.
+    crate::execio::register_device(table, mem, devices, timer_driver::<C>());
 }
 
 #[cfg(test)]
@@ -6954,10 +6757,10 @@ mod tests {
         );
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
-        assert_eq!(code, IOERR_OPENFAIL as i32);
+        assert_eq!(code, crate::execio::IOERR_OPENFAIL as i32);
         assert_eq!(
             rt.memory().read_u8(ioreq_addr + IO_ERROR_OFFSET),
-            IOERR_OPENFAIL as u8
+            crate::execio::IOERR_OPENFAIL as u8
         );
     }
 
@@ -7359,11 +7162,11 @@ mod tests {
         timers.push(0x1600, deadline, 0x2000);
         timers.remove_owned_by(0x1000);
         assert!(
-            !timers.contains(0x1500),
+            timers.request_deadline(0x1500).is_none(),
             "the exiting task's own entry must be dropped"
         );
         assert!(
-            timers.contains(0x1600),
+            timers.request_deadline(0x1600).is_some(),
             "a different task's entry must be untouched"
         );
     }
@@ -7377,7 +7180,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         timers.push(0x1500, deadline, 0x1000);
         assert!(timers.remove(0x1500));
-        assert!(!timers.contains(0x1500));
+        assert!(timers.request_deadline(0x1500).is_none());
     }
 
     #[test]
@@ -8056,15 +7859,6 @@ mod tests {
     }
 
     #[test]
-    fn run_io_request_unrecognized_device_returns_nocmd() {
-        let mut mem = FlatMemory::new(0x1000);
-        let ioreq = 0x100u32;
-        mem.write_u32(ioreq + IO_DEVICE_OFFSET, 0xDEAD_0000); // not TIMER_DEVICE_BASE
-        mem.write_u16(ioreq + IO_COMMAND_OFFSET, TR_GETSYSTIME);
-        assert_eq!(run_io_request(&mut mem, ioreq), IOERR_NOCMD);
-    }
-
-    #[test]
     fn send_io_wait_io_check_io_abort_io_via_dispatch() {
         // SendIO(ioreq) [TR_GETSYSTIME] then WaitIO(ioreq) -> D0 =
         // io_Error (0); separately CheckIO/AbortIO never block or fail
@@ -8236,6 +8030,43 @@ mod tests {
             700_000,
             "SubTime tv_micro (borrow path)"
         );
+    }
+
+    /// `CheckIO` of dos.library's `dl_TimeReq` reports it done, as a
+    /// request fresh from `OpenDevice` is: it starts marked replied, not
+    /// zeroed, or a guest polling `CheckIO` before reusing it would spin
+    /// forever (issue #461).
+    #[test]
+    fn check_io_of_dl_timereq_reports_it_done_461() {
+        let _guard = lock_host_break();
+        let entry = TRAP_TABLE_END;
+        let mut words = movea_dos_base_to_a6().to_vec();
+        words.push(0x226E); // movea.l (58,a6),a1 -- A1 = dl_TimeReq
+        words.push(0x003A);
+        words.extend_from_slice(&movea_exec_base_to_a6());
+        words.push(0x4EAE); // jsr -468(a6) -- CheckIO
+        words.push((-468i16) as u16);
+        words.push(RTS);
+
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, entry, &words);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + (words.len() as u32) * 2,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        let timereq = rt
+            .memory()
+            .read_u32(crate::dispatch::DOS_LIBRARY_BASE + crate::dispatch::DOS_DL_TIMEREQ_OFFSET);
+        assert_ne!(timereq, 0);
+        assert_eq!(code as u32, timereq, "CheckIO returns the request: done");
     }
 
     #[test]

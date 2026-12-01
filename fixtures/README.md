@@ -1478,3 +1478,28 @@ and under `--sanitize`.
 ```sh
 vasmm68k_mot -Fhunkexe -nosym -o fixtures/addtask fixtures/addtask.s
 ```
+
+## issue #461 fixture: `iotest`
+
+Source: `iotest.s` (vasm only, no `gen_*.py`). Exec's device I/O
+against `timer.device`, step by step, each failing step printing `ERR`
+and exiting with its own code (the list is in the source's header):
+`SendIO` of a command that completes at once is replied to the reply
+port; `DoIO` and amiga.lib's `BeginIO` (a jump through `io_Device`-30)
+with `IOF_QUICK` complete `TR_GETSYSTIME` without a message; `BeginIO`
+with `io_Flags` 0 is replied; a `TR_ADDREQUEST` through `BeginIO` stays
+asynchronous even with `IOF_QUICK`, as on real `timer.device`; `CheckIO` before and after a `TR_ADDREQUEST` completes;
+`AbortIO` of a pending request through exec and through the device's
+`-36` vector (`WaitIO` returns `IOERR_ABORTED` at once), and of a
+completed one (no effect); requests in flight from the main task and an
+amiga.lib-`CreateTask`-style child at once, each port's replies arriving
+shortest first; and a `Delay` after a `WaitIO` that slept, which must
+still take its full time. Prints `iotest ok` and exits 0.
+`crates/volamos/tests/iotest_e2e.rs` runs it plain, with `--no-jit` and
+under `--sanitize`.
+
+### Regenerating
+
+```sh
+vasmm68k_mot -Fhunkexe -nosym -o fixtures/iotest fixtures/iotest.s
+```

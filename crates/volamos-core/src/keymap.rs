@@ -1603,7 +1603,7 @@ mod tests {
                 move_a(w, 1, IOREQ);
                 move_d(w, 1, 0);
                 w.extend([0x4EAE, (-444i16) as u16]); // OpenDevice
-                let io_device = IOREQ + crate::exectask::IO_DEVICE_OFFSET;
+                let io_device = IOREQ + crate::execio::IO_DEVICE_OFFSET;
                 w.extend([0x2C79, (io_device >> 16) as u16, io_device as u16]);
                 move_a(w, 0, EVENT);
                 move_a(w, 1, BUF + 8);

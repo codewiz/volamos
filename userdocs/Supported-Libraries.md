@@ -367,7 +367,24 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
 - `FindResident` walks `ExecBase.ResModules` (chained arrays included).
   That array is empty, since there is no ROM, so it answers "not found".
 - I/O requests: `OpenDevice`/`CloseDevice`/`DoIO`/`SendIO`/`WaitIO`/
-  `CheckIO`/`AbortIO`, `CreateIORequest`/`DeleteIORequest`.
+  `CheckIO`/`AbortIO`, `CreateIORequest`/`DeleteIORequest`, following
+  exec's own rules. `DoIO` sets `IOF_QUICK` and a request the device
+  finishes at once posts no message; `SendIO` clears `io_Flags`, so its
+  request is always replied to `mn_ReplyPort` (signalling the port, or
+  causing a `PA_SOFTINT` port's interrupt), even when it finished at
+  once. `CheckIO` reports a request done when `IOF_QUICK` is still set or
+  it has been replied, `WaitIO` takes the reply off the port, and
+  `AbortIO` of a request that has already completed does nothing. Every
+  device volamos provides also has the six standard device vectors
+  (`Open`, `Close`, `Expunge`, the reserved one, `BeginIO` at -30 and
+  `AbortIO` at -36), so amiga.lib's `BeginIO()`, which jumps through
+  `io_Device`, works and leaves `io_Flags` as you set them. A `DoIO`,
+  `SendIO`, `WaitIO` or `AbortIO` on a request whose `io_Device` is not
+  an open device (it never opened, its `OpenDevice` failed, or it was
+  closed) stops the run with an error naming the call. `OpenDevice`
+  leaves the request marked replied, so `CheckIO` on one that was never
+  sent says it is done, and sets `io_Device` to `NULL` if it fails;
+  `CloseDevice` sets `io_Device` and `io_Unit` to -1.
 - `Alert`, `RawDoFmt` (a field width or precision is capped at 4096).
 - `SetFunction` (`A1` = library, `A0.W` = the function's offset, `D0` = the
   new function, as in the NDK) — patches a single library jump-table
@@ -534,6 +551,10 @@ directly instead of going through `OpenDevice`. Without `--clock-mhz`,
 `GetSysTime`/`ReadEClock` (and Intuition's `CurrentTime`) resolve real
 host microseconds, not 1/50 s ticks.
 
+`TR_GETSYSTIME` and `TR_SETSYSTIME` complete at once: through `DoIO`
+(or `BeginIO` with `IOF_QUICK`) without a message, through `SendIO` (or
+`BeginIO` with `io_Flags` 0) replied to the reply port straight away.
+
 `SendIO(TR_ADDREQUEST)` is genuinely asynchronous: it registers the
 request and returns immediately rather than blocking, so a timed
 `Wait()` can race a condition variable's signal against the timer
@@ -544,7 +565,8 @@ or — once every task is blocked and nothing else could possibly make
 progress first — fired early by actually sleeping out the real
 remaining duration first, so a timed wait still measures its real
 requested duration rather than resolving instantly.
-`WaitIO`, `CheckIO` and `AbortIO` all recognize a still-pending request:
+`WaitIO`, `CheckIO` and `AbortIO` (exec's, or the device's own vector)
+all recognize a still-pending request:
 `WaitIO` waits for it (suspending only the calling task, as `DoIO` does)
 and takes the reply off its port, so `SendIO` + `WaitIO` sleeps for the
 request's time and leaves the port empty; `AbortIO` cancels it with
@@ -554,9 +576,9 @@ with `IOERR_ABORTED`, if another task aborts its request.
 A synchronous `DoIO(TR_ADDREQUEST)` suspends only the calling task,
 as `Delay()` does: the other tasks run until its time is up, measured
 in microseconds, and a request that is due at once (`{0, 0}`) still
-gives them a turn. Like `Delay()`, that relies on the other tasks
-making library calls: volamos doesn't preempt, so a task that
-busy-waits on memory without one keeps the CPU.
+gives them a turn. amiga.lib's `BeginIO` of a `TR_ADDREQUEST` is
+asynchronous even with `IOF_QUICK` set, as on a real `timer.device`: the
+flag is cleared and the request is replied when its time comes.
 
 A `TR_ADDREQUEST` follows its unit, as on a real machine, so the unit
 you pass to `OpenDevice` decides what `tr_time` means (a request copied
@@ -599,8 +621,8 @@ bytes volamos can't vouch for:
   but real Kickstart 3.1's `RawKeyConvert` handles chains erratically,
   and hangs on some.
 - Anything `keymap.library` refuses (see below).
-- `CDInputHandler`, which feeds input to console windows, and `DoIO` or
-  `SendIO` of any command on the unit -1 request.
+- `CDInputHandler`, which feeds input to console windows, and `DoIO`,
+  `SendIO` or `BeginIO` of any command on the unit -1 request.
 
 ## keymap.library
 

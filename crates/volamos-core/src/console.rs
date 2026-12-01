@@ -12,7 +12,7 @@
 //! units (`0`, `1`, `3`) bind a console to an Intuition window and draw
 //! into it, which a runtime with no display can't do, so they still fail
 //! to open with `IOERR_OPENFAIL`, like every other device volamos can't
-//! back (see [`crate::exectask`]'s `OpenDevice`).
+//! back (see [`crate::execio`]'s `OpenDevice`).
 //!
 //! # `RawKeyConvert` (LVO -48)
 //!
@@ -48,6 +48,10 @@ use std::rc::Rc;
 
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{CONSOLE_DEVICE_BASE, DispatchError, HandlerContext, LibraryTable};
+use crate::execio::{
+    BeginIo, DeviceDriver, DeviceRegistry, IO_COMMAND_OFFSET, IO_DEVICE_OFFSET, IO_UNIT_OFFSET,
+    IOERR_OPENFAIL, IoCall,
+};
 use crate::keymap::{IE_NEXT_EVENT, KeyEvent, KeymapState};
 use crate::memory::AddressSpace;
 
@@ -114,14 +118,80 @@ fn cd_input_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     ))
 }
 
-/// Registers `console.device`'s library vectors on
-/// [`CONSOLE_DEVICE_BASE`]; `keymap` is `keymap.library`'s state, which
+/// `console.device`'s `Open`: the library unit (`CONU_LIBRARY`) opens,
+/// with no console, just the base whose `RawKeyConvert` vector the caller
+/// wants; the window units fail with `IOERR_OPENFAIL` (see the module
+/// docs).
+fn console_open<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    ioreq: u32,
+    unit: u32,
+    _flags: u32,
+) -> Result<i8, DispatchError> {
+    if unit != CONU_LIBRARY {
+        return Ok(IOERR_OPENFAIL);
+    }
+    ctx.mem
+        .write_u32(ioreq + IO_DEVICE_OFFSET, CONSOLE_DEVICE_BASE);
+    ctx.mem.write_u32(ioreq + IO_UNIT_OFFSET, CONU_LIBRARY);
+    Ok(0)
+}
+
+/// `console.device`'s `Close`: nothing was opened.
+fn console_close<C: Cpu>(
+    _ctx: &mut HandlerContext<'_, C>,
+    _ioreq: u32,
+) -> Result<(), DispatchError> {
+    Ok(())
+}
+
+/// `console.device`'s `BeginIO`: the library unit has no console to read
+/// or write, so a command sent to it fails the run instead of quietly
+/// returning `IOERR_NOCMD`.
+fn console_begin_io<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    ioreq: u32,
+    call: IoCall,
+) -> Result<BeginIo, DispatchError> {
+    Err(call.fail(format!(
+        "command {} on console.device: only its library unit (-1) opens, for \
+         RawKeyConvert, and it has no console to send commands to",
+        ctx.mem.read_u16(ioreq + IO_COMMAND_OFFSET)
+    )))
+}
+
+/// `console.device`'s `AbortIO`: no request is ever in progress.
+fn console_abort_io<C: Cpu>(
+    _ctx: &mut HandlerContext<'_, C>,
+    _ioreq: u32,
+) -> Result<u32, DispatchError> {
+    Ok(0)
+}
+
+/// Registers `console.device` on [`CONSOLE_DEVICE_BASE`]: the device
+/// itself, with its six standard vectors ([`crate::execio::register_device`]),
+/// and its library vectors; `keymap` is `keymap.library`'s state, which
 /// `RawKeyConvert` shares. Called from [`crate::dispatch::Runtime::new`].
 pub(crate) fn register_console_handlers<C: Cpu + 'static>(
     table: &mut LibraryTable<C>,
     mem: &mut C::Memory,
+    devices: &mut DeviceRegistry<C>,
     keymap: Rc<RefCell<KeymapState>>,
 ) {
+    crate::execio::register_device(
+        table,
+        mem,
+        devices,
+        DeviceDriver {
+            name: CONSOLE_NAME,
+            base: CONSOLE_DEVICE_BASE,
+            open: console_open::<C>,
+            close: console_close::<C>,
+            begin_io: console_begin_io::<C>,
+            abort_io: console_abort_io::<C>,
+            wait_io: crate::execio::wait_for_reply::<C>,
+        },
+    );
     table.register(
         mem,
         CONSOLE_DEVICE_BASE,
@@ -145,7 +215,7 @@ mod tests {
     use super::*;
     use crate::backend::{M68kCpu, TRAP_TABLE_END};
     use crate::dispatch::{EXEC_LIBRARY_BASE, Runtime, RuntimeError, StartConfig};
-    use crate::exectask::{IO_DEVICE_OFFSET, IO_ERROR_OFFSET, IO_UNIT_OFFSET};
+    use crate::execio::IO_ERROR_OFFSET;
     use crate::keymap::{HOST_DEFAULT, IE_CLASS, IE_CODE, IE_QUALIFIER, IECLASS_RAWKEY};
     use crate::memory::FlatMemory;
 

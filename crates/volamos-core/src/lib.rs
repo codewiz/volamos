@@ -48,6 +48,7 @@ pub mod emu68debug;
 pub mod execchunk;
 pub mod execfmt;
 pub mod execint;
+pub mod execio;
 pub mod execlib;
 pub mod execlist;
 pub mod execmem;
