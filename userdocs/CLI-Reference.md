@@ -160,7 +160,9 @@ key is `READ_ONLY`.
 ## `-D`, `--disk IMAGE[,rw][,unit=N][,removable]`
 
 Exposes a raw disk image to the guest as a `scsi.device` unit. `IMAGE`
-is an ADF, HDF or hard-disk image file; the guest opens it with
+is an ADF, HDF or hard-disk image file, or the same compressed with gzip
+(`.adz`, `.hdz`: the file is recognised by its contents, not its name);
+the guest opens it with
 `OpenDevice("scsi.device", UNIT, ...)` and reads and writes it by sector,
 with the trackdisk, TD64, NSD and `HD_SCSICMD` commands listed under
 [`scsi.device`](Supported-Libraries.md#scsidevice). Repeatable.
@@ -185,6 +187,17 @@ volamos -D disk.hdf,rw some-disk-tool 0
   with no disk fails with `TDERR_DiskChanged`. The image file stays open
   and locked throughout. Without it the unit's media is fixed and
   `TD_EJECT` fails with `TDERR_NotSpecified`.
+- **A gzip-compressed image is read-only.** It is decompressed into memory
+  when volamos starts (up to 2 GiB; one that says it is bigger is refused
+  without being decompressed), so it can't be opened with `,rw`, and a
+  damaged one is an error that names the file. The file stays open and
+  locked for as long as the disk is held, like a raw image.
+- **The geometry** a disk with a Rigid Disk Block reports is the one in the
+  RDB, so a partitioning tool that reads it back finds what it wrote.
+- **A partition table that can't be read** (a bad checksum in one of its
+  blocks, say) is reported on stderr as `volamos: warning: ...` and the disk
+  is attached anyway, with the geometry made up for an image with no table:
+  repairing it is what the guest's partitioning tool is for.
 - The `.volamos` key is `DISK`, with the same value; a relative path is
   taken from the config file's directory.
 

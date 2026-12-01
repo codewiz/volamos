@@ -645,9 +645,12 @@ driver.
   length succeeds and leaves the buffer alone. A write to a read-only
   image is `TDERR_WriteProt`, checked first. There is no `MaxTransfer`
   limit and no buffer alignment requirement.
-- **Geometry:** 512-byte sectors; an 880 KiB image reports 80 cylinders,
-  2 heads and 11 sectors per track, anything else 16 heads and 63 sectors.
-  `dg_TotalSectors` is exact up to `0xFFFFFFFF`.
+- **Geometry:** 512-byte sectors. A disk with a Rigid Disk Block reports
+  the cylinders, heads and sectors per track in the RDB, as the guest's
+  partitioning tools wrote them (when they describe no more blocks than
+  the image holds); otherwise an 880 KiB image reports 80 cylinders, 2
+  heads and 11 sectors per track, and anything else 16 heads and 63
+  sectors. `dg_TotalSectors` is exact up to `0xFFFFFFFF`.
 - **`HD_SCSICMD`:** `TEST UNIT READY`, `REQUEST SENSE`, `INQUIRY`,
   `MODE SENSE(6)` (pages 3 and 4), `READ CAPACITY` (10 and 16),
   `READ`/`WRITE` (6, 10 and 16), `SEEK`, `VERIFY`, `SYNCHRONIZE CACHE` and

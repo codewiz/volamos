@@ -3338,7 +3338,10 @@ fn build_runtime_with_vfs(
     // take one a later option asked for.
     let (named, numbered): (Vec<_>, Vec<_>) = opts.disks.iter().partition(|d| d.unit.is_some());
     for spec in named.into_iter().chain(numbered) {
-        runtime.add_disk_image(spec)?;
+        let (_, warnings) = runtime.add_disk_image(spec)?;
+        for warning in warnings {
+            eprintln!("volamos: warning: {warning}");
+        }
     }
     // issue #167 (second half): both of run()'s loading strategies reach
     // Runtime::new through here, so one call covers them both -- see

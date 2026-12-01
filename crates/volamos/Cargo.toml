@@ -19,6 +19,10 @@ gdbstub = "0.7"
 clap_complete = "4"
 clap_mangen = "0.3"
 
+# Makes a gzip-compressed disk image for tests/disk_e2e.rs.
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
 # Opens the pseudo-terminal for tests/setmode_raw_e2e.rs (a unix-only test).
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

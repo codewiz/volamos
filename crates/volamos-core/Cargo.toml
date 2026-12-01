@@ -27,3 +27,10 @@ socket2 = "0.6"
 # transitive dependency via `socket2`, so this adds no new supply-chain
 # surface.
 libc = "0.2"
+# The partition table of a disk image (issue #461): `RDSK`, `PART` and
+# `FSHD`/`LSEG` blocks, and the filesystem drivers an RDB carries. Pure
+# format logic over a block-reading trait, no dependencies of its own.
+amiga-rdb = "0.4"
+# `.adz`/`.hdz` (and any gzip-compressed) disk images, which are read into
+# memory whole. The pure-Rust backend, so there is no C library to build.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

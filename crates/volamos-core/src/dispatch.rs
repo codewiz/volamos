@@ -4643,11 +4643,14 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// (issue #461): the file is opened and locked here, so a bad path, a
     /// file already in use, or a taken unit number is an error before the
     /// guest starts. Returns the unit number it got -- the one `spec` asked
-    /// for, or the lowest free one.
+    /// for, or the lowest free one -- and what is wrong with the disk's
+    /// partition table, if it has one that is damaged: the disk is attached
+    /// as it is, since repairing the table is what the guest's partitioning
+    /// tools are for.
     pub fn add_disk_image(
         &mut self,
         spec: &crate::diskimage::DiskImageSpec,
-    ) -> Result<u32, String> {
+    ) -> Result<(u32, Vec<String>), String> {
         let unit = spec.unit.unwrap_or_else(|| self.disks.next_free_unit());
         if self.disks.has_unit(unit) {
             return Err(format!(
@@ -4666,7 +4669,29 @@ impl<C: Cpu + 'static> Runtime<C> {
                 spec.path.display()
             ));
         }
-        let image = crate::diskimage::DiskImage::open(&spec.path, spec.read_only)?;
+        let mut image = crate::diskimage::open_image(&spec.path, spec.read_only)?;
+        let mut warnings = Vec::new();
+        let total = image.total_blocks();
+        let geometry = match crate::rdbdisk::PartitionTable::read(&mut *image) {
+            Ok(Some(table)) => {
+                warnings.extend(table.issues.iter().map(|issue| {
+                    format!(
+                        "{}: the partition table has a problem: {issue}",
+                        spec.path.display()
+                    )
+                }));
+                table.geometry(total)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                warnings.push(format!(
+                    "{}: the partition table can't be read: {e}",
+                    spec.path.display()
+                ));
+                None
+            }
+        }
+        .unwrap_or_else(|| crate::diskimage::Geometry::for_sectors(total));
         let unit_struct = self
             .heap
             .alloc(&mut self.mem, crate::scsidev::UNIT_STRUCT_SIZE)
@@ -4675,14 +4700,15 @@ impl<C: Cpu + 'static> Runtime<C> {
             self.mem.write_u8(unit_struct + i, 0);
         }
         self.mem.write_u8(unit_struct + crate::execlist::LN_TYPE, 4); // NT_MSGPORT
-        self.disks.add_unit(
+        self.disks.add_unit_with(
             unit,
-            Box::new(image),
+            image,
             unit_struct,
             path.display().to_string(),
             spec.removable,
+            geometry,
         );
-        Ok(unit)
+        Ok((unit, warnings))
     }
 
     /// Mutable access to the guest heap, so handlers/tests can allocate
@@ -8890,5 +8916,93 @@ mod tests {
 
         assert!(stack.pop_for(removed).is_none());
         assert!(stack.pop_for(other).is_some());
+    }
+
+    // --- Disk images and their partition tables (issue #461) ---
+
+    /// A directory of a test's own, removed when the test ends.
+    struct DiskDir(PathBuf);
+
+    impl DiskDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("volamos-diskrt-{tag}-{}-{n}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            DiskDir(dir)
+        }
+    }
+
+    impl Drop for DiskDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn bare_runtime() -> Runtime<M68kCpu> {
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, 0x4000, &[0x4E75u16]);
+        Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry: 0x4000,
+                load_end: 0x4100,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        )
+    }
+
+    /// Writes the `fixtures::disk` image to `dir`, with a byte of its first
+    /// `PART` block flipped if `damage` is set, and returns its spec.
+    fn rdb_image(dir: &DiskDir, damage: bool) -> crate::diskimage::DiskImageSpec {
+        use crate::diskimage::BlockDevice as _;
+        let mut dev = crate::rdbdisk::fixtures::disk(vec![]);
+        if damage {
+            let mut block = vec![0u8; 512];
+            let part = (0..dev.total_blocks())
+                .find(|&lba| {
+                    dev.read_blocks(lba, &mut block).unwrap();
+                    block[..4] == *b"PART"
+                })
+                .expect("a PART block");
+            block[100] ^= 0xFF;
+            dev.write_blocks(part, &block).unwrap();
+        }
+        let path = dir.0.join("disk.hdf");
+        fs::write(&path, dev.bytes()).unwrap();
+        crate::diskimage::DiskImageSpec::parse(&path.display().to_string()).unwrap()
+    }
+
+    /// Test: an image with a healthy partition table is attached with
+    /// nothing to say about it.
+    #[test]
+    fn a_disk_image_with_a_healthy_table_attaches_without_a_warning() {
+        let dir = DiskDir::new("healthy");
+        let (unit, warnings) = bare_runtime()
+            .add_disk_image(&rdb_image(&dir, false))
+            .unwrap();
+        assert_eq!(unit, 0);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// Test: a table that cannot be read is reported, and the disk is
+    /// attached all the same: the guest's partitioning tool is how it gets
+    /// repaired.
+    #[test]
+    fn a_damaged_partition_table_is_reported_and_the_disk_is_still_attached() {
+        let dir = DiskDir::new("damaged");
+        let mut rt = bare_runtime();
+        let (unit, warnings) = rt.add_disk_image(&rdb_image(&dir, true)).unwrap();
+        assert_eq!(unit, 0, "attached");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("partition table can't be read")
+                && warnings[0].to_lowercase().contains("checksum")
+                && warnings[0].contains("disk.hdf"),
+            "{warnings:?}"
+        );
     }
 }

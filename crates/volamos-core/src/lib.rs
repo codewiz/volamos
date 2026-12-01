@@ -73,6 +73,7 @@ pub mod m68kops;
 pub mod mathlibs;
 pub mod memmap;
 pub mod memory;
+pub mod rdbdisk;
 pub mod sanitize;
 pub mod sasc;
 #[cfg(test)]

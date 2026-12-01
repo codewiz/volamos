@@ -295,6 +295,9 @@ pub struct SharedDisk {
     media: Rc<SharedMedia>,
     label: String,
     removable: bool,
+    /// Worked out once, when the image was added: nested runtimes share it
+    /// and do not read the disk's partition table again.
+    geometry: Geometry,
 }
 
 /// One disk behind `scsi.device`.
@@ -389,10 +392,25 @@ impl ScsiDevice {
     pub fn add_unit(
         &mut self,
         number: u32,
+        mut dev: Box<dyn BlockDevice>,
+        unit_struct: u32,
+        label: String,
+        removable: bool,
+    ) {
+        let geometry = crate::rdbdisk::geometry_of(&mut *dev);
+        self.add_unit_with(number, dev, unit_struct, label, removable, geometry);
+    }
+
+    /// As [`ScsiDevice::add_unit`], for a caller that has already worked out
+    /// the disk's geometry (and read its partition table to do it).
+    pub fn add_unit_with(
+        &mut self,
+        number: u32,
         dev: Box<dyn BlockDevice>,
         unit_struct: u32,
         label: String,
         removable: bool,
+        geometry: Geometry,
     ) {
         let dev: SharedBlockDevice = Rc::new(RefCell::new(dev));
         let media = Rc::new(SharedMedia {
@@ -409,6 +427,7 @@ impl ScsiDevice {
                 media,
                 label,
                 removable,
+                geometry,
             },
             unit_struct,
         );
@@ -418,7 +437,7 @@ impl ScsiDevice {
     /// the disk and its media state are shared, the guest-side state
     /// (`unit_struct`, open counts, held requests) is this runtime's own.
     pub fn attach(&mut self, disk: SharedDisk, unit_struct: u32) {
-        let geometry = Geometry::for_sectors(disk.dev.borrow().total_blocks());
+        let geometry = disk.geometry;
         self.units.insert(
             disk.number,
             ScsiUnit {
@@ -451,6 +470,7 @@ impl ScsiDevice {
                 media: Rc::clone(&unit.media),
                 label: unit.label.clone(),
                 removable: unit.removable,
+                geometry: unit.geometry,
             })
             .collect()
     }
@@ -1617,6 +1637,45 @@ mod tests {
         );
         m.write_u32(REQ + IOTD_COUNT, 3);
         assert_eq!(issue(&mut u, &mut m, ETD_READ, 512, BUF, 0, 0), (0, 512));
+    }
+
+    #[test]
+    fn a_disk_with_an_rdb_reports_the_geometry_the_rdb_gives() {
+        let mut dev = crate::rdbdisk::fixtures::disk(vec![]);
+        let table = crate::rdbdisk::PartitionTable::read(&mut dev)
+            .unwrap()
+            .unwrap();
+        let total = dev.total_blocks();
+        let want = table.geometry(total).expect("a geometry in the RDB");
+        let mut device = ScsiDevice::new();
+        device.add_unit(0, Box::new(dev), 0x50, "test".to_string(), false);
+        let mut u = device.units.remove(&0).unwrap();
+        let mut m = memory();
+        assert_eq!(
+            issue(&mut u, &mut m, TD_GETGEOMETRY, 32, BUF, 0, 0),
+            (0, 32)
+        );
+        assert_eq!(m.read_u32(BUF + 4) as u64, total, "total sectors");
+        assert_eq!(m.read_u32(BUF + 8), want.cylinders, "the RDB's cylinders");
+        assert_eq!(m.read_u32(BUF + 16), want.heads, "the RDB's heads");
+        assert_eq!(
+            m.read_u32(BUF + 20),
+            want.track_sectors,
+            "the RDB's sectors per track"
+        );
+        // A raw image of the same size has the invented translation instead.
+        assert_ne!(
+            (want.heads, want.track_sectors),
+            (16, 63),
+            "the test would not tell the two apart"
+        );
+        let mut raw = unit(total, true);
+        assert_eq!(
+            issue(&mut raw, &mut m, TD_GETGEOMETRY, 32, BUF, 0, 0),
+            (0, 32)
+        );
+        assert_eq!(m.read_u32(BUF + 16), 16);
+        assert_eq!(m.read_u32(BUF + 20), 63);
     }
 
     #[test]

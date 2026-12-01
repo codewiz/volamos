@@ -226,3 +226,43 @@ fn tdeject_toggles_a_removable_unit_and_needs_an_argument() {
     let output = volamos(&dir, &["-D", &spec, TDEJECT]);
     assert_eq!(output.status.code(), Some(5), "no unit given");
 }
+
+/// `make_image`'s image, gzip-compressed.
+fn make_gzip_image(dir: &TempDir, name: &str) -> PathBuf {
+    use std::io::Write as _;
+    let raw = make_image(dir, "raw.hdf");
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&fs::read(raw).unwrap()).unwrap();
+    let path = dir.path().join(name);
+    fs::write(&path, enc.finish().unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn a_gzip_image_is_read_by_the_guest_and_is_read_only() {
+    let dir = TempDir::new("gzip");
+    let image = make_gzip_image(&dir, "disk.hdz");
+    // scsitest reads block 1 and writes it to block 2: the read is of the
+    // decompressed disk, and the write finds it protected.
+    let output = volamos(&dir, &["-D", &image.display().to_string(), SCSITEST, "0"]);
+    assert_eq!(
+        output.status.code(),
+        Some(28),
+        "TDERR_WriteProt: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_gzip_image_cannot_be_opened_with_rw() {
+    let dir = TempDir::new("gzip-rw");
+    let image = make_gzip_image(&dir, "disk.adz");
+    let spec = format!("{},rw", image.display());
+    let output = volamos(&dir, &["-D", &spec, SCSITEST, "0"]);
+    assert_eq!(output.status.code(), Some(RUNTIME_ERROR));
+    assert!(
+        stderr(&output).contains("gzip-compressed"),
+        "{}",
+        stderr(&output)
+    );
+}
