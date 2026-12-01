@@ -761,9 +761,16 @@ fn parse_line_debug_block(payload: &[u8]) -> Option<(String, Vec<LineEntry>)> {
 /// found. `offset` is `base_offset`-adjusted here (wrapping, so a
 /// pathological base offset can't panic) since every caller wants the
 /// final hunk-relative offset, never the raw on-disk value.
+///
+/// Each of the two words is "a dummy byte and a 24-bit value" (RKRM:
+/// AmigaDOS, *Hunk Debug Syntax*), so the top byte is masked off: a
+/// producer that leaves something in it would otherwise give a huge line
+/// number or an offset no code is at. Every file checked so far has zero
+/// there, so this changes nothing for them.
 fn read_line_entry_pair(payload: &[u8], pos: usize, base_offset: u32) -> Option<LineEntry> {
-    let line = read_u32_be(payload, pos)?;
-    let entry_offset = read_u32_be(payload, pos.checked_add(4)?)?;
+    const VALUE_MASK: u32 = 0x00FF_FFFF;
+    let line = read_u32_be(payload, pos)? & VALUE_MASK;
+    let entry_offset = read_u32_be(payload, pos.checked_add(4)?)? & VALUE_MASK;
     Some(LineEntry {
         offset: base_offset.wrapping_add(entry_offset),
         line,
@@ -2967,6 +2974,22 @@ mod tests {
         // address", even though line 33 is numerically lower than the
         // line (36) whose offset precedes it.
         assert_eq!(info.lookup(0x10), Some(("x.asm", 33)));
+    }
+
+    /// The dummy top byte of a line number and of an offset is not part of
+    /// the value (RKRM: AmigaDOS, *Hunk Debug Syntax*: "a dummy byte and a
+    /// 24-bit value" each): a producer that leaves bits there must not turn
+    /// line 11 into line 0xAB00000B.
+    #[test]
+    fn the_dummy_top_byte_of_a_line_and_an_offset_is_ignored() {
+        let mut payload = build_line_payload(0x100, "x.c", &[(11, 0x04), (12, 0x08)]);
+        // Set the top byte of the first pair's line and the second's offset.
+        let first_pair = payload.len() - 16;
+        payload[first_pair] = 0xAB;
+        payload[first_pair + 12] = 0xCD;
+        let info = make_hunk(vec![payload]).line_info();
+        assert_eq!(info.lookup(0x104), Some(("x.c", 11)));
+        assert_eq!(info.lookup(0x108), Some(("x.c", 12)));
     }
 
     /// End-to-end, real-artifact confirmation of the same property,
