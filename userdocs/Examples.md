@@ -99,18 +99,32 @@ executable starts with `HUNK_HEADER`, the big-endian longword
 tool as `./PhxAss args` — handy for a cross-build Makefile or a test
 script that calls an Amiga assembler, linker or freshly built test
 binary as if it were native. Object files start with `HUNK_UNIT`
-(`$000003E7`) instead, so they aren't matched.
+(`$000003E7`) instead, so they aren't matched. Disk libraries, devices
+and handlers are hunk executables too, so the kernel hands one of those
+to volamos as well if it is marked executable and run; volamos then runs
+it as a CLI program, which usually just returns at once rather than
+failing with `exec format error`.
 
 Register it for the current boot (as root):
 
 ```sh
-echo ':volamos:M::\x00\x00\x03\xf3::/usr/local/bin/volamos:F' \
+printf '%s' ':volamos:M::\x00\x00\x03\xf3::/usr/local/bin/volamos:F' \
     > /proc/sys/fs/binfmt_misc/register
 ```
 
-To keep the registration across reboots, put the same line (without the
-`echo`) in `/etc/binfmt.d/volamos.conf`; `systemd-binfmt` loads it at
-boot. To remove it, `echo -1 > /proc/sys/fs/binfmt_misc/volamos`.
+The `\x` escapes must reach the kernel as text, which is why this uses
+`printf '%s'`: some shells' `echo` (zsh's, or `echo -e`) turns them into
+raw bytes, and the registration then fails with `Invalid argument`.
+
+To keep the registration across reboots, create
+`/etc/binfmt.d/volamos.conf` holding just this line, with no quotes;
+`systemd-binfmt` loads it at boot:
+
+```text
+:volamos:M::\x00\x00\x03\xf3::/usr/local/bin/volamos:F
+```
+
+To remove the registration, `echo -1 > /proc/sys/fs/binfmt_misc/volamos`.
 
 Then mark the binary executable on the host and run it:
 
@@ -128,7 +142,9 @@ Things to know:
   to come from config files; the
   [program-directory `.volamos`](Configuration.md#the-program-directory-volamos)
   suits this well, since a toolchain directory can carry its own
-  `VOLUME`, `CPU` and `STACK` settings and work from anywhere. Flags
+  `VOLUME`, `CPU` and `STACK` settings and work from anywhere. A
+  `./.volamos` in the directory you run it from still takes
+  [precedence](Configuration.md#precedence) over it, key by key. Flags
   with no config key, such as `--workbench` or `--gdbserver`, need
   volamos to be run explicitly.
 - **The `F` flag** makes the kernel open the interpreter once, when the
@@ -136,15 +152,26 @@ Things to know:
   each time a binary runs. With it, a binary runs inside a chroot or
   a container that doesn't contain volamos at all. Without it, such a
   run fails with a confusing `not found` for the binary itself, because
-  the interpreter path is missing.
+  the interpreter path is missing. This needs a statically linked
+  volamos, such as a [release binary](Installation.md#prebuilt-release-binary)
+  or the one in the [container image](Installation.md#container-image):
+  a dynamically linked build (one you built from source against glibc,
+  say) still needs its own loader and libraries, which the kernel looks
+  up inside the chroot or container, so it fails there with the same
+  `not found`.
 - **Containers share the host kernel's registration.** Registered on
   the Docker host with `F`, a hunk binary runs in any container,
   privileged or not, without volamos in the image. On Docker Desktop
   the "host" is Docker's Linux VM: register it from a privileged
-  container that has the static Linux `volamos` binary (for example
-  the one in the [container image](Installation.md#container-image))
-  bind-mounted at the interpreter path. The registration lasts until
-  the VM restarts:
+  container that has the static Linux `volamos` binary bind-mounted at
+  the interpreter path. It has to be the Linux build for the VM's
+  architecture, not the macOS one: `aarch64-unknown-linux-musl` on
+  Apple Silicon, `x86_64-unknown-linux-musl` on an Intel Mac (from the
+  [release archives](Installation.md#prebuilt-release-binary), or
+  copied out of the [container image](Installation.md#container-image)).
+  A binary for the wrong architecture still registers, but every hunk
+  binary then fails with `exec format error`. The registration lasts
+  until the VM restarts:
 
     ```sh
     docker run --rm --privileged \
