@@ -1176,3 +1176,78 @@ fn a_program_without_line_info_offers_gdb_no_file() {
     gdb.send("k");
     gdb.finish();
 }
+
+#[test]
+fn the_code_hunks_after_the_first_are_libraries_for_gdb_to_load_where_they_are() {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    let mut gdb = Session::start(Path::new(&format!("{fixtures}/multihunk")));
+
+    assert!(
+        gdb.request("qSupported:multiprocess+")
+            .contains("qXfer:libraries:read+")
+    );
+    // Where the hunks were loaded, from `monitor segments`.
+    let segments = gdb.monitor("segments");
+    let addresses: Vec<u32> = segments
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("code  0x"))
+        .map(|l| u32::from_str_radix(&l[..8], 16).unwrap())
+        .collect();
+    assert_eq!(addresses.len(), 2, "{segments}");
+
+    // The first hunk's address is the text offset; and with no data hunk, the
+    // data offset is the same, as gdb takes a data offset of 0 beside it for
+    // "not relocated".
+    assert_eq!(
+        gdb.request("qOffsets"),
+        format!("Text={0:x};Data={0:x};Bss={0:x}", addresses[0])
+    );
+
+    // The second hunk is a library, at its address.
+    let list = gdb.request("qXfer:libraries:read::0,fff");
+    assert!(list.starts_with("m<library-list"), "{list}");
+    assert!(
+        list.contains(&format!(
+            "<library name=\"/volamos/hunk1.elf\"><section address=\"0x{:x}\"/></library>",
+            addresses[1]
+        )),
+        "{list}"
+    );
+    assert!(
+        !list.contains("program.elf"),
+        "the first is the program's file"
+    );
+
+    // Both files can be read, at once, each by its own descriptor.
+    let program = gdb.request("vFile:open:2f766f6c616d6f732f70726f6772616d2e656c66,0,0");
+    let hunk1 = gdb.request("vFile:open:2f766f6c616d6f732f68756e6b312e656c66,0,0");
+    assert_eq!((program.as_str(), hunk1.as_str()), ("F07", "F08"));
+    assert_eq!(gdb.request("vFile:pread:7,4,0"), "F04;\x7fELF");
+    assert_eq!(gdb.request("vFile:pread:8,4,0"), "F04;\x7fELF");
+    assert_eq!(gdb.request("vFile:close:7"), "F0");
+    assert_eq!(
+        gdb.request("vFile:pread:8,4,0"),
+        "F04;\x7fELF",
+        "the other is still open"
+    );
+    assert_eq!(gdb.request("vFile:pread:7,4,0"), "F-1,09");
+    assert_eq!(gdb.request("vFile:close:8"), "F0");
+
+    gdb.send("k");
+    gdb.finish();
+}
+
+#[test]
+fn a_program_with_one_code_hunk_has_no_libraries() {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    let mut gdb = Session::start(Path::new(&format!("{fixtures}/linetest")));
+
+    assert!(
+        !gdb.request("qSupported:multiprocess+")
+            .contains("libraries")
+    );
+    assert_eq!(gdb.request("qXfer:libraries:read::0,fff"), "");
+
+    gdb.send("k");
+    gdb.finish();
+}

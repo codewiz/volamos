@@ -12,10 +12,13 @@
 //!
 //! What the ELF holds:
 //!
-//! - `.text`: the first code hunk, at address 0. A hunk file has no
+//! - `.text`: the code hunk, at address 0. A hunk file has no
 //!   section addresses; the linker's layout is the hunks one after
 //!   another from 0, and the offsets `qOffsets` reports (load address
-//!   less that layout) move this section to where volamos loaded it.
+//!   less that layout) move the first hunk's section to where volamos
+//!   loaded it. gdb moves only the first code hunk by `qOffsets`, so each
+//!   other has a file of its own, which gdb is told to load as a library,
+//!   at the address the hunk is at ([`build_all`]).
 //! - `.debug_line`: DWARF 2 line numbers from the hunk's `LINE` blocks,
 //!   one file entry per source name. Names are mapped to host paths by
 //!   the caller, as the program's volumes and assigns would resolve them,
@@ -60,7 +63,59 @@ const EM_68K: u16 = 4;
 /// line information. `source_path` maps a source name as the debug hunk
 /// records it (`WORK:src/x.c`) to the path gdb should open.
 pub fn build(file: &HunkFile, source_path: &dyn Fn(&str) -> String) -> Option<Vec<u8>> {
-    let hunk = file.hunks.first().filter(|h| h.kind == HunkKind::Code)?;
+    build_hunk(file, 0, source_path, true)
+}
+
+/// A file of debug information for gdb, and where it belongs.
+pub struct SymbolFile {
+    /// The path gdb is told to fetch it by.
+    pub path: String,
+    pub elf: Vec<u8>,
+    /// The hunk of the program it describes.
+    pub hunk: usize,
+    /// Whether it is the program's own file (the first hunk's): gdb finds it
+    /// by `qXfer:exec-file` and moves it by `qOffsets`. The others are loaded
+    /// where their hunk is.
+    pub is_program: bool,
+}
+
+/// The path of the first hunk's file, which `qXfer:exec-file` names: gdb
+/// relocates it with `qOffsets`, as it does the program's own symbols.
+pub const PROGRAM_PATH: &str = "/volamos/program.elf";
+
+/// A file for each code hunk with line information: the first hunk's as
+/// [`build`] makes it, and one for each of the others, `/volamos/hunkN.elf`,
+/// at addresses of its own, which gdb is given as a library to load where the
+/// hunk is (it moves only the first hunk of a kind by `qOffsets`). Only the
+/// first has the variables.
+pub fn build_all(file: &HunkFile, source_path: &dyn Fn(&str) -> String) -> Vec<SymbolFile> {
+    (0..file.hunks.len())
+        .filter_map(|index| {
+            let elf = build_hunk(file, index, source_path, index == 0)?;
+            let path = if index == 0 {
+                PROGRAM_PATH.to_string()
+            } else {
+                format!("/volamos/hunk{index}.elf")
+            };
+            Some(SymbolFile {
+                path,
+                elf,
+                hunk: index,
+                is_program: index == 0,
+            })
+        })
+        .collect()
+}
+
+/// The ELF for the code hunk `index`. With `primary` it has the file-scope
+/// variables, which are placed from the data and BSS hunks; the others do not.
+fn build_hunk(
+    file: &HunkFile,
+    index: usize,
+    source_path: &dyn Fn(&str) -> String,
+    primary: bool,
+) -> Option<Vec<u8>> {
+    let hunk = file.hunks.get(index).filter(|h| h.kind == HunkKind::Code)?;
     let code_size = hunk.data.len() as u32;
     let mut lines: Vec<(String, u32, u32)> = hunk
         .line_info()
@@ -82,13 +137,35 @@ pub fn build(file: &HunkFile, source_path: &dyn Fn(&str) -> String) -> Option<Ve
         .to_string();
 
     // The modules compiled with `DEBUG=SYMBOL` or more.
-    let modules: Vec<Module> = hunk
+    let mut modules: Vec<Module> = hunk
         .debug_blocks
         .iter()
         .filter(|b| sasc::is_src6(b))
         .filter_map(|b| sasc::parse(b))
         .collect();
-    let mut funcs = functions(code_size, &modules, hunk.symbol_table().entries());
+    // This hunk's modules come first: the functions are theirs, and refer to
+    // them by index. The first hunk's file also has the file-scope variables
+    // of the modules in the other code hunks, as where those are does not
+    // depend on the hunk they are in.
+    let own_modules = modules.len();
+    if primary {
+        for (i, other) in file.hunks.iter().enumerate() {
+            if i != index && other.kind == HunkKind::Code {
+                modules.extend(
+                    other
+                        .debug_blocks
+                        .iter()
+                        .filter(|b| sasc::is_src6(b))
+                        .filter_map(|b| sasc::parse(b)),
+                );
+            }
+        }
+    }
+    let mut funcs = functions(
+        code_size,
+        &modules[..own_modules],
+        hunk.symbol_table().entries(),
+    );
     for f in &mut funcs {
         if let Some((mi, fi)) = f.src6 {
             let function = &modules[mi].functions[fi];
@@ -98,7 +175,11 @@ pub fn build(file: &HunkFile, source_path: &dyn Fn(&str) -> String) -> Option<Ve
         }
     }
 
-    let (globals, data_sections) = locate_globals(file, &modules);
+    let (globals, data_sections) = if primary {
+        locate_globals(file, &modules)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let abbrev = abbreviations();
     let line_offsets: Vec<(u32, u32)> = lines
         .iter()
@@ -703,6 +784,8 @@ struct TypeDies<'a> {
     at: HashMap<TypeKey, u32>,
     fixups: Vec<(usize, TypeKey)>,
     building: HashSet<TypeKey>,
+    /// Whether a bit-field was written: it needs DWARF 4.
+    bit_fields: bool,
 }
 
 /// The size of a unit header, which DIE offsets count from.
@@ -815,6 +898,7 @@ impl TypeDies<'_> {
                     let dep = dep.as_ref().expect("a member has a type");
                     match member.bits {
                         Some(bits) => {
+                            self.bit_fields = true;
                             body.push(AB_MEMBER_BITS);
                             cstr(&member.name, &mut body);
                             let r = self.reference(dep, here + body.len());
@@ -1033,6 +1117,7 @@ fn debug_info(
         at: HashMap::new(),
         fixups: Vec::new(),
         building: HashSet::new(),
+        bit_fields: false,
     };
 
     for g in globals.iter().filter(|g| g.function.is_none()) {
@@ -1108,11 +1193,13 @@ fn debug_info(
         entry.push(0);
     }
     types.dies.push(0);
+    // Version 4 if there is a bit-field, for its `DW_AT_data_bit_offset`:
+    // the layout of the unit's header is the same as version 2's, which a
+    // gdb that is older reads.
+    let version: u16 = if types.bit_fields { 4 } else { 2 };
     let dies = types.finish();
 
-    // Version 4, for `DW_AT_data_bit_offset` of the bit-fields: the layout of
-    // the unit's header is the same as version 2's.
-    let mut body = 4u16.to_be_bytes().to_vec(); // version
+    let mut body = version.to_be_bytes().to_vec();
     body.extend(0u32.to_be_bytes()); // abbrev offset
     body.push(4); // address size
     body.extend(dies);
@@ -1968,7 +2055,7 @@ mod tests {
         }
         let unit_end = 4 + u32::from_be_bytes(info[..4].try_into().unwrap()) as usize;
         assert_eq!(unit_end, info.len(), "the unit's length");
-        assert_eq!(&info[4..6], &[0, 4], "DWARF 4");
+        assert!(matches!(info[5], 2 | 4), "DWARF 2, or 4 with a bit-field");
         assert_eq!(info[10], 4, "4-byte addresses");
         let mut at = 11;
         let mut stack: Vec<Die> = Vec::new();
@@ -2998,6 +3085,176 @@ mod tests {
             frame_instructions(&code, 0, 10, 32, &[7]),
             Some(vec![0x44, 0x0E, 0x24, 0x87, 0x09]),
             "advance 8 bytes; CFA = sp + 36; D7 at the bottom of the frame"
+        );
+    }
+
+    // --- More than one code hunk ---
+
+    fn hunks_file(hunks: Vec<Hunk>) -> HunkFile {
+        HunkFile {
+            hunks,
+            overlay: None,
+        }
+    }
+
+    #[test]
+    fn each_code_hunk_with_line_info_has_a_file_of_its_own() {
+        let mut data = hunk(HunkKind::Data, 16, vec![], vec![]);
+        data.reserved_size = 16;
+        let file = hunks_file(vec![
+            hunk(
+                HunkKind::Code,
+                16,
+                vec![line_block("a.c", &[(1, 0)])],
+                vec![],
+            ),
+            hunk(
+                HunkKind::Code,
+                16,
+                vec![line_block("b.c", &[(7, 0), (8, 4)])],
+                vec![],
+            ),
+            data,
+            hunk(HunkKind::Code, 8, vec![], vec![symbol_block(&[("_x", 0)])]),
+            hunk(
+                HunkKind::Code,
+                8,
+                vec![line_block("c.c", &[(9, 0)])],
+                vec![],
+            ),
+        ]);
+        let files = build_all(&file, &identity);
+        let got: Vec<(&str, usize)> = files.iter().map(|f| (f.path.as_str(), f.hunk)).collect();
+        assert_eq!(
+            got,
+            [
+                (PROGRAM_PATH, 0),
+                ("/volamos/hunk1.elf", 1),
+                ("/volamos/hunk4.elf", 4),
+            ],
+            "not the data hunk, and not the code hunk with no line information"
+        );
+    }
+
+    #[test]
+    fn a_later_hunks_file_has_the_lines_of_its_own_hunk_from_zero() {
+        let file = hunks_file(vec![
+            hunk(
+                HunkKind::Code,
+                16,
+                vec![line_block("a.c", &[(1, 0)])],
+                vec![],
+            ),
+            hunk(
+                HunkKind::Code,
+                16,
+                vec![line_block("b.c", &[(7, 0), (8, 4), (9, 8)])],
+                vec![symbol_block(&[("helper", 0)])],
+            ),
+        ]);
+        let files = build_all(&file, &identity);
+        let all = sections(&files[1].elf);
+        assert_eq!(
+            decode_lines(section(&all, ".debug_line")),
+            [
+                ("b.c".to_string(), 7, 0),
+                ("b.c".to_string(), 8, 4),
+                ("b.c".to_string(), 9, 8),
+                ("end".to_string(), 0, 16),
+            ],
+            "offsets in the hunk: gdb is told where the hunk was loaded"
+        );
+        assert_eq!(section(&all, ".text"), file.hunks[1].data.as_slice());
+        assert!(String::from_utf8_lossy(section(&all, ".strtab")).contains("helper"));
+        // The first hunk's file is what `build` makes of it.
+        assert_eq!(Some(files[0].elf.clone()), build(&file, &identity));
+    }
+
+    #[test]
+    fn the_variables_of_every_hunks_modules_are_in_the_first_hunks_file() {
+        // `GLOB`'s module is in the second code hunk, and its variables are in
+        // the data hunk: where they are does not depend on the hunk the module
+        // is in, so the first file has them, and the second, which is that
+        // hunk's code, has none.
+        let first = hunk(
+            HunkKind::Code,
+            128,
+            vec![line_block("a.c", &[(1, 0)])],
+            vec![],
+        );
+        let second = hunk(
+            HunkKind::Code,
+            128,
+            vec![
+                line_block("b.c", &[(1, 0)]),
+                crate::sasc_testdata::bytes(src6::GLOB),
+            ],
+            vec![],
+        );
+        let mut data = hunk(
+            HunkKind::Data,
+            100,
+            vec![],
+            vec![symbol_block(&GLOB_SYMBOLS)],
+        );
+        data.reserved_size = 224;
+        let file = hunks_file(vec![first, second, data]);
+        let files = build_all(&file, &identity);
+        assert_eq!(files.len(), 2);
+        let variables = |f: &SymbolFile| -> Vec<String> {
+            let all = sections(&f.elf);
+            let unit = parse_dies(section(&all, ".debug_abbrev"), section(&all, ".debug_info"));
+            let mut names: Vec<String> = unit
+                .children
+                .iter()
+                .filter(|c| c.tag == DW_TAG_VARIABLE)
+                .map(Die::name)
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            variables(&files[0]),
+            ["buf", "ext", "g", "gp", "init", "sinit", "stat_"]
+        );
+        assert!(files[0].is_program && !files[1].is_program);
+        assert!(variables(&files[1]).is_empty());
+        assert!(
+            sections(&files[0].elf).iter().any(|s| s.0 == ".data"),
+            "and the section they are in"
+        );
+        assert!(!sections(&files[1].elf).iter().any(|s| s.0 == ".data"));
+    }
+
+    #[test]
+    fn the_unit_is_dwarf_4_only_when_a_bit_field_needs_it() {
+        let version = |info: &[u8]| u16::from_be_bytes([info[4], info[5]]);
+        let (_, plain) = unit_for(src6::D, 0x2C, &[]);
+        assert_eq!(version(section(&plain, ".debug_info")), 2);
+        // `TY`'s `main` has a structure with bit-fields.
+        let (_, bits) = unit_for(src6::TY, 0x100, &[]);
+        assert_eq!(version(section(&bits, ".debug_info")), 4);
+    }
+
+    #[test]
+    fn a_first_hunk_that_is_not_code_leaves_the_code_hunks_as_files_of_their_own() {
+        let mut data = hunk(HunkKind::Data, 8, vec![], vec![]);
+        data.reserved_size = 8;
+        let file = hunks_file(vec![
+            data,
+            hunk(
+                HunkKind::Code,
+                16,
+                vec![line_block("a.c", &[(1, 0)])],
+                vec![],
+            ),
+        ]);
+        let files = build_all(&file, &identity);
+        let got: Vec<(&str, usize)> = files.iter().map(|f| (f.path.as_str(), f.hunk)).collect();
+        assert_eq!(
+            got,
+            [("/volamos/hunk1.elf", 1)],
+            "no program file: qOffsets text is for hunk 1"
         );
     }
 }

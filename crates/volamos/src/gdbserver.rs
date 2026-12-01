@@ -102,6 +102,7 @@ use gdbstub::target::ext::host_io::{
     HostIoOpen, HostIoOpenFlags, HostIoOpenMode, HostIoOpenOps, HostIoOps, HostIoPread,
     HostIoPreadOps, HostIoResult, HostIoStat,
 };
+use gdbstub::target::ext::libraries::{Libraries, LibrariesOps};
 use gdbstub::target::ext::monitor_cmd::{ConsoleOutput, MonitorCmd, MonitorCmdOps, outputln};
 use gdbstub::target::ext::section_offsets::{Offsets, SectionOffsets, SectionOffsetsOps};
 use gdbstub::target::{Target, TargetError, TargetResult};
@@ -320,6 +321,13 @@ impl ProgramOffsets {
     /// BSS but no data therefore also reports its BSS offset as the data
     /// offset.
     ///
+    /// A file with only code hunks reports the text offset as the data
+    /// offset too. Reporting 0 makes gdb leave a symbol file it was given
+    /// at its link addresses: it takes a text offset beside a data offset
+    /// of 0 for no relocation at all, which is not what the file with
+    /// several code hunks and nothing else needs (found with
+    /// `fixtures/multihunk`).
+    ///
     /// m68k-amigaos-gdb's `get_offsets` uses the BSS offset when given.
     /// Upstream gdb applies the data offset to BSS and warns when the two
     /// differ, but it cannot read hunk files.
@@ -341,9 +349,10 @@ impl ProgramOffsets {
                 .map(|&(_, offset)| offset)
         };
         let bss = first(HunkKind::Bss);
+        let text = first(HunkKind::Code)?;
         Some(Self {
-            text: first(HunkKind::Code)?,
-            data: first(HunkKind::Data).or(bss).unwrap_or(0),
+            text,
+            data: first(HunkKind::Data).or(bss).unwrap_or(text),
             bss,
         })
     }
@@ -381,11 +390,11 @@ struct Debugger<'a> {
     out: &'a mut dyn Write,
     trace: &'a mut dyn FnMut(&TraceEvent),
     offsets: Option<ProgramOffsets>,
-    /// The program's debug information, served to gdb as a file.
-    symbols: Option<&'a [u8]>,
-    /// How many times gdb has the symbols file open: it is one descriptor,
+    /// The program's debug information, served to gdb as files.
+    symbols: &'a [SymbolFile],
+    /// How many times gdb has each of them open: each has one descriptor,
     /// opened again for each open and closed by the last close.
-    symbols_open: u32,
+    symbols_open: Vec<u32>,
     /// The program's own hunks, for `monitor segments`. Empty when the
     /// program was loaded through `LoadSeg`.
     program: &'a [(HunkKind, Segment)],
@@ -520,11 +529,18 @@ impl Target for Debugger<'_> {
     }
 
     fn support_exec_file(&mut self) -> Option<ExecFileOps<'_, Self>> {
-        self.symbols.is_some().then_some(self)
+        self.program_file().is_some().then_some(self)
     }
 
     fn support_host_io(&mut self) -> Option<HostIoOps<'_, Self>> {
-        self.symbols.is_some().then_some(self)
+        (!self.symbols.is_empty()).then_some(self)
+    }
+
+    fn support_libraries(&mut self) -> Option<LibrariesOps<'_, Self>> {
+        self.symbols
+            .iter()
+            .any(|f| matches!(f.role, Role::Library(_)))
+            .then_some(self)
     }
 
     #[inline(always)]
@@ -1049,13 +1065,31 @@ pub fn serve(
         program: program
             .map(|(file, load)| program_segments(file, load))
             .unwrap_or_default(),
-        symbols: program.and_then(|(file, _)| {
-            debugelf::build(file, &|name| {
-                runtime
-                    .host_path_for(name)
-                    .map_or_else(|| name.to_string(), |p| p.to_string_lossy().into_owned())
+        symbols: program
+            .map(|(file, load)| {
+                debugelf::build_all(file, &|name| {
+                    runtime
+                        .host_path_for(name)
+                        .map_or_else(|| name.to_string(), |p| p.to_string_lossy().into_owned())
+                })
+                .into_iter()
+                // A hunk with no load address was not loaded, and has no
+                // symbols to give gdb.
+                .filter_map(|f| {
+                    let role = if f.is_program {
+                        Role::Program
+                    } else {
+                        Role::Library(load.hunk_addrs.get(f.hunk).copied()?)
+                    };
+                    Some(SymbolFile {
+                        path: f.path,
+                        elf: f.elf,
+                        role,
+                    })
+                })
+                .collect()
             })
-        }),
+            .unwrap_or_default(),
     };
     match start {
         Start::WithGdb => {
@@ -1157,10 +1191,26 @@ pub fn serve(
 struct Layout {
     offsets: Option<ProgramOffsets>,
     program: Vec<(HunkKind, Segment)>,
-    /// The program's debug information as an ELF, for gdb to fetch: see
-    /// [`volamos_core::debugelf`]. `None` when the program has no line
+    /// The program's debug information as ELF files, for gdb to fetch: see
+    /// [`volamos_core::debugelf`]. None when the program has no line
     /// information, or was loaded through `LoadSeg`.
-    symbols: Option<Vec<u8>>,
+    symbols: Vec<SymbolFile>,
+}
+
+/// A file of debug information.
+struct SymbolFile {
+    path: String,
+    elf: Vec<u8>,
+    role: Role,
+}
+
+/// What gdb is to do with a file of debug information.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// The first hunk's: the program's file, moved by `qOffsets`.
+    Program,
+    /// Another hunk's: a library, loaded at the address of the hunk.
+    Library(u32),
 }
 
 /// Serves one gdb connection, with the guest stopped. `ended` is the
@@ -1182,8 +1232,8 @@ fn session(
         out,
         trace,
         offsets: layout.offsets,
-        symbols: layout.symbols.as_deref(),
-        symbols_open: 0,
+        symbols: &layout.symbols,
+        symbols_open: vec![0; layout.symbols.len()],
         program: &layout.program,
         breakpoints: Vec::new(),
         resume: Resume::Continue,
@@ -1607,21 +1657,43 @@ fn accept(listener: &TcpListener) -> Result<TcpStream, String> {
     }
 }
 
-/// The name of the program's debug information as a file on the
-/// "target", which `qXfer:exec-file:read` reports and host I/O serves.
-/// gdb reads symbols from it as it would from the program file, so the
-/// user gives gdb no file.
-const SYMBOLS_PATH: &[u8] = b"/volamos/program.elf";
-
-/// The one descriptor host I/O hands out: for [`SYMBOLS_PATH`].
+/// The first descriptor host I/O hands out: file *n* of the debug
+/// information is `SYMBOLS_FD + n`.
 const SYMBOLS_FD: u32 = 7;
 
 impl Debugger<'_> {
-    /// The debug information behind descriptor `fd`.
+    /// The first hunk's debug information, which `qXfer:exec-file:read` names
+    /// as the program's file: gdb relocates it with `qOffsets`, as it does the
+    /// program's own symbols, so the user gives gdb no file.
+    fn program_file(&self) -> Option<&SymbolFile> {
+        self.symbols.iter().find(|f| f.role == Role::Program)
+    }
+
+    /// The debug information behind descriptor `fd`, if it is open.
     fn symbols_file(&self, fd: u32) -> HostIoResult<&[u8], Self> {
-        self.symbols
-            .filter(|_| fd == SYMBOLS_FD && self.symbols_open > 0)
+        let index = fd.checked_sub(SYMBOLS_FD).map(|i| i as usize);
+        index
+            .filter(|&i| self.symbols_open.get(i).is_some_and(|&n| n > 0))
+            .map(|i| self.symbols[i].elf.as_slice())
             .ok_or(HostIoError::Errno(HostIoErrno::EBADF))
+    }
+
+    /// The list of libraries gdb is to load: the files of the hunks after the
+    /// first, each with the address its hunk was loaded at (see the
+    /// "library-list" of the gdb manual's remote protocol).
+    fn library_list(&self) -> String {
+        let mut xml = String::from("<library-list version=\"1.0\">\n");
+        for (f, at) in self.symbols.iter().filter_map(|f| match f.role {
+            Role::Library(at) => Some((f, at)),
+            Role::Program => None,
+        }) {
+            xml.push_str(&format!(
+                "<library name=\"{}\"><section address=\"0x{at:x}\"/></library>\n",
+                f.path
+            ));
+        }
+        xml.push_str("</library-list>\n");
+        xml
     }
 }
 
@@ -1642,7 +1714,24 @@ impl ExecFile for Debugger<'_> {
         length: usize,
         buf: &mut [u8],
     ) -> TargetResult<usize, Self> {
-        Ok(read_range(SYMBOLS_PATH, offset, length, buf))
+        let path = self.program_file().map_or("", |f| f.path.as_str());
+        Ok(read_range(path.as_bytes(), offset, length, buf))
+    }
+}
+
+impl Libraries for Debugger<'_> {
+    fn get_libraries(
+        &self,
+        offset: u64,
+        length: usize,
+        buf: &mut [u8],
+    ) -> TargetResult<usize, Self> {
+        Ok(read_range(
+            self.library_list().as_bytes(),
+            offset,
+            length,
+            buf,
+        ))
     }
 }
 
@@ -1673,22 +1762,26 @@ impl HostIoOpen for Debugger<'_> {
     ) -> HostIoResult<u32, Self> {
         // Only the symbols exist, and only to read: gdb opens nothing
         // else.
+        let Some(index) = self
+            .symbols
+            .iter()
+            .position(|f| f.path.as_bytes() == filename)
+        else {
+            return Err(HostIoError::Errno(HostIoErrno::ENOENT));
+        };
         let writes = HostIoOpenFlags::O_WRONLY | HostIoOpenFlags::O_RDWR | HostIoOpenFlags::O_CREAT;
-        if filename == SYMBOLS_PATH && flags.intersects(writes) {
-            Err(HostIoError::Errno(HostIoErrno::EROFS))
-        } else if filename == SYMBOLS_PATH {
-            self.symbols_open += 1;
-            Ok(SYMBOLS_FD)
-        } else {
-            Err(HostIoError::Errno(HostIoErrno::ENOENT))
+        if flags.intersects(writes) {
+            return Err(HostIoError::Errno(HostIoErrno::EROFS));
         }
+        self.symbols_open[index] += 1;
+        Ok(SYMBOLS_FD + index as u32)
     }
 }
 
 impl HostIoClose for Debugger<'_> {
     fn close(&mut self, fd: u32) -> HostIoResult<(), Self> {
         self.symbols_file(fd)?;
-        self.symbols_open -= 1;
+        self.symbols_open[(fd - SYMBOLS_FD) as usize] -= 1;
         Ok(())
     }
 }
@@ -1943,6 +2036,18 @@ mod tests {
                 text: 0x1_0000,
                 data: 0x5_0000 - 0x40,
                 bss: Some(0x5_0000 - 0x40),
+            })
+        );
+
+        // Code only, in more than one hunk: the data offset is the text offset,
+        // as gdb ignores the text offset beside a data offset of 0.
+        let code_only = hunk_file(&[(0x3E9, 0x10), (0x3E9, 8)]);
+        assert_eq!(
+            ProgramOffsets::new(&code_only, &loaded_at(&[0x1_0000, 0x1_0010])),
+            Some(ProgramOffsets {
+                text: 0x1_0000,
+                data: 0x1_0000,
+                bss: None,
             })
         );
 

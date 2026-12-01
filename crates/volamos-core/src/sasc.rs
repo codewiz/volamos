@@ -871,7 +871,10 @@ fn read_block(
     if flags & !BLK_KNOWN != 0 {
         return None;
     }
-    let decl = usize::from(u16_at(area, at + 3).ok()?);
+    // The offset of the block's variables is a `u32`, like every other offset
+    // in the area; the `u16` of zeros that seemed to come before it is its
+    // high half.
+    let decl = u32_at(area, at + 1).ok()? as usize;
     let mut p = at + 5;
     // The link to the last block inside comes first, then the one to the
     // block before.
@@ -1884,5 +1887,23 @@ mod tests {
         pointer[13] |= ID_FLAGS.pointer;
         let mut types = Types::new(pointer, b"v\0".to_vec());
         assert!(types.variable(13).is_ok());
+    }
+
+    #[test]
+    fn a_blocks_variables_may_be_further_into_the_area_than_a_u16_reaches() {
+        // A 70000-byte symbol area, with the block at 0 and its variable at 69900.
+        let mut area = vec![0u8; 70_000];
+        area[0] = BLK_AUTOS;
+        area[1..5].copy_from_slice(&69_900u32.to_be_bytes());
+        area[5..9].copy_from_slice(&[0, 3, 0, 4]); // lines
+        area[69_900 + 7] = 0x02; // an `int`, in the attr's low byte
+        area[69_900 + 12] = 0xFC; // at -4
+        area[69_900 + 9..69_900 + 13].copy_from_slice(&(-4i32).to_be_bytes());
+        let mut types = Types::new(area, b"v\0".to_vec());
+        let blocks = read_blocks(&mut types, 0, 0, &mut HashSet::new());
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].autos.len(), 1);
+        assert_eq!(blocks[0].autos[0].name, "v");
+        assert_eq!(blocks[0].autos[0].location, Location::Stack(-4));
     }
 }

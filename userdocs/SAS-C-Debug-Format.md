@@ -80,8 +80,9 @@ File-scope variables, the globals and the `static`s, work too, and so do the
 [File-scope variables](#file-scope-variables) below.
 
 **Not covered:** the parameters of a function type (SAS/C does not record
-them: gdb sees `int (*)()`), programs with more than one code hunk (only the
-first is used), and variables that move between registers in optimised code. A variable of a type that is not covered is
+them: gdb sees `int (*)()`), variables that move between registers in
+optimised code, and the `static`s declared in the functions of a code hunk after
+the first. A variable of a type that is not covered is
 left out, not shown wrongly. The stack frame has one more limit, described
 under [The stack frame](#the-stack-frame).
 
@@ -221,8 +222,7 @@ so a reader finds the blocks from the last to the first.
 | Size | |
 | --- | --- |
 | u8 | flags: `0x10` the block has variables, `0x20` a link to the block before it follows, `0x40` a link to the last block inside it follows |
-| u16 | not yet understood (0) |
-| u16 | the offset of the block's variables: a chain of IDs, as the function's locals |
+| u32 | the offset of the block's variables: a chain of IDs, as the function's locals (like every offset in the area, a `u32`: the first two of its bytes looked like a separate field of zeros while the area was small) |
 | u32 | *if `0x40`*: the offset of the last block inside this one |
 | u32 | *if `0x20`*: the offset of the block before this one, at the same level |
 | u16 | first line |

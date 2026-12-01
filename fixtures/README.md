@@ -1456,6 +1456,16 @@ names `gdbdemo.c` without a path). Used by
 `crates/volamos/tests/gdbserver_gdb_e2e.rs`, which needs an
 `m68k-amigaos-gdb` and is ignored by default for that.
 
+## Two code hunks: `multihunk`
+
+`gen_multihunk.py` (no assembler: the point is the shape) writes a hunk
+executable with **two code hunks**, each with a `LINE` block and a
+`HUNK_SYMBOL`: `main`, which calls `helper` through a `HUNK_RELOC32`, and
+`helper` in the second hunk. `multihunk.s` is the source the `LINE` blocks
+name (their line numbers are the ones in it), for gdb to show. It exits 0.
+`crates/volamos/tests/gdbserver_e2e.rs` and `gdbserver_gdb_e2e.rs` use it to
+check that `--gdbserver` gives gdb the symbols of both hunks.
+
 ## SAS/C debug fixture: `sasc_debug`
 
 `sasc_debug.c` built and linked with the real SAS/C 6.58 (`sc DEBUG=FULL`,

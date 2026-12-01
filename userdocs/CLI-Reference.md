@@ -1914,8 +1914,19 @@ Supported:
     [`-V`](#-v-volume-namehostdir) the volume the program was built on.
     The format is described in [SAS/C Debug Information](SAS-C-Debug-Format.md).
 
-    Not covered: the parameters of a function type (gdb sees `int (*)()`), a
-    program with more than one code hunk (only the first is used), and a variable
+    **More than one code hunk** (several `SECTION`s, or a link that does not
+    merge its code) works: gdb is given the first hunk's symbols as the program's
+    file and each of the others as a library, loaded where volamos loaded
+    the hunk, so `info sharedlibrary` lists them as `/volamos/hunkN.elf` and
+    breakpoints and stepping by line, `backtrace` and `list` work in all of
+    them. A function with no `SRC6` information (hand-written assembler) has
+    no frame table, so `backtrace` stops at it. The file-scope variables of
+    every hunk's modules are in the first hunk's file, as where they are does
+    not depend on the hunk of the module; the `static`s of functions in the
+    later hunks are not. A program whose first hunk is not code (a data hunk
+    first) has all its code hunks as libraries, with no variables.
+
+    Not covered: the parameters of a function type (gdb sees `int (*)()`), and a variable
     that moves between registers in optimised code. A file-scope variable
     needs the program linked with `ADDSYM`, so that a symbol gives the base
     of its module's data, and a `static` is placed only if the module also

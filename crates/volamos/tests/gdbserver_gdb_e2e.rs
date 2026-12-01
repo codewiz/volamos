@@ -299,3 +299,52 @@ fn gdb_given_no_file_shows_the_parameters_and_locals_of_a_sasc_program() {
     assert_eq!(program_output, "total=9\n");
     assert_eq!(code, Some(0));
 }
+
+#[test]
+#[ignore = "needs m68k-amigaos-gdb: on the PATH, or named by VOLAMOS_TEST_GDB"]
+fn gdb_given_no_file_finds_the_lines_of_every_code_hunk() {
+    let gdb = gdb().expect("no m68k-amigaos-gdb on the PATH and no VOLAMOS_TEST_GDB");
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+
+    // `fixtures/multihunk` has two code hunks: `main` calls `helper`, which is
+    // in the second. gdb moves the first by `qOffsets` and is told to load the
+    // second, as a library, where it is.
+    let (output, _, code) = run_session(
+        &gdb,
+        &format!("{fixtures}/multihunk"),
+        false,
+        &["-V", &format!("WORK:{fixtures}")],
+        &[
+            "info sharedlibrary",
+            "break main",
+            "break helper",
+            "info line main",
+            "info line helper",
+            "continue",
+            "continue",
+        ],
+    );
+
+    let expected = [
+        "hunk1.elf",
+        "Breakpoint 1 at 0x",
+        "multihunk.s, line 12",
+        "Breakpoint 2 at 0x",
+        "multihunk.s, line 28",
+        "Line 12 of ",
+        "<main>",
+        "Line 28 of ",
+        "<helper>",
+        "Breakpoint 2, helper () at ",
+        "multihunk.s:28",
+        "exited normally",
+    ];
+    let mut rest = output.as_str();
+    for text in expected {
+        let Some(at) = rest.find(text) else {
+            panic!("{text:?} missing, or out of order, in gdb's output:\n{output}");
+        };
+        rest = &rest[at + text.len()..];
+    }
+    assert_eq!(code, Some(0));
+}
