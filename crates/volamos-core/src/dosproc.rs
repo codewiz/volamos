@@ -14,9 +14,11 @@
 //! outgoing task's values are parked in [`DosState::parked_procs`], keyed
 //! by task address, and the incoming task's are loaded (a task that has
 //! never run starts from [`ProcessState::default`]). A task that has
-//! exited is dropped instead of parked. Exiting is the only way a task
-//! leaves the scheduler (`RemTask` of another task is a no-op here), so
-//! nothing else needs to clean the map.
+//! exited is dropped instead of parked. The other way a task leaves the
+//! scheduler, `RemTask` of another task (`crate::exectask`), drops its
+//! parked state itself. A plain `AddTask` task gets a `ProcessState`
+//! like any other; it must never call `dos.library` (NDK `exec.doc`,
+//! `AddTask`'s WARNING), and if it does, the state is simply unused.
 //!
 //! Not per-process on real AmigaOS either, and so not in
 //! [`ProcessState`]: file handles, locks, seglists, pipes, volumes and

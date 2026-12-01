@@ -841,6 +841,18 @@ fn alloc_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// other `Free*`/`Delete*` call's NULL tolerance in this module.
 fn free_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
+    free_entry_impl(ctx, list)
+}
+
+/// [`free_entry_handler`]'s work on `list`, shared with `RemTask`
+/// (`crate::exectask`), which frees every `MemList` on an ending task's
+/// `tc_MemEntry` exactly as `FreeEntry` would ("RemTask will
+/// automagically free any memory lists attached to the task's
+/// tc_MemEntry list" -- NDK 3.2 `exec.doc`). `list == 0` is a no-op.
+pub(crate) fn free_entry_impl<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    list: u32,
+) -> Result<(), DispatchError> {
     if list == 0 {
         return Ok(());
     }

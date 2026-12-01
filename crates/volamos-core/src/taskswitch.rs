@@ -12,13 +12,29 @@
 //! slice issue #121's design settled on, not a general preemptive
 //! scheduler:
 //!
-//! - **No preemption.** A switch only ever happens at a handler's own
-//!   request, at one of a small set of trap-dispatch points (`Wait`
-//!   blocking, `Signal` waking a blocked task, `Permit` after `Forbid`+
-//!   `SysFlags |= SFB_SAR` -- `sched_yield()`'s real implementation --
-//!   and `SetTaskPri` to a task's own current priority). A task that
-//!   makes no such call and never returns runs forever, exactly as
-//!   today.
+//! - **Switches at system calls, plus a coarse time slice.** Most
+//!   switches happen at a handler's own request, at one of a small set
+//!   of trap-dispatch points (`Wait` blocking, `Signal` waking a
+//!   blocked task, `Permit` after `Forbid`+`SysFlags |= SFB_SAR` --
+//!   `sched_yield()`'s real implementation -- `SetTaskPri` to a task's
+//!   own current priority, and `AddTask` of a task that outranks its
+//!   creator). Since issue #461 the run loop also stops the running
+//!   task between instruction batches ([`crate::cpu::StopReason::
+//!   Preempted`]) when a pending timer request or `Delay` comes due, or
+//!   when its quantum ([`crate::dispatch::QUANTUM`], real exec's 4
+//!   ticks) ends while a task of equal or higher priority is ready
+//!   ([`TaskScheduler::has_ready_rival`]); a readied task that outranks
+//!   the running one then takes the CPU at once, an equal one only at
+//!   the end of the quantum
+//!   ([`TaskScheduler::preempt_if_ready_outranks_or_ties`]) -- the
+//!   shape of real exec's timer-interrupt `Schedule()`. Without that, a
+//!   `CreateTask` task that spins without ever calling the system --
+//!   `DiskSpeed`'s CPU-availability counter -- kept the CPU for good
+//!   once its creator's `Delay` handed it over, and a creator polling a
+//!   flag never let an equal-priority child set it. The slice is
+//!   coarse (checked once per backend check batch) and only armed
+//!   while a rival is ready; a lone task that never calls the system
+//!   runs forever, as before.
 //! - **`Forbid()` defers the voluntary ones** (issue #262). A per-task
 //!   nest count ([`TaskScheduler::enter_forbid`]) holds back a
 //!   `SetTaskPri` reschedule and `Permit`'s `SFB_SAR` yield until the
@@ -323,6 +339,25 @@ pub struct TaskScheduler {
     retries: Vec<(u32, u32)>,
     /// Whether a debugger is running the guest.
     debugged: bool,
+    /// The tasks `exec.library/AddTask` registered (issue #461): plain
+    /// `struct Task`s the guest built itself, as opposed to the `struct
+    /// Process`es `CreateNewProc`/`Runtime::new` build. The two end
+    /// differently -- a process is released by `crate::exectask`'s DOS
+    /// exit path (its handles, `struct Process` and stack), an added
+    /// task by exec's own finaliser, `RemTask(NULL)` (its `tc_MemEntry`
+    /// lists) -- and the shared task-exit stub tells them apart with
+    /// [`Self::is_added_task`]. Kept here rather than in a per-task
+    /// [`TaskRecord`] because the *running* task has no record.
+    added_tasks: std::collections::BTreeSet<u32>,
+    /// A preemption ([`Self::preempt_if_ready_outranks_or_ties`]) that
+    /// found the running task inside `Forbid()`/`Disable()` and held
+    /// off, as real exec's `Schedule()` does while `TDNestCnt`/
+    /// `IDNestCnt` are non-negative; carries whether an equal priority
+    /// qualified (the quantum had ended). Taken by
+    /// [`Self::take_deferred_preempt`] at the next library call's
+    /// epilogue once both counts are back to zero -- the outermost
+    /// `Permit()`/`Enable()`, in practice.
+    preempt_deferred: Option<bool>,
 }
 
 impl TaskScheduler {
@@ -373,7 +408,79 @@ impl TaskScheduler {
             softints: crate::execint::SoftInts::default(),
             retries: Vec::new(),
             debugged: false,
+            added_tasks: std::collections::BTreeSet::new(),
+            preempt_deferred: None,
         }
+    }
+
+    /// Whether any task but the running one exists -- the run loop
+    /// polls the host break flag only then (a lone task is folded at
+    /// its own traps, as always).
+    pub fn has_others(&self) -> bool {
+        !self.others.is_empty()
+    }
+
+    /// Whether some non-running task is `Ready` at a priority at least
+    /// the running task's -- real exec would be time-slicing the two,
+    /// so the run loop arms a quantum ([`crate::dispatch::QUANTUM`]) and
+    /// preempts when it ends. Cheap: the handful of known tasks.
+    pub fn has_ready_rival<M: AddressSpace>(&self, mem: &M) -> bool {
+        let own_pri = mem.read_u8(self.current + crate::execlist::LN_PRI) as i8;
+        self.others.iter().any(|(&addr, record)| {
+            record.state == TaskState::Ready
+                && mem.read_u8(addr + crate::execlist::LN_PRI) as i8 >= own_pri
+        })
+    }
+
+    /// Takes (and clears) a preemption [`Self::preempt_if_ready_
+    /// outranks_or_ties`] deferred for a `Forbid()`/`Disable()`, once
+    /// neither is in effect any more: `Some(allow_tie)` to pass back to
+    /// that method.
+    pub fn take_deferred_preempt(&mut self) -> Option<bool> {
+        if self.forbid_nest == 0 && self.softints.disabled == 0 {
+            return self.preempt_deferred.take();
+        }
+        None
+    }
+
+    /// Takes every semaphore `ReleaseSemaphore` handed to `task` while
+    /// it slept and that it has not yet woken to collect -- for
+    /// `RemTask(other)` of such a task, which must give them back or
+    /// they stay owned by a task that no longer exists.
+    pub fn take_semaphore_grants_of(&mut self, task: u32) -> Vec<u32> {
+        let sems: Vec<u32> = self
+            .semaphore_grants
+            .iter()
+            .filter(|&&(owner, _)| owner == task)
+            .map(|&(_, sem)| sem)
+            .collect();
+        self.semaphore_grants.retain(|&(owner, _)| owner != task);
+        sems
+    }
+
+    /// Records that `task` was registered by `exec.library/AddTask`
+    /// (issue #461) -- see [`Self::added_tasks`]. Called right after
+    /// [`Self::spawn_ready`] for such a task.
+    pub fn mark_added_task(&mut self, task: u32) {
+        self.added_tasks.insert(task);
+    }
+
+    /// Whether `task` (running or not) was registered by `AddTask`
+    /// rather than created as a process -- see [`Self::added_tasks`].
+    pub fn is_added_task(&self, task: u32) -> bool {
+        self.added_tasks.contains(&task)
+    }
+
+    /// Forgets everything recorded about the *running* task, which is
+    /// about to leave the scheduler for good through
+    /// [`Self::terminate_current`] (`RemTask(NULL)` on an added task):
+    /// its [`Self::added_tasks`] entry, debugger retries and semaphore
+    /// grants. The non-running counterpart is [`Self::remove`].
+    pub fn forget_current(&mut self) {
+        let task = self.current;
+        self.added_tasks.remove(&task);
+        self.retries.retain(|&(owner, _)| owner != task);
+        self.semaphore_grants.retain(|&(owner, _)| owner != task);
     }
 
     /// The next [`TaskRecord::ready_since`] ticket -- one per
@@ -520,6 +627,7 @@ impl TaskScheduler {
         // task's `SetTaskPri` value over to whoever runs next and be
         // judged against *their* priority.
         self.reschedule_requested = None;
+        self.preempt_deferred = None;
         self.exiting = false;
     }
 
@@ -559,10 +667,12 @@ impl TaskScheduler {
     }
 
     /// Registers a freshly-created task (`dos.library/CreateNewProc`,
-    /// issue #121) as `Ready` with `snapshot` as its initial register
-    /// state. Never switches -- a newly created task doesn't run until
-    /// some later switch point picks it, exactly like real hardware
-    /// (`CreateNewProc` itself doesn't yield).
+    /// issue #121, or `exec.library/AddTask`, issue #461) as `Ready`
+    /// with `snapshot` as its initial register state. Never switches --
+    /// a newly created task doesn't run until some later switch point
+    /// picks it (`CreateNewProc` itself doesn't yield; `AddTask`'s
+    /// handler requests a reschedule when the new task outranks the
+    /// caller, as real exec's does).
     pub fn spawn_ready(
         &mut self,
         task: u32,
@@ -585,15 +695,17 @@ impl TaskScheduler {
         );
     }
 
-    /// Removes a task that has run to completion (fallen off the end of
-    /// its `NP_Entry`, via the task-exit stub) from tracking entirely --
-    /// it is neither `current` nor eligible to be switched to again.
-    /// The caller is responsible for freeing its stack/`struct Process`
-    /// back to the guest heap; this only stops the scheduler itself
-    /// from knowing about it.
+    /// Removes a known *non-running* task from tracking entirely,
+    /// whatever its state -- `exec.library/RemTask(other)` (issue #461):
+    /// it is neither `current` nor eligible to be switched to or woken
+    /// again. The caller is responsible for whatever guest memory the
+    /// task owned; this only stops the scheduler itself from knowing
+    /// about it. A no-op for an unknown task.
     pub fn remove(&mut self, task: u32) {
         self.others.remove(&task);
+        self.added_tasks.remove(&task);
         self.retries.retain(|&(owner, _)| owner != task);
+        self.semaphore_grants.retain(|&(owner, _)| owner != task);
     }
 
     /// The stack bounds [`Self::spawn_ready`] recorded for `task`, if
@@ -869,6 +981,54 @@ impl TaskScheduler {
         true
     }
 
+    /// Issue #461's involuntary switch: the run loop stopped the running
+    /// task between instructions ([`crate::cpu::StopReason::Preempted`])
+    /// because a timer came due (and was fired) or the running task's
+    /// quantum ran out while an equal-or-higher-priority task was ready.
+    /// A ready task that outranks the running one takes the CPU -- real
+    /// exec's timer-interrupt `Schedule()` switches to it at once; an
+    /// equal one only if `allow_tie` (the quantum has ended), round-robin
+    /// ([`Self::pick_ready`]'s tie break, with the preempted task
+    /// re-ticketed to the back by [`Self::switch_to_ready`]). Inside
+    /// `Forbid()`/`Disable()` nothing switches, as on real exec; the
+    /// preemption is deferred instead ([`Self::take_deferred_preempt`]).
+    /// Same calling convention as [`Self::yield_to_ready`]: `cpu` holds
+    /// the running task's live registers at an instruction boundary, its
+    /// correct resume state. Returns whether a switch was staged.
+    pub fn preempt_if_ready_outranks_or_ties<C: Cpu, M: AddressSpace>(
+        &mut self,
+        cpu: &C,
+        mem: &M,
+        allow_tie: bool,
+    ) -> bool {
+        if self.switch_hook_active {
+            return false;
+        }
+        let Some(next) = self.pick_ready(mem) else {
+            return false;
+        };
+        let next_pri = mem.read_u8(next + crate::execlist::LN_PRI) as i8;
+        let own_pri = mem.read_u8(self.current + crate::execlist::LN_PRI) as i8;
+        if next_pri < own_pri || (next_pri == own_pri && !allow_tie) {
+            return false;
+        }
+        if self.forbid_nest > 0 || self.softints.disabled > 0 {
+            self.preempt_deferred = Some(allow_tie || self.preempt_deferred == Some(true));
+            return false;
+        }
+        self.switch_to_ready(cpu, mem, next);
+        true
+    }
+
+    /// The semaphore `task` is blocked in `ObtainSemaphore*` on, if that
+    /// is its state -- for `RemTask(other)` to unlink its request.
+    pub fn blocked_on_semaphore(&self, task: u32) -> Option<u32> {
+        match self.others.get(&task)?.state {
+            TaskState::BlockedOnSemaphore { sem } => Some(sem),
+            _ => None,
+        }
+    }
+
     /// `SetTaskPri` (issue #254): unlike [`Self::yield_to_ready`]
     /// (`Permit`+`SFB_SAR`'s unconditional "give up the timeslice if
     /// anything is ready"), real exec's scheduler only reschedules out
@@ -992,6 +1152,49 @@ mod tests {
     use super::*;
     use crate::backend::M68kCpu;
     use crate::memory::FlatMemory;
+
+    #[test]
+    fn a_preemption_inside_forbid_waits_for_the_outermost_permit_461() {
+        // Code-review finding: the timer-deadline/quantum preemption must
+        // not switch out of a Forbid()'d critical section (real exec's
+        // Schedule() defers while TDNestCnt >= 0). It is deferred and
+        // taken once the nest count is back to zero.
+        let main = 0x1000;
+        let other = 0x2000;
+        let mut mem = FlatMemory::new(0x8000);
+        mem.write_u8(other + crate::execlist::LN_PRI, 5); // outranks main
+        let cpu = M68kCpu::new();
+        let mut tasks = TaskScheduler::new(main);
+        tasks.spawn_ready(other, zero_snapshot(), 0, 0x1000);
+
+        tasks.enter_forbid();
+        tasks.enter_forbid();
+        assert!(!tasks.preempt_if_ready_outranks_or_ties(&cpu, &mem, false));
+        assert!(
+            !tasks.has_pending_switch(),
+            "nothing switches inside Forbid()"
+        );
+        assert_eq!(tasks.take_deferred_preempt(), None, "still forbidden");
+        assert!(!tasks.leave_forbid(), "inner Permit()");
+        assert_eq!(tasks.take_deferred_preempt(), None, "still forbidden");
+        assert!(tasks.leave_forbid(), "outermost Permit()");
+        assert_eq!(tasks.take_deferred_preempt(), Some(false));
+        assert!(tasks.preempt_if_ready_outranks_or_ties(&cpu, &mem, false));
+        assert_eq!(tasks.take_pending_restore().map(|p| p.0), Some(other));
+    }
+
+    #[test]
+    fn an_equal_priority_task_preempts_only_when_the_quantum_has_ended_461() {
+        let main = 0x1000;
+        let other = 0x2000;
+        let mem = FlatMemory::new(0x8000); // both tasks ln_Pri 0
+        let cpu = M68kCpu::new();
+        let mut tasks = TaskScheduler::new(main);
+        tasks.spawn_ready(other, zero_snapshot(), 0, 0x1000);
+        assert!(tasks.has_ready_rival(&mem));
+        assert!(!tasks.preempt_if_ready_outranks_or_ties(&cpu, &mem, false));
+        assert!(tasks.preempt_if_ready_outranks_or_ties(&cpu, &mem, true));
+    }
 
     fn zero_snapshot() -> RegisterSnapshot {
         RegisterSnapshot {

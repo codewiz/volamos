@@ -1370,11 +1370,10 @@ impl DosState {
 
     /// `LockRecord(fh, offset, length, mode, timeout)` / `UnLockRecord(fh,
     /// offset, length)`: byte-range record locking within an open file.
-    /// This runtime models no real concurrency (single process, same
-    /// posture as [`crate::execsem`]'s `InitSemaphore`/`ObtainSemaphore`
-    /// family and [`crate::exectask`]'s unscheduled-task `AddTask` stub
-    /// -- see [`crate::doslock::DosState::change_mode`]'s doc for the
-    /// same reasoning spelled out in more detail), so there's nothing a
+    /// This runtime models no real concurrency between processes
+    /// (cooperative tasks within one run never race on a lock -- see
+    /// [`crate::doslock::DosState::change_mode`]'s doc for the same
+    /// reasoning spelled out in more detail), so there's nothing a
     /// record lock could actually enforce even if this runtime tracked
     /// one. `offset`/`length`/`mode`/`timeout` are accepted by the
     /// handler (so the real register convention is honored) but never

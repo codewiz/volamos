@@ -348,7 +348,7 @@ fn obtain_semaphore_shared_handler<C: Cpu>(
 /// it), is unlinked from `ss_WaitQueue`, and is made runnable. Its
 /// `ss_QueueCount` increment, kept while it waited, now stands for the
 /// lock it holds -- so the count needs no further adjustment.
-fn release_and_hand_over<M: AddressSpace>(
+pub(crate) fn release_and_hand_over<M: AddressSpace>(
     mem: &mut M,
     heap: &mut crate::guestmem::GuestHeap,
     tasks: &mut crate::taskswitch::TaskScheduler,
@@ -389,6 +389,37 @@ fn release_and_hand_over<M: AddressSpace>(
         granted_shared = true;
     }
     Ok(())
+}
+
+/// Unlinks and frees the `SemaphoreRequest` `task` queued on `sem`'s
+/// `ss_WaitQueue` when it blocked in `ObtainSemaphore*`, and drops
+/// `ss_QueueCount` to match -- for `RemTask(other)` of a task blocked
+/// there (`crate::exectask`, issue #461). Left in place, the next
+/// `ReleaseSemaphore` would hand the semaphore to a task that no longer
+/// exists and wedge it for every later caller. A no-op if no request of
+/// `task`'s is queued.
+pub(crate) fn remove_waiter<M: AddressSpace>(
+    mem: &mut M,
+    heap: &mut crate::guestmem::GuestHeap,
+    sem: u32,
+    task: u32,
+) {
+    let tail = sem + SS_WAIT_QUEUE_TAIL;
+    let mut request = mem.read_u32(sem + SS_WAIT_QUEUE_HEAD);
+    // Bounded like every other list walk here (issue #361).
+    for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
+        if request == 0 || request == tail {
+            return;
+        }
+        if mem.read_u32(request + SR_WAITER) & !SM_SHARED == task {
+            crate::execlist::remove_impl(mem, request);
+            let _ = heap.free(request);
+            let queue_count = mem.read_u16(sem + SS_QUEUE_COUNT);
+            mem.write_u16(sem + SS_QUEUE_COUNT, queue_count.wrapping_sub(1));
+            return;
+        }
+        request = mem.read_u32(request + crate::execlist::LN_SUCC);
+    }
 }
 
 /// `ReleaseSemaphore` (LVO -570): `A0` = `struct SignalSemaphore*`. No
@@ -959,8 +990,10 @@ mod tests {
         // second real task couldn't exist yet when this module's
         // original design was written.
         //
-        // Since this runtime only switches tasks at an explicit
-        // blocking/yielding point (no preemption), the parent must
+        // Since this runtime switches tasks only at an explicit
+        // blocking/yielding point here (the time-slice preemption of
+        // issue #461 needs a whole quantum, far longer than this
+        // test), the parent must
         // voluntarily yield after spawning the child and before
         // releasing, so the child actually gets to run and attempt
         // (and block on) the contended Obtain before the parent

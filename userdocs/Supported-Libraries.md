@@ -307,12 +307,37 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   including host `SIGINT`/`SIGTERM` delivered to the guest as
   `SIGBREAKF_CTRL_C` (to the main task, even while a `CreateNewProc`
   task is the one running). Real cooperative multi-tasking once
-  `dos.library`'s `CreateNewProc` has started a second task: `Wait`
+  `dos.library`'s `CreateNewProc` or `exec.library`'s `AddTask` has
+  started a second task: `Wait`
   genuinely blocks and switches to another runnable task instead of
   always failing loudly, `Signal` wakes a blocked task, and `Permit`
   (after `Forbid`+`SysFlags |= SFB_SAR`)/same-priority `SetTaskPri`
-  voluntarily yield — no preemption, a switch only ever happens at one
-  of those explicit points. The outgoing task's `tc_Switch` and the
+  voluntarily yield. A task that spins without calling the system is
+  also stopped, as real exec's timer interrupt would stop it, when a
+  pending timer request or `Delay` comes due — the task it wakes takes
+  the CPU at once if it outranks the running one — and when its
+  quantum (exec's 4 ticks, 80 ms) ends while a task of equal or higher
+  priority is ready, so equal-priority tasks are time-sliced
+  round-robin. `Forbid`/`Disable` hold a preemption back until the
+  outermost `Permit`/`Enable`, as on real exec. The slice is coarse: it
+  is checked between batches of instructions, never inside a library
+  call, and nothing is preempted while only one task exists. `AddTask`/`RemTask` follow the NDK
+  autodocs: a `struct Task` the program built itself — amiga.lib's
+  `CreateTask`, the way devsoak and DiskSpeed start their helper tasks
+  — is really scheduled, with `finalPC` (or, for a NULL one, exec's
+  default finaliser, which is `RemTask(NULL)`) as the outermost return
+  address at `tc_SPReg`, and runs at once when its priority outranks
+  its creator's. `RemTask(NULL)` ends the calling task and frees the
+  `MemList`s on its `tc_MemEntry` (the TCB and stack `CreateTask`
+  allocated); `RemTask(task)` removes another task, waiting or not,
+  and frees its `tc_MemEntry` too. The main program's own task cannot
+  be removed, a `CreateNewProc` process ends through DOS rather than
+  `RemTask(NULL)`, and a task still alive when the program exits ends
+  with it, as a `CreateNewProc` child does. Before this, `AddTask`
+  returned success without scheduling anything, so DiskSpeed's
+  CPU-availability task counted nothing and it reported "No CPU Speed
+  Rating"; the task now counts while the main task's `Delay` runs and
+  a rating is reported. The outgoing task's `tc_Switch` and the
   incoming task's `tc_Launch` (`tc_Flags`' `TF_SWITCH`/`TF_LAUNCH`) are
   called on every switch, as real guest subroutines, matching real
   `exec.library` — real thread-local storage and newlib's per-task

@@ -683,10 +683,9 @@ impl DosState {
 
     /// `ChangeMode(type, object, newmode)`: attempts to change the
     /// access mode of a lock or filehandle (e.g. shared -> exclusive).
-    /// This runtime models no real concurrency (single process, same
-    /// posture as [`crate::execsem`]'s `InitSemaphore`/`ObtainSemaphore`
-    /// family and [`crate::exectask`]'s unscheduled-task `AddTask`
-    /// stub) -- there's no real shared/exclusive enforcement for a
+    /// This runtime models no real concurrency between processes
+    /// (cooperative tasks within one run never race on a lock) --
+    /// there's no real shared/exclusive enforcement for a
     /// `ChangeMode` to actually *do* here, same as there's none for
     /// `Lock` to begin with (see the module docs' "Lock model"
     /// section). So this just validates that `object` refers to a

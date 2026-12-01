@@ -129,7 +129,8 @@ const UAELIB_SLOT: u16 = MAX_LIBRARY_SLOTS - 4;
 /// The slot index reserved for the task-exit stub at
 /// [`TASK_EXIT_STUB_ADDR`] (issue #121): like [`CONTINUATION_SLOT`],
 /// one fixed address shared by every `CreateNewProc` child task's
-/// initial stack, bound once via `register_fixed_slot`. Not available
+/// initial stack (and every `AddTask` task's whose `finalPC` is NULL,
+/// issue #461), bound once via `register_fixed_slot`. Not available
 /// to [`LibraryTable::register`].
 const TASK_EXIT_SLOT: u16 = MAX_LIBRARY_SLOTS - 5;
 
@@ -838,6 +839,22 @@ pub(crate) const CACHE_BITS_DEFAULT: u32 = 0xC000_3111;
 /// LVOs starting at `0x02CC`.
 pub const CONTINUATION_STUB_ADDR: u32 = 0x0104;
 
+/// The time slice an equal-or-higher-priority ready task waits for the
+/// running one to finish before taking the CPU (issue #461, see
+/// [`Runtime::quantum_end`]): real exec's `ExecBase.Quantum` ("# of
+/// ticks per time slice", `<exec/execbase.h>`) defaults to 4 ticks of
+/// the 50 Hz VBlank, 80 ms (AROS `rom/exec/prepareexecbase.c` sets the
+/// same 4). Checked once per [`crate::backend`] check batch, so the
+/// slice can run a little long, never short.
+pub(crate) const QUANTUM: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// How often a run with more than one task looks at the host break flag
+/// while the guest runs without trapping (see [`Runtime::quantum_end`]'s
+/// neighbour in the run loop): the folding itself happens at traps, as
+/// always, and this only covers a task spinning while the main task
+/// waits for the break.
+const HOST_BREAK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Guest address of the task-exit stub (issue #121) -- see
 /// [`crate::taskswitch`]'s module doc and [`crate::exectask::
 /// create_task`]'s doc. Sits in the same unused headroom immediately
@@ -846,7 +863,10 @@ pub const CONTINUATION_STUB_ADDR: u32 = 0x0104;
 /// task's initial stack has this pushed as its return address, so a
 /// child that falls off the end of its `NP_Entry` without calling
 /// anything terminal itself traps here instead of resuming into
-/// whatever garbage happens to sit below its stack.
+/// whatever garbage happens to sit below its stack. An `AddTask` task
+/// whose `finalPC` is NULL gets it too (issue #461): there it is exec's
+/// "general finalizer", `RemTask(NULL)`, and the handler tells the two
+/// kinds of task apart.
 pub const TASK_EXIT_STUB_ADDR: u32 = 0x0106;
 
 // None of the runtime's own cells may sit in the exception vector table: a
@@ -2049,6 +2069,16 @@ impl<C: Cpu> ContinuationStack<C> {
         Some((skip_epilogue, continuation))
     }
 
+    /// Drops every pending continuation `task` pushed: the task has ended
+    /// or been `RemTask`ed inside a trampolined call, so nothing will
+    /// return through the stub for it. Left behind, an entry would be
+    /// popped by the next task given the same address -- amiga.lib's
+    /// `CreateTask` very likely reuses the freed TCB -- and its closure
+    /// would run against that task (issue #461).
+    pub(crate) fn drop_owned_by(&mut self, task: u32) {
+        self.pending.retain(|(_, owner, _)| *owner != task);
+    }
+
     /// Sets the task that continuations pushed from now on belong to --
     /// see [`Self::owner`]'s doc.
     pub fn set_owner(&mut self, task: u32) {
@@ -2761,6 +2791,22 @@ pub struct Runtime<C: Cpu> {
     /// Host-side `timer.device` state -- see [`HandlerContext::
     /// timers`]'s doc.
     timers: exectask::PendingTimers,
+    /// When the running task's time slice ends (issue #461): armed while
+    /// another task of equal or higher priority is `Ready`
+    /// ([`TaskScheduler::has_ready_rival`]), cleared at every committed
+    /// switch, and one of the two deadlines [`Cpu::set_preempt_deadline`]
+    /// is given (the other is the earliest pending timer). Counted from
+    /// when the rival appeared, not from the last library call, so a
+    /// task that keeps calling the system still gets sliced -- see
+    /// [`QUANTUM`].
+    quantum_end: Option<Instant>,
+    /// When [`Self::run`] next stops a task that runs without trapping
+    /// to look for a host break ([`HOST_BREAK_POLL`]), while there is
+    /// more than one task. Kept here and re-armed only once it has
+    /// passed, so the deadline [`Cpu::set_preempt_deadline`] is given
+    /// stays the same from one library call to the next: a changed one
+    /// costs the backend a deadline check at its next batch.
+    host_break_poll: Option<Instant>,
     /// Opt-in (see [`Self::enable_host_break_folding`]) for whether
     /// [`Self::run`]'s dispatch loop calls
     /// [`exectask::fold_pending_host_break`] on every trap. Defaults to
@@ -3681,6 +3727,8 @@ impl<C: Cpu + 'static> Runtime<C> {
             bsdsocket: BsdSocketState::new(),
             intuition: crate::intuition::IntuitionState::new(),
             timers: exectask::PendingTimers::new(),
+            quantum_end: None,
+            host_break_poll: None,
             host_break_folding: false,
             stack_report_enabled: false,
             stopped_at_breakpoint: None,
@@ -3701,6 +3749,13 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// docs.
     pub fn current_task(&self) -> u32 {
         self.task
+    }
+
+    /// The cooperative scheduler's view of every task but the running one
+    /// -- for tests that check what `AddTask`/`RemTask` left behind.
+    #[cfg(test)]
+    pub(crate) fn tasks(&self) -> &TaskScheduler {
+        &self.tasks
     }
 
     /// Installs (or replaces) the [`Vfs`] used by `dos.library` path-based
@@ -4815,6 +4870,8 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// returned `true`) without actually recording one to apply -- a
     /// `TaskScheduler` bug, not a reachable runtime condition.
     fn apply_pending_task_switch(&mut self) {
+        // A new task gets a fresh quantum.
+        self.quantum_end = None;
         let pending = self
             .tasks
             .take_pending_restore()
@@ -5029,7 +5086,48 @@ impl<C: Cpu + 'static> Runtime<C> {
             // uses it, however a switch got here.
             self.task = self.tasks.current();
             let stop = match &mut debug {
-                None => self.cpu.run(&mut self.mem),
+                None => {
+                    // Issue #461: the earliest pending timer request or
+                    // `Delay` deadline is the one event that can make a
+                    // task ready while another spins without calling
+                    // the system, and a ready task of equal or higher
+                    // priority gets the CPU when the running task's
+                    // quantum ends; stop at whichever comes first and
+                    // look (see `StopReason::Preempted`'s arm below).
+                    // Not under the debugger, whose single steps are
+                    // its own.
+                    let mut deadline = self.timers.earliest_deadline();
+                    if self.tasks.has_ready_rival(&self.mem) {
+                        let end = *self
+                            .quantum_end
+                            .get_or_insert_with(|| Instant::now() + QUANTUM);
+                        deadline = Some(deadline.map_or(end, |d| d.min(end)));
+                    } else {
+                        self.quantum_end = None;
+                    }
+                    // A host break (SIGINT) is folded at traps; a task
+                    // that spins while the main task waits for it never
+                    // traps, so poll the flag too while there is more
+                    // than one task.
+                    if self.host_break_folding && self.tasks.has_others() {
+                        let now = Instant::now();
+                        let poll = *self
+                            .host_break_poll
+                            .get_or_insert_with(|| now + HOST_BREAK_POLL);
+                        let poll = if poll <= now {
+                            let next = now + HOST_BREAK_POLL;
+                            self.host_break_poll = Some(next);
+                            next
+                        } else {
+                            poll
+                        };
+                        deadline = Some(deadline.map_or(poll, |d| d.min(poll)));
+                    } else {
+                        self.host_break_poll = None;
+                    }
+                    self.cpu.set_preempt_deadline(deadline);
+                    self.cpu.run(&mut self.mem)
+                }
                 Some(limits) => {
                     // The trap handling below ends by setting the program
                     // counter (a library call's return, a task switch, an
@@ -5061,6 +5159,12 @@ impl<C: Cpu + 'static> Runtime<C> {
                         (true, WatchStart::AfterTrap) => limits.budget.min(1),
                         (true, _) => 0,
                     };
+                    // No preemption under the debugger: `run_watched` goes
+                    // through the same batch loop, so a deadline armed by
+                    // an earlier undebugged run (`--gdbserver-nowait`
+                    // attaching mid-run) would otherwise stop every step
+                    // before its first instruction once it had passed.
+                    self.cpu.set_preempt_deadline(None);
                     let mut left = granted;
                     let stop =
                         self.cpu
@@ -5124,6 +5228,43 @@ impl<C: Cpu + 'static> Runtime<C> {
                             .to_string(),
                         pc,
                     });
+                }
+                StopReason::Preempted => {
+                    // A timer came due or the quantum ended while the
+                    // guest ran: complete what is due, and if a ready
+                    // task outranks or ties the running one, it takes
+                    // the CPU here -- real exec would have switched
+                    // from the timer interrupt (a higher priority) or
+                    // at the end of the quantum (an equal one). Real
+                    // exec's interrupt scheduler only switches out of
+                    // user mode; the S bit says nothing here, since
+                    // every task runs in the core's reset (supervisor)
+                    // state (see `spawn_process`'s note on `sr`), so a
+                    // `Supervisor()` routine or guest exception handler
+                    // that spins past a deadline is switched out like
+                    // any other code -- its frame is on the one stack
+                    // the task has, which the switch saves whole. A
+                    // software interrupt the completion queued (a
+                    // `PA_SOFTINT` reply port) runs at the next library
+                    // call, as one queued by any other host-side
+                    // completion does.
+                    self.timers.fire_due(&mut self.mem, &mut self.tasks);
+                    if self.host_break_folding {
+                        exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
+                    }
+                    let quantum_over = self.quantum_end.is_some_and(|end| Instant::now() >= end);
+                    if quantum_over {
+                        self.quantum_end = None;
+                    }
+                    if self.tasks.preempt_if_ready_outranks_or_ties(
+                        &self.cpu,
+                        &self.mem,
+                        quantum_over,
+                    ) {
+                        self.apply_pending_task_switch();
+                    }
+                    handled_trap = false;
+                    continue;
                 }
                 StopReason::LimitReached(kind) => {
                     return Err(RuntimeError::LimitReached {
@@ -5341,6 +5482,18 @@ impl<C: Cpu + 'static> Runtime<C> {
                     if let Some(new_pri) = self.tasks.take_reschedule_request() {
                         self.tasks
                             .reschedule_if_outranked(&self.cpu, &self.mem, new_pri);
+                        if self.tasks.has_pending_switch() {
+                            self.apply_pending_task_switch();
+                        }
+                    }
+
+                    // Issue #461: a timer-deadline preemption that found
+                    // the task inside `Forbid()`/`Disable()` happens at
+                    // the outermost `Permit()`/`Enable()` instead, as
+                    // real exec's deferred `Schedule()` does.
+                    if let Some(allow_tie) = self.tasks.take_deferred_preempt() {
+                        self.tasks
+                            .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, allow_tie);
                         if self.tasks.has_pending_switch() {
                             self.apply_pending_task_switch();
                         }
@@ -5677,6 +5830,28 @@ mod tests {
         let stop = rt.run_debug(&mut out, None, &mut limits);
 
         assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: after_call }));
+    }
+
+    /// Test: a preemption deadline left armed by an undebugged run (as
+    /// when `--gdbserver-nowait` attaches mid-run) doesn't reach the
+    /// debugger: once past, it used to stop every `run_watched` before
+    /// its first instruction, and the step never ran. Run on a thread so
+    /// that regression fails the test instead of hanging it.
+    #[test]
+    fn run_debug_ignores_a_preemption_deadline_left_by_an_undebugged_run() {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut rt = runtime_with_a_library_call();
+            rt.cpu_mut().set_preempt_deadline(Some(Instant::now()));
+            let mut out = Vec::new();
+            let stop = rt.run_debug(&mut out, None, &mut limits(&[], 1));
+            let _ = done.send((stop, rt.cpu().pc()));
+        });
+        let (stop, pc) = result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the step should not spin on the stale deadline");
+        assert_eq!(stop, Ok(DebugStop::BudgetExhausted));
+        assert_eq!(pc, TRAP_TABLE_END + 6, "one instruction ran");
     }
 
     /// Test: a budget of 0 runs nothing, and says so.
@@ -8540,5 +8715,29 @@ mod tests {
         assert!(skip, "B's was pushed by trampoline_now()");
         assert!(stack.pop_for(a).is_none());
         assert!(stack.pop_for(b).is_none());
+    }
+
+    /// Test: dropping a removed task's continuations leaves nothing for a
+    /// later task at the same address to pop, and keeps other tasks'
+    /// entries (issue #461).
+    #[test]
+    fn dropping_a_removed_tasks_continuations_keeps_the_others() {
+        let mut cpu = M68kCpu::new();
+        let mut mem = FlatMemory::new(0x1_0000);
+        cpu.set_address_register(AddressRegister(7), 0x8000);
+        let mut stack: ContinuationStack<M68kCpu> = ContinuationStack::new();
+        let (removed, other) = (0x1000u32, 0x2000u32);
+
+        stack.set_owner(removed);
+        stack.trampoline(&mut cpu, &mut mem, 0x100, |_| Ok(()));
+        stack.set_owner(other);
+        stack.trampoline(&mut cpu, &mut mem, 0x200, |_| Ok(()));
+        stack.set_owner(removed);
+        stack.trampoline(&mut cpu, &mut mem, 0x300, |_| Ok(()));
+
+        stack.drop_owned_by(removed);
+
+        assert!(stack.pop_for(removed).is_none());
+        assert!(stack.pop_for(other).is_some());
     }
 }

@@ -1455,3 +1455,26 @@ built with m68k-amigaos-gcc 16.2 by `fixtures/build_gdbdemo.sh` (`-g -O0
 names `gdbdemo.c` without a path). Used by
 `crates/volamos/tests/gdbserver_gdb_e2e.rs`, which needs an
 `m68k-amigaos-gdb` and is ignored by default for that.
+
+## issue #461 fixture: `addtask`
+
+Source: `addtask.s` (vasm only, no `gen_*.py`). amiga.lib's
+`CreateTask()` spelled out in assembly -- `AllocEntry` of a `MemList`
+holding the `struct Task` and the stack, `tc_SPReg`/`tc_SPLower`/
+`tc_SPUpper` set up, `NewList(&tc_MemEntry)` + `AddHead` of the
+`MemList`, then `AddTask(task, entry, NULL)` -- used twice: a child that
+increments a counter, `Signal`s the main task and returns into exec's
+default finaliser, and a child that does the same and then parks in
+`Wait(0)` until the main task `RemTask`s it. The main task `Wait`s for
+each handshake, as devsoak's `workers_start()` does for its
+`CreateTask()` workers, and checks the counter after each. Prints
+`addtask ok` and exits 0; any failing step prints `ERR` and exits 1-4
+(no signal, no task, counter wrong after the first child, counter wrong
+after the second). `crates/volamos/tests/addtask_e2e.rs` runs it plain
+and under `--sanitize`.
+
+### Regenerating
+
+```sh
+vasmm68k_mot -Fhunkexe -nosym -o fixtures/addtask fixtures/addtask.s
+```

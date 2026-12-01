@@ -2,19 +2,26 @@
 //! host `SIGINT`/`SIGTERM` -> `SIGBREAKF_CTRL_C` delivery (Phase 3 stage
 //! 5).
 //!
-//! # A fake "current task"
+//! # The "current task"
 //!
-//! `volamos` is single-threaded and single-tasking: there is exactly one
-//! guest "task" ever running, and it never actually blocks or context
-//! switches. Per `docs/plan.md`'s Phase 3 scope
-//! ("`FindTask(NULL)`, `SetSignal`, `Wait`, `SetExcept` minimally"),
-//! [`create_current_task`] allocates one real, guest-visible `struct
-//! Task` (`<exec/tasks.h>`, `sizeof(struct Task)` = 92 bytes) on the
+//! `volamos` is single-threaded, and was single-tasking until issue
+//! #121's cooperative scheduler ([`crate::taskswitch`]). Per
+//! `docs/plan.md`'s Phase 3 scope ("`FindTask(NULL)`, `SetSignal`,
+//! `Wait`, `SetExcept` minimally"), [`create_current_task`] allocates
+//! one real, guest-visible `struct Task` (`<exec/tasks.h>`,
+//! `sizeof(struct Task)` = 92 bytes, inside a `struct Process`) on the
 //! guest heap at [`crate::dispatch::Runtime::new`] time, and every
-//! handler in this module reads/writes it directly. Its address is
-//! threaded through [`crate::dispatch::HandlerContext::current_task`]
-//! (alongside `heap`/`registry`/`dos`, the same pattern every other
-//! per-run host state already uses).
+//! handler in this module reads/writes the *running* task's struct
+//! directly. Its address is threaded through
+//! [`crate::dispatch::HandlerContext::current_task`] (alongside
+//! `heap`/`registry`/`dos`, the same pattern every other per-run host
+//! state already uses), and changes when the scheduler switches tasks.
+//! Further tasks come from `dos.library`'s `CreateNewProc`
+//! ([`spawn_process`], a `struct Process` this module builds) and from
+//! `exec.library`'s `AddTask` ([`add_task_handler`], a plain `struct
+//! Task` the guest built -- amiga.lib's `CreateTask`, issue #461); the
+//! only way out is the task-exit stub, `RemTask`, or the program's own
+//! exit, which abandons whatever tasks are still alive.
 //!
 //! ## State authority: guest memory is the single source of truth
 //!
@@ -38,7 +45,8 @@
 //! struct Task {
 //!     struct Node tc_Node;        +0   (14 bytes; only ln_Type/ln_Name set)
 //!     UBYTE  tc_Flags;            +14  (never written; stays 0)
-//!     UBYTE  tc_State;            +15  (never written; stays 0)
+//!     UBYTE  tc_State;            +15  TS_READY written by AddTask;
+//!                                       otherwise never written
 //!     BYTE   tc_IDNestCnt;        +16  (never written; stays 0)
 //!     BYTE   tc_TDNestCnt;        +17  (never written; stays 0)
 //!     ULONG  tc_SigAlloc;         +18  MAINTAINED (AllocSignal/FreeSignal)
@@ -53,23 +61,26 @@
 //!     APTR   tc_ExceptCode;       +42  (never written; stays 0)
 //!     APTR   tc_TrapData;         +46  (never written; stays 0)
 //!     APTR   tc_TrapCode;         +50  (never written; stays 0)
-//!     APTR   tc_SPReg;            +54  (never written; stays 0 -- only
-//!                                       meaningful across a real
-//!                                       context switch, which this
-//!                                       single-tasking runtime never
-//!                                       performs)
+//!     APTR   tc_SPReg;            +54  READ by AddTask (where the new
+//!                                       task's initial stack starts);
+//!                                       never written -- suspended
+//!                                       tasks' registers live host-side
+//!                                       in crate::taskswitch, not here
 //!     APTR   tc_SPLower;          +58  MAINTAINED (Phase 3 stage 6: set
 //!                                       at task creation to the run's
 //!                                       stack region, updated by
 //!                                       StackSwap)
 //!     ULONG  tc_SPUpper;          +62  MAINTAINED (ditto)
-//!     ...                          92  (sizeof(struct Task); everything
-//!                                       past tc_SPUpper -- tc_Trap,
-//!                                       tc_Switch/Launch/Suspend/Resume
-//!                                       hooks, tc_UserData -- is zeroed
-//!                                       once at creation and never
-//!                                       touched again; nothing in this
-//!                                       runtime reads it)
+//!     APTR   tc_Switch;           +66  READ at every switch (TF_SWITCH)
+//!     APTR   tc_Launch;           +70  READ at every switch (TF_LAUNCH)
+//!     struct List tc_MemEntry;    +74  NewList'ed by AddTask if zeroed;
+//!                                       walked and FreeEntry'd by
+//!                                       RemTask
+//!     APTR   tc_UserData;         +88  (never touched)
+//!     ...                          92  (sizeof(struct Task); tc_Trap and
+//!                                       the Suspend/Resume hooks in
+//!                                       between are zeroed once at
+//!                                       creation and never read)
 //! };
 //! ```
 //!
@@ -295,6 +306,13 @@ pub const TC_SIGRECVD: u32 = 26;
 /// `tc_SigExcept`: `ULONG`, offset 30. Maintained by
 /// [`set_except_handler`]; never actually delivered -- see module docs.
 pub const TC_SIGEXCEPT: u32 = 30;
+/// `tc_SPReg`: `APTR`, offset 54 -- the task's saved stack pointer. Only
+/// read by this module, by [`add_task_handler`]: `AddTask` builds the new
+/// task's initial stack "starting at the SPREG location specified in the
+/// task control block (not from SPUPPER)" (NDK 3.2 `exec.doc`). Never
+/// written back on a switch -- the scheduler keeps every suspended
+/// task's registers host-side ([`crate::taskswitch`]).
+pub const TC_SPREG: u32 = 54;
 /// `tc_SPLower`: `APTR`, offset 58 -- verified against `<exec/tasks.h>`,
 /// see the module docs' "`struct Task` fields this module maintains"
 /// section. The current task's stack region's lowest valid address.
@@ -316,6 +334,18 @@ pub const TC_SWITCH_OFFSET: u32 = 66;
 /// Called on the task *getting* the CPU at a switch, if [`TF_LAUNCH`]
 /// is set. Same read-only treatment as `tc_Switch`.
 pub const TC_LAUNCH_OFFSET: u32 = 70;
+
+/// `tc_MemEntry`: `struct List`, offset 74 (`tc_Launch` 70 + 4), 14 bytes,
+/// then `tc_UserData` at 88 and `sizeof(struct Task)` = 92. "Allocated
+/// memory. Freed by RemTask()" (`<exec/tasks.h>`): amiga.lib's
+/// `CreateTask` hangs the `AllocEntry` result holding the TCB and stack
+/// here, and [`rem_task_handler`] `FreeEntry`s every list on it.
+pub const TC_MEMENTRY: u32 = 74;
+
+/// `tc_State` value `TS_READY` (`<exec/tasks.h>`): on a ready queue,
+/// not running. The one state this module writes, at `AddTask` -- see
+/// [`add_task_handler`].
+pub const TS_READY: u8 = 3;
 
 /// `TF_SWITCH` (bit 6, `0x40`) in `tc_Flags`, per `<exec/tasks.h>`:
 /// "call `tc_Switch` when this task loses the CPU." Real thread-local
@@ -831,8 +861,8 @@ pub fn put_back_host_break() {
 /// main task in `Wait(done | SIGBREAKF_CTRL_C)` was never interrupted
 /// (issue #359). See the module docs' "Host `SIGINT`/`SIGTERM`" section
 /// for when this is called and its polling-granularity limitation (the
-/// woken main task still only runs at the next switch point -- there is
-/// no preemption).
+/// woken main task still only runs at the next switch point, or when
+/// the running task's quantum ends, see `crate::taskswitch`).
 pub fn fold_pending_host_break<M: AddressSpace>(mem: &mut M, tasks: &mut TaskScheduler) {
     // `Ctrl+D`/`E`/`F` typed in raw mode (issue #315) travel with the
     // `SIGINT`: the same console, the same task, the same delivery points.
@@ -1490,6 +1520,22 @@ pub(crate) fn task_exit_stub_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
     let task = ctx.current_task;
+    // An `AddTask` task whose `finalPC` was NULL (issue #461): the stub
+    // is exec's "general finalizer", which is `RemTask(NULL)` -- there
+    // is no `struct Process` here to read a CLI or exit hook out of.
+    if ctx.tasks.is_added_task(task) {
+        if ctx.tasks.switch_hook_in_flight() {
+            return Err(DispatchError::HandlerFailed {
+                library: "exec.library".to_string(),
+                lvo: -288,
+                handler_name: "RemTask".to_string(),
+                message: "a tc_Switch/tc_Launch hook returned into exec's task finaliser: the \
+                          hook's own stack frame is gone"
+                    .to_string(),
+            });
+        }
+        return rem_current_added_task(ctx);
+    }
     // The program's own `rts` left its return code in D0. A process
     // that has a CLI reports it there, which is where a command's
     // return code lives (`cli_ReturnCode`).
@@ -1525,21 +1571,58 @@ pub(crate) fn task_exit_stub_handler<C: Cpu + 'static>(
 /// switch away from the freed task then skips the hook
 /// ([`crate::taskswitch::TaskScheduler::is_exiting`]). Before issue #359
 /// the hook ran after the free, on freed memory.
-fn finish_task_exit<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn finish_task_exit<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    run_switch_hook_then(ctx, release_exited_task)
+}
+
+/// Runs the current task's `tc_Switch` (if `TF_SWITCH` asks for one and
+/// no hook is already in flight) through the trampoline, then `then`;
+/// or just `then`. Shared by the two ways a task ends for good --
+/// [`finish_task_exit`] for a process, [`rem_current_added_task`] for an
+/// `AddTask` task -- both of which must run the hook *before* freeing
+/// the task's memory, which `then` does.
+fn run_switch_hook_then<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    then: fn(&mut HandlerContext<'_, C>) -> Result<(), DispatchError>,
+) -> Result<(), DispatchError> {
     let task = ctx.current_task;
     if ctx.mem.read_u8(task + TC_FLAGS) & TF_SWITCH != 0 && !ctx.tasks.switch_hook_in_flight() {
         let tc_switch = ctx.mem.read_u32(task + TC_SWITCH_OFFSET);
         if tc_switch != 0 {
             ctx.tasks.begin_switch_hook();
             ctx.continuations
-                .trampoline(ctx.cpu, ctx.mem, tc_switch, |ctx| {
+                .trampoline(ctx.cpu, ctx.mem, tc_switch, move |ctx| {
                     ctx.tasks.end_switch_hook();
-                    release_exited_task(ctx)
+                    then(ctx)
                 });
             return Ok(());
         }
     }
-    release_exited_task(ctx)
+    then(ctx)
+}
+
+/// The current task is gone (its memory already freed): hands the CPU
+/// to the next ready task. With nothing ready, a pending timer request
+/// is fired early -- a task that ends while the only other one waits on
+/// a timer (a joined thread whose joiner then does a timed condition
+/// wait) is not a deadlock; with none pending either, every remaining
+/// task is blocked for good and the run fails loudly
+/// ([`DispatchError::TaskDeadlock`]) rather than hanging. Host
+/// continuations the task still had pending are dropped first: it ended
+/// inside a trampolined call, so nothing will return through the stub
+/// for them ([`crate::dispatch::ContinuationStack::drop_owned_by`]).
+fn leave_ended_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    ctx.continuations.drop_owned_by(ctx.current_task);
+    loop {
+        if ctx.tasks.terminate_current(ctx.mem).is_ok() {
+            return Ok(());
+        }
+        if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
+            return Err(DispatchError::TaskDeadlock);
+        }
+    }
 }
 
 /// Closes the exiting task's handles, frees what the process owned and
@@ -1635,14 +1718,7 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         .free(task)
         .unwrap_or_else(|e| panic!("exiting task's own struct Process: {e}"));
 
-    loop {
-        if ctx.tasks.terminate_current(ctx.mem).is_ok() {
-            return Ok(());
-        }
-        if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
-            return Err(DispatchError::TaskDeadlock);
-        }
-    }
+    leave_ended_task(ctx)
 }
 
 /// `FindTask` (LVO -294): `A1` = task name, or `NULL` for the current
@@ -2014,43 +2090,322 @@ fn check_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
 }
 
 /// `exec.library`'s `AddTask` (LVO -282): `A1` = `struct Task*`, `A2` =
-/// initial PC, `A3` = final PC. Pretends to succeed: `D0` = the task
-/// pointer (the V36+ success return), but the task is **never
-/// scheduled** -- this runtime is single-tasking by design (see the
-/// module docs), so the new task's code never runs. That's the honest
-/// least-wrong answer for the observed real-world use (the `DiskSpeed`
-/// benchmark's CPU-availability counter task: a background task that
-/// increments a shared counter while the main task does disk I/O -- an
-/// unscheduled task simply reads as 0% CPU available, a cosmetic
-/// wrong-number, not a hang or crash). A guest that genuinely *blocks*
-/// on its new task doing something will hit `Wait`'s existing
-/// fail-loudly path rather than deadlock silently.
+/// initial PC, `A3` = final PC; `D0` = the task (the V36+ success
+/// return). Semantics per the NDK 3.2 `exec.doc` autodoc:
+///
+/// - The initial stack is built "starting at the SPREG location
+///   specified in the task control block (not from SPUPPER)", so static
+///   data the creator put above `tc_SPReg` survives; `finalPC` "is
+///   placed on the stack as if it were the outermost return address"
+///   -- the task's `A7` starts at `tc_SPReg - 4`, pointing at it. A NULL
+///   `finalPC` means "the system will use a general finalizer", which
+///   is `RemTask(NULL)`: here [`crate::dispatch::TASK_EXIT_STUB_ADDR`],
+///   whose handler tells an added task from a process (see
+///   [`task_exit_stub_handler`]). amiga.lib's `CreateTask` always passes
+///   NULL (libnix's `CreateTask.c`, the NDK's reimplementation).
+/// - "A task's initial registers are set to zero (except the PC)" --
+///   and `A7`. `SR` is the caller's, and the FPU is reset, for the same
+///   reasons [`spawn_process`] gives.
+/// - "A reschedule will be run; the task with the highest priority in
+///   the system will start to execute (this may or may not be the new
+///   task)": the new task is made ready and, if its `ln_Pri` outranks
+///   the caller's, the caller yields to it once this call's own
+///   epilogue has run -- the same deferred reschedule `SetTaskPri` uses
+///   ([`TaskScheduler::request_reschedule_if_outranked`], which real exec
+///   also holds back inside a `Forbid()`). An equal or lower priority
+///   leaves the caller running, as on real exec, so a creator that then
+///   `Wait`s for the task's handshake switches to it there.
+/// - `tc_MemEntry`: "If no initialization has been done, a NewList will
+///   need to be performed" -- a zeroed list header (the autodoc's "all
+///   unset fields must be zero") is initialised here so `RemTask` can
+///   always walk it. `CreateTask` has already `NewList`ed it and added
+///   its `AllocEntry` result.
+/// - `ln_Type` becomes `NT_TASK`, `tc_SigAlloc` starts as the 16
+///   system-reserved signals (`SysBase->TaskSigAlloc`,
+///   [`SIG_SYSTEM_RESERVED`]) and
+///   `tc_IDNestCnt`/`tc_TDNestCnt` as -1, as real `AddTask` sets them
+///   (AROS `rom/exec/addtask.c`) -- a `CreateTask` TCB is `MEMF_CLEAR`
+///   and would otherwise hand `AllocSignal(-1)` the break signals.
+/// - `tc_State` becomes `TS_READY`. It is not updated at later switches
+///   (this runtime keeps task state host-side, see
+///   [`crate::taskswitch`]), and the task is not linked onto
+///   `ExecBase->TaskReady`, which stays an empty list like every other
+///   task's (`CreateNewProc`'s included).
+///
+/// The stack bounds come from `tc_SPLower`/`tc_SPUpper`, which also
+/// retarget the sanitizer's tracked stack region at every switch into
+/// the task, exactly as for a `CreateNewProc` child. A TCB with no
+/// usable stack (`tc_SPReg` of 0, or outside `tc_SPLower..=tc_SPUpper`,
+/// or `tc_SPLower >= tc_SPUpper`) or a NULL initial PC is refused loudly
+/// rather than scheduled to crash later, same posture as `StackSwap`'s
+/// struct validation: real exec would run it and guru.
+///
+/// Before issue #461 this returned success without scheduling anything
+/// (the runtime was single-tasking), which `DiskSpeed`'s CPU-availability
+/// counter task tolerated by reading as 0% CPU available. Its task now
+/// runs whenever the main task blocks, yields or is time-sliced, and
+/// the main task gets the CPU back when its `Delay` comes due (within a
+/// quantum, see `crate::taskswitch`), so that figure changes:
+/// `DiskSpeed` reports a real CPU Speed Rating.
+///
+/// A task still alive when the main program exits is simply abandoned
+/// with the run, as a `CreateNewProc` child is: the whole guest ends with
+/// the program, there is no system for the task to keep running in.
 fn add_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let task = ctx.cpu.address_register(AddressRegister(1));
+    let initial_pc = ctx.cpu.address_register(AddressRegister(2));
+    let final_pc = ctx.cpu.address_register(AddressRegister(3));
+    let fail = |message: String| DispatchError::HandlerFailed {
+        library: "exec.library".to_string(),
+        lvo: -282,
+        handler_name: "AddTask".to_string(),
+        message,
+    };
+
+    if task == 0 || initial_pc == 0 {
+        return Err(fail(format!(
+            "AddTask({task:#010x}, initialPC {initial_pc:#010x}): NULL task or initial PC"
+        )));
+    }
+    if task == ctx.current_task || ctx.tasks.is_known(task) {
+        return Err(fail(format!(
+            "AddTask({task:#010x}): this task is already in the system"
+        )));
+    }
+    let sp_reg = ctx.mem.read_u32(task + TC_SPREG);
+    let sp_lower = ctx.mem.read_u32(task + TC_SPLOWER);
+    let sp_upper = ctx.mem.read_u32(task + TC_SPUPPER);
+    // An odd stack pointer is an address error at the task's first push
+    // on a 68000 or 68010, far from this call, and never intended on a
+    // later CPU either.
+    if sp_lower >= sp_upper
+        || sp_reg & 1 != 0
+        || sp_reg < sp_lower.wrapping_add(4)
+        || sp_reg > sp_upper
+        || !ctx.mem.is_mapped(sp_lower, sp_upper - sp_lower)
+    {
+        return Err(fail(format!(
+            "AddTask({task:#010x}): no usable stack -- tc_SPReg {sp_reg:#010x}, tc_SPLower \
+             {sp_lower:#010x}, tc_SPUpper {sp_upper:#010x}; the TCB's stack fields must be \
+             set up, inside guest memory, before AddTask (amiga.lib's CreateTask does this)"
+        )));
+    }
+
+    if ctx
+        .mem
+        .read_u32(task + TC_MEMENTRY + crate::execlist::LH_HEAD)
+        == 0
+    {
+        crate::execlist::init_list_header(ctx.mem, task + TC_MEMENTRY);
+    }
+
+    // The outermost return address, at tc_SPReg: finalPC, or exec's
+    // general finaliser.
+    let sp = sp_reg - 4;
+    let final_pc = if final_pc == 0 {
+        crate::dispatch::TASK_EXIT_STUB_ADDR
+    } else {
+        final_pc
+    };
+    ctx.mem.write_u32(sp, final_pc);
+    ctx.mem.write_u8(task + LN_TYPE, NT_TASK);
+    ctx.mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
+    ctx.mem.write_u8(task + TC_IDNESTCNT, 0xFF);
+    ctx.mem.write_u8(task + TC_TDNESTCNT, 0xFF);
+    ctx.mem.write_u8(task + TC_STATE, TS_READY);
+
+    let mut a = [0u32; 8];
+    a[7] = sp;
+    let snapshot = crate::cpu::RegisterSnapshot {
+        d: [0; 8],
+        a,
+        pc: initial_pc,
+        sr: ctx.cpu.sr(),
+        fpu: Some(crate::cpu::FpuState::default()),
+    };
+    ctx.tasks.spawn_ready(task, snapshot, sp_lower, sp_upper);
+    ctx.tasks.mark_added_task(task);
+
+    let own_pri = ctx.mem.read_u8(ctx.current_task + crate::execlist::LN_PRI) as i8;
+    ctx.tasks.request_reschedule_if_outranked(own_pri);
+
     ctx.cpu.set_data_register(DataRegister(0), task);
     Ok(())
 }
 
-/// `exec.library`'s `RemTask` (LVO -288): `A1` = `struct Task*` (or
-/// `NULL` for self). Removing a task [`add_task_handler`] never
-/// scheduled is a no-op. `NULL`/self-removal would mean the *main*
-/// program removing itself -- a real exit path this runtime doesn't
-/// model through `RemTask`; fail loudly rather than pretend the
-/// program is gone while continuing to run it.
-fn rem_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let task = ctx.cpu.address_register(AddressRegister(1));
-    if task == 0 || task == ctx.current_task {
-        return Err(DispatchError::HandlerFailed {
+/// `exec.library`'s `RemTask` (LVO -288): `A1` = `struct Task*`, or
+/// `NULL` for the calling task. Per the NDK 3.2 `exec.doc` autodoc:
+/// "removes a task from the system ... RemTask will automagically free
+/// any memory lists attached to the task's tc_MemEntry list. ... A zero
+/// value indicates self removal, and will cause the next ready task to
+/// begin execution."
+///
+/// - **Self-removal by an `AddTask` task** (the normal case: amiga.lib's
+///   `CreateTask` finaliser, or an explicit `RemTask(NULL)`) -- see
+///   [`rem_current_added_task`].
+/// - **Another task** that `AddTask` or `CreateNewProc` started: it is
+///   dropped from the scheduler whatever its state (ready, or blocked in
+///   `Wait`/`ObtainSemaphore`/`Delay`/a pipe), its pending timer
+///   requests are abandoned, its parked DOS state is dropped, and its
+///   `tc_MemEntry` lists are freed. Its request on a semaphore's
+///   `ss_WaitQueue` is unlinked and freed if it was blocked there, and a
+///   semaphore handed to it while it slept goes to the next waiter. Any
+///   host continuation it had pending (it was inside a trampolined call)
+///   is dropped. Anything else it owned leaks, as on real exec
+///   ("Removing some other task is very dangerous. Generally it is best
+///   to arrange for tasks to call RemTask(0L) on themselves") --
+///   including a `CreateNewProc` child's `struct Process` and stack,
+///   which DOS would have freed had it exited normally.
+/// - **The main program's own task**, from itself or a child, and a
+///   **`CreateNewProc` process removing itself**: refused loudly. The CLI
+///   process removing itself would leave the real Shell waiting for a
+///   return code forever, and a process ends through DOS (returning from
+///   its entry, or `Exit`), which runs the exit hook and closes its
+///   handles -- `RemTask` would skip all of that; neither is modelled
+///   rather than half-done.
+/// - **A pointer this runtime never saw** (uninitialised, stale, or a task
+///   already removed): a guest bug, refused loudly like `Signal`'s
+///   unknown-task check.
+fn rem_task_handler<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let mut task = ctx.cpu.address_register(AddressRegister(1));
+    if task == 0 {
+        task = ctx.current_task;
+    }
+    let fail = |message: String| DispatchError::HandlerFailed {
+        library: "exec.library".to_string(),
+        lvo: -288,
+        handler_name: "RemTask".to_string(),
+        message,
+    };
+
+    if task == ctx.current_task {
+        if ctx.tasks.is_added_task(task) {
+            if ctx.tasks.switch_hook_in_flight() {
+                return Err(fail(
+                    "RemTask(NULL) from a tc_Switch/tc_Launch hook: the task is mid-switch and \
+                     cannot leave the scheduler here; remove it from its own code instead"
+                        .to_string(),
+                ));
+            }
+            return rem_current_added_task(ctx);
+        }
+        return Err(fail(if ctx.tasks.is_main(task) {
+            "RemTask(NULL/self): the running program asked to remove its own process -- on a \
+             real machine the Shell would wait for its return code forever; a program ends by \
+             returning from its entry point or calling Exit()"
+                .to_string()
+        } else {
+            "RemTask(NULL/self) from a CreateNewProc process: not modelled -- a process ends \
+             through dos.library (returning from its entry point, or Exit()), which runs its \
+             exit hook and closes its handles; RemTask would skip all of that"
+                .to_string()
+        }));
+    }
+
+    if ctx.tasks.is_main(task) {
+        return Err(fail(format!(
+            "RemTask({task:#010x}): a task asked to remove the main program's own process \
+             -- not modelled; the program ends by returning from its entry point"
+        )));
+    }
+    if !ctx.tasks.is_known(task) {
+        return Err(fail(format!(
+            "RemTask({task:#010x}): unknown task -- not the current task and not a task \
+             AddTask or CreateNewProc started (already removed, or a stale pointer)"
+        )));
+    }
+
+    let mem_lists = mem_entry_lists(ctx.mem, task).map_err(fail)?;
+    if let Some(sem) = ctx.tasks.blocked_on_semaphore(task) {
+        crate::execsem::remove_waiter(ctx.mem, ctx.heap, sem, task);
+    }
+    // A semaphore `ReleaseSemaphore` handed to this task while it slept,
+    // which it never woke to collect, goes to the next waiter (or free)
+    // -- otherwise it would stay owned by a task that no longer exists.
+    for sem in ctx.tasks.take_semaphore_grants_of(task) {
+        crate::execsem::release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, task).map_err(
+            |_| {
+                fail(format!(
+                    "RemTask({task:#010x}): the semaphore {sem:#010x} handed to this task while \
+                     it slept is not owned by it"
+                ))
+            },
+        )?;
+    }
+    ctx.tasks.remove(task);
+    ctx.timers.remove_owned_by(task);
+    ctx.dos.parked_procs.remove(&task);
+    ctx.continuations.drop_owned_by(task);
+    for list in mem_lists {
+        crate::execmem::free_entry_impl(ctx, list)?;
+    }
+    Ok(())
+}
+
+/// The `MemList` nodes on `task`'s `tc_MemEntry`, head first -- collected
+/// before any is freed, because the TCB itself usually lives in the
+/// first one (amiga.lib's `CreateTask` allocates the `struct Task` and
+/// the stack in a single `AllocEntry`), so the list can't be walked
+/// while it is being freed. A zeroed header (never `NewList`ed, as a
+/// `CreateNewProc` process's is) is an empty list. A list that never
+/// reaches its tail (a TCB overwritten by a stack overflow, a `MemList`
+/// added twice) is an error message rather than a host spin, as for
+/// `ObtainSemaphoreList` (issue #361).
+fn mem_entry_lists<M: AddressSpace>(mem: &M, task: u32) -> Result<Vec<u32>, String> {
+    let list = task + TC_MEMENTRY;
+    let tail = list + crate::execlist::LH_TAIL;
+    let mut nodes = Vec::new();
+    let mut node = mem.read_u32(list + crate::execlist::LH_HEAD);
+    while node != 0 && node != tail {
+        if nodes.len() >= crate::guestmem::MAX_GUEST_LIST_WALK as usize {
+            return Err(format!(
+                "RemTask({task:#010x}): its tc_MemEntry list never reaches its tail (cyclic, or \
+                 the TCB is corrupt)"
+            ));
+        }
+        nodes.push(node);
+        node = mem.read_u32(node + crate::execlist::LN_SUCC);
+    }
+    Ok(nodes)
+}
+
+/// `RemTask(NULL)` on an `AddTask` task (issue #461), also exec's
+/// default finaliser for one whose `finalPC` was NULL (see
+/// [`task_exit_stub_handler`]): the task is gone for good. Its
+/// `tc_Switch` runs first if `TF_SWITCH` asks for one -- it is losing
+/// the CPU, and it must still be able to read its own TCB -- then
+/// [`release_added_task`] frees what `tc_MemEntry` holds and switches
+/// to the next ready task.
+fn rem_current_added_task<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    run_switch_hook_then(ctx, release_added_task)
+}
+
+/// The rest of [`rem_current_added_task`]: frees every `MemList` on the
+/// exiting task's `tc_MemEntry` (the TCB and stack this task is running
+/// on, for a `CreateTask` task -- nothing of it is read afterwards, and
+/// no guest code runs on the freed stack, since the switch below leaves
+/// it for good), abandons its pending timer requests (see
+/// [`PendingTimer::owner_task`]), then hands the CPU to the next ready
+/// task ([`leave_ended_task`], as [`release_exited_task`] does).
+fn release_added_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let task = ctx.current_task;
+    let mem_lists =
+        mem_entry_lists(ctx.mem, task).map_err(|message| DispatchError::HandlerFailed {
             library: "exec.library".to_string(),
             lvo: -288,
             handler_name: "RemTask".to_string(),
-            message: "RemTask(NULL/self): the running program asked to remove itself -- this \
-                      single-tasking runtime has no scheduler to return to; a real machine \
-                      would end the task here"
-                .to_string(),
-        });
+            message,
+        })?;
+    ctx.timers.remove_owned_by(task);
+    ctx.tasks.forget_current();
+    for list in mem_lists {
+        crate::execmem::free_entry_impl(ctx, list)?;
     }
-    Ok(())
+    leave_ended_task(ctx)
 }
 
 /// `exec.library`'s `StackSwap` (LVO -732): `A0` = pointer to a guest
@@ -2199,14 +2554,14 @@ const SFB_SAR: u16 = 1 << 15;
 /// 3.1.4 `C:/Avail` binary, which calls `Forbid` before walking exec's
 /// memory-pool list and `Permit` after.
 ///
-/// This runtime has no preemption (switches only ever happen at a
-/// handler's own request -- see `crate::taskswitch`'s module doc), so
-/// nothing can interrupt a critical section regardless. Issue #262 found
-/// `Forbid` still matters for the *voluntary* switch points, though: it
-/// now keeps a real per-task nest count
-/// ([`crate::taskswitch::TaskScheduler::enter_forbid`]) so that a
-/// `SetTaskPri`-triggered reschedule, and `Permit`'s own `SFB_SAR`
-/// yield, wait for the outermost `Permit` the way real exec's do.
+/// This runtime switches tasks at a handler's own request and, since
+/// issue #461, when a timer deadline or the quantum ends while the
+/// running task spins (see `crate::taskswitch`'s module doc). Both
+/// honour `Forbid`: it keeps a real per-task nest count
+/// ([`crate::taskswitch::TaskScheduler::enter_forbid`], issue #262) so
+/// that a `SetTaskPri`-triggered reschedule, `Permit`'s own `SFB_SAR`
+/// yield and a deferred preemption wait for the outermost `Permit` the
+/// way real exec's do.
 ///
 /// The count is deliberately *not* mirrored into the guest-visible
 /// `ExecBase.TDNestCnt`/`Task.tc_TDNestCnt` bytes (nor is `Disable`'s
@@ -2872,8 +3227,10 @@ impl PendingTimers {
         self.fire_earliest_impl(mem, tasks, Some(bound))
     }
 
-    /// When the earliest still-pending entry is due.
-    fn earliest_deadline(&self) -> Option<std::time::Instant> {
+    /// When the earliest still-pending entry is due -- also the run
+    /// loop's preemption deadline (issue #461, `crate::cpu::StopReason::
+    /// Preempted`).
+    pub(crate) fn earliest_deadline(&self) -> Option<std::time::Instant> {
         self.entries
             .iter()
             .filter(|e| !e.elapsed)
@@ -3673,6 +4030,674 @@ mod tests {
             rt.memory()
                 .read_u8(rt.current_task() + crate::execlist::LN_PRI) as i8,
             3
+        );
+    }
+
+    // --- AddTask / RemTask (issue #461) ---
+
+    /// Sentinel immediate the child/finaliser snippets below use where
+    /// the parent's task address goes; patched once `Runtime::new` has
+    /// built the parent task (its address isn't knowable beforehand).
+    const PARENT_TASK_SENTINEL: [u16; 2] = [0xDEAD, 0xBEEF];
+    /// The handshake signal the children `Signal` their parent with.
+    const JOIN_SIGNAL: [u16; 2] = [0x0001, 0x0000];
+
+    /// What [`add_task_program`] laid out in guest memory.
+    struct AddTaskLayout {
+        /// The `struct Task` the program hands to `AddTask`: zeroed,
+        /// with `tc_SPLower`/`tc_SPUpper`/`tc_SPReg` set up over
+        /// `stack_lower..stack_upper`, as amiga.lib's `CreateTask`
+        /// leaves it (its `tc_MemEntry` is left zeroed, though, so the
+        /// finaliser has nothing to free: the heap-backed tests build
+        /// that part themselves).
+        tcb: u32,
+        stack_upper: u32,
+    }
+
+    /// `Signal(<parent>, JOIN_SIGNAL)` with `A6` = ExecBase.
+    fn signal_parent_words() -> Vec<u16> {
+        let mut w = Vec::new();
+        w.extend_from_slice(&movea_exec_base_to_a6());
+        w.push(move_imm_to_a(1));
+        w.extend_from_slice(&PARENT_TASK_SENTINEL);
+        w.push(move_imm_to_d(0));
+        w.extend_from_slice(&JOIN_SIGNAL);
+        w.extend_from_slice(&jsr_disp16_a6(-324)); // Signal
+        w
+    }
+
+    /// `*marker = value` (`A0` is scratch).
+    fn write_marker_words(marker: u32, value: u16) -> Vec<u16> {
+        vec![
+            move_imm_to_a(0),
+            (marker >> 16) as u16,
+            marker as u16,
+            move_imm_to_d(0),
+            0,
+            value,
+            move_d0_to_a_indirect(0),
+        ]
+    }
+
+    /// `Wait(mask)` with `A6` = ExecBase.
+    fn wait_words(mask: [u16; 2]) -> Vec<u16> {
+        let mut w = Vec::new();
+        w.extend_from_slice(&movea_exec_base_to_a6());
+        w.push(move_imm_to_d(0));
+        w.extend_from_slice(&mask);
+        w.extend_from_slice(&jsr_disp16_a6(-318)); // Wait
+        w
+    }
+
+    /// Builds a program whose main task calls `AddTask(tcb, child,
+    /// finaliser)` -- `finaliser` is NULL when `final_code` is `None`
+    /// -- then runs `parent_tail` (which ends in `rts`). `child` and
+    /// `final_code` receive the marker's address and are placed after
+    /// the parent's code. Returns the runtime, ready to run, with the
+    /// parent's real task address patched over every
+    /// [`PARENT_TASK_SENTINEL`].
+    fn add_task_program(
+        pri: i8,
+        parent_tail: &dyn Fn(u32) -> Vec<u16>,
+        child: &dyn Fn(u32) -> Vec<u16>,
+        final_code: Option<&dyn Fn(u32) -> Vec<u16>>,
+    ) -> (Runtime<M68kCpu>, AddTaskLayout) {
+        let entry = TRAP_TABLE_END;
+        // Guest memory past the code, inside `load_end` (so not the heap).
+        let tcb = entry + 0x800;
+        let marker = tcb + 0x80;
+        let stack_lower = tcb + 0x100;
+        let stack_upper = stack_lower + 0x400;
+        let load_end = stack_upper + 0x10;
+
+        // Parent: AddTask, then its tail. The child's and finaliser's
+        // addresses depend on the parent's length, so build the tail
+        // first to know it.
+        let tail = parent_tail(marker);
+        let mut parent = Vec::new();
+        parent.extend_from_slice(&movea_exec_base_to_a6());
+        parent.push(move_imm_to_a(1)); // A1 = tcb
+        parent.push((tcb >> 16) as u16);
+        parent.push(tcb as u16);
+        let child_imm = parent.len();
+        parent.push(move_imm_to_a(2)); // A2 = child (patched below)
+        parent.push(0);
+        parent.push(0);
+        let final_imm = parent.len();
+        parent.push(move_imm_to_a(3)); // A3 = finaliser or 0 (patched below)
+        parent.push(0);
+        parent.push(0);
+        parent.extend_from_slice(&jsr_disp16_a6(-282)); // AddTask
+        parent.extend_from_slice(&tail);
+
+        let child_entry = entry + (parent.len() as u32) * 2;
+        let child_words = child(marker);
+        let final_entry = child_entry + (child_words.len() as u32) * 2;
+        parent[child_imm + 1] = (child_entry >> 16) as u16;
+        parent[child_imm + 2] = child_entry as u16;
+        if final_code.is_some() {
+            parent[final_imm + 1] = (final_entry >> 16) as u16;
+            parent[final_imm + 2] = final_entry as u16;
+        }
+
+        let mut words = parent;
+        words.extend_from_slice(&child_words);
+        if let Some(final_code) = final_code {
+            words.extend_from_slice(&final_code(marker));
+        }
+        assert!(
+            entry + (words.len() as u32) * 2 < tcb,
+            "code overlaps the TCB"
+        );
+
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, entry, &words);
+        mem.write_u8(tcb + crate::execlist::LN_PRI, pri as u8);
+        mem.write_u32(tcb + TC_SPLOWER, stack_lower);
+        mem.write_u32(tcb + TC_SPUPPER, stack_upper);
+        mem.write_u32(tcb + TC_SPREG, stack_upper);
+
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        let parent_task = rt.current_task();
+        for i in 0..words.len().saturating_sub(1) {
+            if words[i..i + 2] == PARENT_TASK_SENTINEL {
+                rt.memory_mut()
+                    .write_u32(entry + (i as u32) * 2, parent_task);
+            }
+        }
+        (rt, AddTaskLayout { tcb, stack_upper })
+    }
+
+    /// The parent tail every handshake test uses: `Wait(JOIN_SIGNAL)`,
+    /// then exit with the marker as the return code.
+    fn wait_then_report_marker(marker: u32) -> Vec<u16> {
+        let mut w = wait_words(JOIN_SIGNAL);
+        w.push(move_imm_to_a(0));
+        w.push((marker >> 16) as u16);
+        w.push(marker as u16);
+        w.push(move_a_indirect_to_d0(0));
+        w.push(RTS); // -> EXIT_STUB_ADDR
+        w
+    }
+
+    #[test]
+    fn add_task_runs_the_task_which_signals_its_parent_461() {
+        // devsoak's CreateTask handshake: the creator Wait()s for the new
+        // task's Signal(). Before #461 AddTask scheduled nothing and that
+        // Wait deadlocked. The child writes a marker only it knows, so
+        // the exit code proves it ran -- on its own stack, before the
+        // parent resumed -- and returning from its initial PC reaches
+        // exec's default finaliser (finalPC NULL), which removes it.
+        let _guard = lock_host_break();
+        let (mut rt, layout) = add_task_program(
+            0,
+            &wait_then_report_marker,
+            &|marker| {
+                let mut w = write_marker_words(marker, 0x2A);
+                w.extend_from_slice(&signal_parent_words());
+                w.push(RTS); // -> the default finaliser
+                w
+            },
+            None,
+        );
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, 0x2A, "the child's marker");
+        assert!(
+            !rt.tasks().is_known(layout.tcb),
+            "returning from the initial PC removed the task"
+        );
+        let mem = rt.memory();
+        assert_eq!(
+            mem.read_u8(layout.tcb + TC_STATE),
+            TS_READY,
+            "tc_State at AddTask"
+        );
+        assert_eq!(
+            mem.read_u32(layout.tcb + TC_MEMENTRY + crate::execlist::LH_HEAD),
+            layout.tcb + TC_MEMENTRY + crate::execlist::LH_TAIL,
+            "a zeroed tc_MemEntry is NewList'ed by AddTask"
+        );
+        assert_eq!(
+            mem.read_u32(layout.stack_upper - 4),
+            crate::dispatch::TASK_EXIT_STUB_ADDR,
+            "finalPC NULL: the default finaliser is the outermost return address, at tc_SPReg"
+        );
+    }
+
+    #[test]
+    fn add_task_final_pc_runs_when_the_initial_code_returns_461() {
+        // The autodoc: finalPC "is placed on the stack as if it were the
+        // outermost return address". The initial code does nothing but
+        // rts; the finaliser is what writes the marker, signals the
+        // parent and RemTask(NULL)s.
+        let _guard = lock_host_break();
+        let (mut rt, layout) = add_task_program(
+            0,
+            &wait_then_report_marker,
+            &|_| vec![RTS],
+            Some(&|marker| {
+                let mut w = write_marker_words(marker, 0x2B);
+                w.extend_from_slice(&signal_parent_words());
+                w.push(move_imm_to_a(1)); // A1 = NULL
+                w.push(0);
+                w.push(0);
+                w.extend_from_slice(&jsr_disp16_a6(-288)); // RemTask(NULL)
+                w
+            }),
+        );
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, 0x2B, "the finaliser's marker");
+        assert!(
+            !rt.tasks().is_known(layout.tcb),
+            "RemTask(NULL) removed the task"
+        );
+    }
+
+    #[test]
+    fn add_task_of_a_higher_priority_task_runs_it_before_the_caller_continues_461() {
+        // "A reschedule will be run; the task with the highest priority
+        // in the system will start to execute" -- the parent reads the
+        // marker straight after AddTask, with no Wait: a priority-5
+        // child has already run, a priority-0 one has not (no
+        // preemption, equal priority never displaces the running task).
+        let _guard = lock_host_break();
+        let report_marker = |marker: u32| {
+            vec![
+                move_imm_to_a(0),
+                (marker >> 16) as u16,
+                marker as u16,
+                move_a_indirect_to_d0(0),
+                RTS,
+            ]
+        };
+        let child = |marker: u32| {
+            let mut w = write_marker_words(marker, 0x2C);
+            w.push(RTS);
+            w
+        };
+        for (pri, expected) in [(5, 0x2C), (0, 0)] {
+            let (mut rt, _) = add_task_program(pri, &report_marker, &child, None);
+            let mut out = Vec::new();
+            let code = rt.run(&mut out, None).expect("run should succeed");
+            assert_eq!(code, expected, "child priority {pri}");
+        }
+    }
+
+    #[test]
+    fn program_exit_with_an_added_task_still_alive_exits_normally_461() {
+        // As with a CreateNewProc child: the run ends with the program,
+        // and a task still blocked in Wait is abandoned, not an error.
+        let _guard = lock_host_break();
+        let (mut rt, layout) = add_task_program(
+            0,
+            &|_| {
+                let mut w = wait_words(JOIN_SIGNAL);
+                w.push(0x7007); // moveq #7,d0
+                w.push(RTS);
+                w
+            },
+            &|_| {
+                let mut w = signal_parent_words();
+                w.extend_from_slice(&wait_words([0x0002, 0x0000])); // never signalled
+                w.push(RTS);
+                w
+            },
+            None,
+        );
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, 7);
+        assert!(
+            rt.tasks().is_known(layout.tcb),
+            "still blocked when the program ended"
+        );
+    }
+
+    #[test]
+    fn add_task_without_a_usable_stack_fails_loudly_461() {
+        let _guard = lock_host_break();
+        let (mut rt, layout) = add_task_program(0, &|_| vec![RTS], &|_| vec![RTS], None);
+        rt.memory_mut().write_u32(layout.tcb + TC_SPREG, 0);
+        let mut out = Vec::new();
+        let err = rt
+            .run(&mut out, None)
+            .expect_err("AddTask must refuse a TCB with no stack");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("AddTask") && msg.contains("no usable stack"),
+            "{msg}"
+        );
+    }
+
+    /// An odd `tc_SPReg`, within the stack's bounds, is refused at the call
+    /// rather than becoming an address error at the task's first push.
+    #[test]
+    fn add_task_with_an_odd_stack_pointer_fails_loudly_461() {
+        let _guard = lock_host_break();
+        let (mut rt, layout) = add_task_program(0, &|_| vec![RTS], &|_| vec![RTS], None);
+        let sp = rt.memory().read_u32(layout.tcb + TC_SPREG);
+        rt.memory_mut().write_u32(layout.tcb + TC_SPREG, sp - 1);
+        let mut out = Vec::new();
+        let err = rt
+            .run(&mut out, None)
+            .expect_err("AddTask must refuse an odd stack pointer");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("AddTask") && msg.contains("no usable stack"),
+            "{msg}"
+        );
+    }
+
+    /// Gives `tcb` what amiga.lib's `CreateTask` gives it: one `MemList`
+    /// on `tc_MemEntry` whose two entries are the TCB itself and the
+    /// stack (both heap blocks here, as `AllocEntry` would make them).
+    /// The test's TCB stays the static one `add_task_program` set up --
+    /// the entry just names it -- except that a real `CreateTask` TCB
+    /// lives in heap memory too, so the "TCB" entry is a separate heap
+    /// block standing in for it (what matters is that `FreeEntry` gets
+    /// every block back). Returns the heap's free bytes *before* the
+    /// allocations.
+    fn attach_create_task_mem_entry(rt: &mut Runtime<M68kCpu>, tcb: u32) -> u32 {
+        let free_before = rt.heap_mut().free_bytes();
+        let (mem_list, task_block, stack) = {
+            let (heap, mem) = rt.heap_and_memory_mut();
+            let mem_list = heap.alloc(mem, 32).unwrap(); // Node 14 + NumEntries 2 + 2 x MemEntry 8
+            let task_block = heap.alloc(mem, 96).unwrap(); // sizeof(struct Task) 92, rounded
+            let stack = heap.alloc(mem, 0x400).unwrap();
+            (mem_list, task_block, stack)
+        };
+        let mem = rt.memory_mut();
+        mem.write_u16(mem_list + 14, 2);
+        mem.write_u32(mem_list + 16, task_block);
+        mem.write_u32(mem_list + 20, 92);
+        mem.write_u32(mem_list + 24, stack);
+        mem.write_u32(mem_list + 28, 0x400);
+        // The task runs on the heap stack, like a CreateTask task.
+        mem.write_u32(tcb + TC_SPLOWER, stack);
+        mem.write_u32(tcb + TC_SPUPPER, stack + 0x400);
+        mem.write_u32(tcb + TC_SPREG, stack + 0x400);
+        crate::execlist::init_list_header(mem, tcb + TC_MEMENTRY);
+        crate::execlist::add_tail_impl(mem, tcb + TC_MEMENTRY, mem_list);
+        free_before
+    }
+
+    #[test]
+    fn rem_task_null_frees_the_tasks_tc_mementry_461() {
+        // "RemTask will automagically free any memory lists attached to
+        // the task's tc_MemEntry list": a CreateTask task's TCB and
+        // stack come back to the heap when it RemTask(NULL)s itself --
+        // measured as the free heap space being what it was before
+        // CreateTask's AllocEntry.
+        let _guard = lock_host_break();
+        let (mut rt, layout) = add_task_program(
+            0,
+            &wait_then_report_marker,
+            &|marker| {
+                let mut w = write_marker_words(marker, 0x2D);
+                w.extend_from_slice(&signal_parent_words());
+                w.push(move_imm_to_a(1)); // A1 = NULL
+                w.push(0);
+                w.push(0);
+                w.extend_from_slice(&jsr_disp16_a6(-288)); // RemTask(NULL)
+                w
+            },
+            None,
+        );
+        let free_before = attach_create_task_mem_entry(&mut rt, layout.tcb);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, 0x2D, "the child ran on its heap stack");
+        assert!(!rt.tasks().is_known(layout.tcb));
+        assert_eq!(
+            rt.heap_mut().free_bytes(),
+            free_before,
+            "the MemList and both of its blocks must be freed by RemTask(NULL)"
+        );
+    }
+
+    #[test]
+    fn rem_task_of_a_waiting_task_removes_it_and_frees_its_tc_mementry_461() {
+        // RemTask(other): the child has signalled its parent and is
+        // blocked in a Wait nothing will ever satisfy. The parent
+        // removes it -- it must leave the scheduler (so the program's
+        // exit is a clean one with nothing abandoned), and its
+        // tc_MemEntry must be freed as for self-removal.
+        let _guard = lock_host_break();
+        let (mut rt, layout) = add_task_program(
+            0,
+            &|_| {
+                let mut w = wait_words(JOIN_SIGNAL);
+                w.push(move_imm_to_a(1)); // A1 = tcb
+                w.push(((TRAP_TABLE_END + 0x800) >> 16) as u16);
+                w.push((TRAP_TABLE_END + 0x800) as u16);
+                w.extend_from_slice(&jsr_disp16_a6(-288)); // RemTask(child)
+                w.push(0x7000); // moveq #0,d0
+                w.push(RTS);
+                w
+            },
+            &|_| {
+                let mut w = signal_parent_words();
+                w.extend_from_slice(&wait_words([0x0002, 0x0000])); // never signalled
+                w.push(RTS);
+                w
+            },
+            None,
+        );
+        assert_eq!(
+            layout.tcb,
+            TRAP_TABLE_END + 0x800,
+            "the tail hardcodes the TCB address"
+        );
+        let free_before = attach_create_task_mem_entry(&mut rt, layout.tcb);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, 0);
+        assert!(
+            !rt.tasks().is_known(layout.tcb),
+            "RemTask(other) removed the waiting task"
+        );
+        assert_eq!(
+            rt.heap_mut().free_bytes(),
+            free_before,
+            "its tc_MemEntry was freed"
+        );
+    }
+
+    #[test]
+    fn rem_task_of_an_unknown_task_fails_loudly_461() {
+        let _guard = lock_host_break();
+        let mut words = Vec::new();
+        words.push(move_imm_to_a(1)); // A1 = a pointer this runtime never saw
+        words.push(0x0001);
+        words.push(0x2340);
+        words.extend_from_slice(&jsr_disp16_a6(-288)); // RemTask
+        words.push(RTS);
+        let mut rt = exec_program(&words);
+        let mut out = Vec::new();
+        let err = rt
+            .run(&mut out, None)
+            .expect_err("a stale task pointer is a guest bug");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("RemTask") && msg.contains("unknown task"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn rem_task_null_from_the_main_program_still_fails_loudly_461() {
+        let _guard = lock_host_break();
+        let mut words = Vec::new();
+        words.push(move_imm_to_a(1)); // A1 = NULL
+        words.push(0);
+        words.push(0);
+        words.extend_from_slice(&jsr_disp16_a6(-288)); // RemTask(NULL)
+        words.push(RTS);
+        let mut rt = exec_program(&words);
+        let mut out = Vec::new();
+        let err = rt
+            .run(&mut out, None)
+            .expect_err("the CLI process removing itself");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("RemTask") && msg.contains("own process"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_spinning_added_task_is_preempted_when_its_creators_delay_expires_461() {
+        // Code-review finding, verified against real DiskSpeed 4.2: its
+        // CPU-availability counter task never calls the system, so once
+        // the main task's Delay handed it the CPU nothing ever took it
+        // back and the run hung. The run loop now stops at the earliest
+        // timer deadline, fires it, and lets a readied task of equal or
+        // higher priority take over -- so this parent's Delay returns
+        // and the program exits even though the child spins forever.
+        let _guard = lock_host_break();
+        let (mut rt, _) = add_task_program(
+            0,
+            &|_| {
+                let mut w = movea_dos_base_to_a6().to_vec();
+                w.push(0x7202); // moveq #2,d1 -- two ticks
+                w.extend_from_slice(&jsr_disp16_a6(-198)); // Delay
+                w.push(0x7009); // moveq #9,d0
+                w.push(RTS);
+                w
+            },
+            &|_| vec![0x60FE], // bra.s *
+            None,
+        );
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(
+            code, 9,
+            "the main task got the CPU back when its Delay expired"
+        );
+    }
+
+    #[test]
+    fn rem_task_of_a_task_blocked_in_obtain_semaphore_unlinks_its_request_461() {
+        // Code-review finding: the removed task's SemaphoreRequest stayed
+        // on ss_WaitQueue, so the next ReleaseSemaphore handed the
+        // semaphore to a ghost and every later ObtainSemaphore deadlocked.
+        // Parent holds the semaphore while the child blocks on it, then
+        // removes the child, releases, and must be able to obtain again.
+        let _guard = lock_host_break();
+        let sem = TRAP_TABLE_END + 0x800 + 0x90; // 46 zeroed bytes below the stack
+        let sem_to_a0 = |w: &mut Vec<u16>| {
+            w.push(move_imm_to_a(0));
+            w.push((sem >> 16) as u16);
+            w.push(sem as u16);
+        };
+        let (mut rt, layout) = add_task_program(
+            0,
+            &|_| {
+                let mut w = Vec::new();
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-558)); // InitSemaphore
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore
+                w.extend_from_slice(&wait_words(JOIN_SIGNAL)); // -> child runs, blocks
+                w.push(move_imm_to_a(1)); // A1 = tcb
+                w.push(((TRAP_TABLE_END + 0x800) >> 16) as u16);
+                w.push((TRAP_TABLE_END + 0x800) as u16);
+                w.extend_from_slice(&jsr_disp16_a6(-288)); // RemTask(child)
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-570)); // ReleaseSemaphore
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore: must not block
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-570)); // ReleaseSemaphore
+                w.push(0x7000); // moveq #0,d0
+                w.push(RTS);
+                w
+            },
+            &|_| {
+                let mut w = signal_parent_words();
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore: blocks
+                w.push(RTS);
+                w
+            },
+            None,
+        );
+        assert_eq!(layout.tcb, TRAP_TABLE_END + 0x800);
+        let mut out = Vec::new();
+        let code = rt
+            .run(&mut out, None)
+            .expect("the semaphore must not be wedged");
+        assert_eq!(code, 0);
+        assert_eq!(
+            rt.memory().read_u16(sem + 44) as i16,
+            -1,
+            "ss_QueueCount: free again, with the removed waiter uncounted"
+        );
+    }
+
+    #[test]
+    fn an_equal_priority_spinner_and_its_polling_creator_are_time_sliced_461() {
+        // Code-review finding: a creator polling `while (!flag);` for an
+        // equal-priority CreateTask child never yielded to it, and a
+        // spinner handed the CPU on a tie never gave it back. Real exec
+        // time-slices equal priorities (ExecBase.Quantum); so does the
+        // run loop now. The child sets the marker and spins forever; the
+        // parent polls the marker and exits with it -- both sides of
+        // the slice have to work for this to finish at all.
+        let _guard = lock_host_break();
+        let (mut rt, _) = add_task_program(
+            0,
+            &|marker| {
+                vec![
+                    move_imm_to_a(0),
+                    (marker >> 16) as u16,
+                    marker as u16,
+                    // poll: tst.l (a0); beq.s poll
+                    0x4A90,
+                    0x67FC,
+                    move_a_indirect_to_d0(0),
+                    RTS,
+                ]
+            },
+            &|marker| {
+                let mut w = write_marker_words(marker, 0x2E);
+                w.push(0x60FE); // bra.s *
+                w
+            },
+            None,
+        );
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(
+            code, 0x2E,
+            "the parent saw the child's write within a quantum or two"
+        );
+    }
+
+    #[test]
+    fn rem_task_of_a_task_already_handed_a_semaphore_gives_it_back_461() {
+        // Code-review finding: ReleaseSemaphore had handed the semaphore
+        // to the blocked child (ss_Owner = child, Ready, not yet run)
+        // when the parent RemTask'd it -- the grant was dropped and the
+        // semaphore stayed owned by a ghost. The parent's own Obtain
+        // afterwards must succeed.
+        let _guard = lock_host_break();
+        let sem = TRAP_TABLE_END + 0x800 + 0x90;
+        let sem_to_a0 = |w: &mut Vec<u16>| {
+            w.push(move_imm_to_a(0));
+            w.push((sem >> 16) as u16);
+            w.push(sem as u16);
+        };
+        let (mut rt, _) = add_task_program(
+            0,
+            &|_| {
+                let mut w = Vec::new();
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-558)); // InitSemaphore
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore
+                w.extend_from_slice(&wait_words(JOIN_SIGNAL)); // -> child runs, blocks
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-570)); // ReleaseSemaphore: handed to the child
+                w.push(move_imm_to_a(1)); // A1 = tcb
+                w.push(((TRAP_TABLE_END + 0x800) >> 16) as u16);
+                w.push((TRAP_TABLE_END + 0x800) as u16);
+                w.extend_from_slice(&jsr_disp16_a6(-288)); // RemTask(child), before it ran
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore: must not block
+                w.push(0x7000); // moveq #0,d0
+                w.push(RTS);
+                w
+            },
+            &|_| {
+                let mut w = signal_parent_words();
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore: blocks
+                w.push(RTS);
+                w
+            },
+            None,
+        );
+        let mut out = Vec::new();
+        let code = rt
+            .run(&mut out, None)
+            .expect("the semaphore must not stay with the ghost");
+        assert_eq!(code, 0);
+        assert_eq!(
+            rt.memory().read_u32(sem + 40),
+            rt.current_task(),
+            "ss_Owner is the parent"
         );
     }
 

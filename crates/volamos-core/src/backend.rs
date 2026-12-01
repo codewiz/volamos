@@ -339,10 +339,16 @@ pub struct M68kCpu {
     unpublished: u32,
     /// Stop conditions of [`Cpu::run_watched`].
     watch: Watch,
-    /// Whether [`Self::limits`] is set or [`Self::watch`] is active, kept
-    /// as one flag because [`Self::limited_batch`] tests it once per
-    /// batch, which under `--no-jit` is once per guest instruction.
+    /// Whether [`Self::limits`] is set, [`Self::watch`] is active or
+    /// [`Self::preempt_deadline`] is set, kept as one flag because
+    /// [`Self::limited_batch`] tests it once per batch, which under
+    /// `--no-jit` is once per guest instruction.
     limited: bool,
+    /// [`Cpu::set_preempt_deadline`] (issue #461): checked against the
+    /// clock every [`LIMIT_CHECK_BATCH`] instructions, through the same
+    /// [`Self::allowance`] the run limits use, so a spinning guest costs
+    /// one `Instant::now()` per check batch and nothing per instruction.
+    preempt_deadline: Option<std::time::Instant>,
 }
 
 /// Reason for [`M68kCpu::limited_batch`] to end the batch loop. Kept
@@ -355,6 +361,8 @@ enum BatchStop {
     WatchedPc,
     /// [`Watch::budget`] is exhausted.
     BudgetExhausted,
+    /// [`M68kCpu::preempt_deadline`] has passed.
+    Preempt,
 }
 
 /// Stop conditions of [`Cpu::run_watched`]. Persistent, to reuse the
@@ -572,6 +580,7 @@ impl M68kCpu {
             cycles: 0,
             instructions: 0,
             limits: None,
+            preempt_deadline: None,
             allowance: 0,
             unpublished: 0,
             watch: Watch::default(),
@@ -631,26 +640,33 @@ impl M68kCpu {
             self.watch_check()?;
             want = 1;
         }
-        if self.limits.is_none() {
+        if self.limits.is_none() && self.preempt_deadline.is_none() {
             return Ok(want);
         }
         if self.allowance == 0 {
-            self.publish();
-            let limits = self.limits.as_ref().expect("checked above");
-            if limits
-                .stop
-                .as_ref()
-                .is_some_and(|s| s.load(Ordering::Relaxed))
+            if let Some(deadline) = self.preempt_deadline
+                && std::time::Instant::now() >= deadline
             {
-                return Err(BatchStop::Limit(crate::cpu::LimitKind::Stopped));
+                return Err(BatchStop::Preempt);
             }
             let mut allowance = LIMIT_CHECK_BATCH;
-            if let Some(max) = limits.max_instructions {
-                let left = max.saturating_sub(limits.used.load(Ordering::Relaxed));
-                if left == 0 {
-                    return Err(BatchStop::Limit(crate::cpu::LimitKind::Instructions));
+            if self.limits.is_some() {
+                self.publish();
+                let limits = self.limits.as_ref().expect("checked above");
+                if limits
+                    .stop
+                    .as_ref()
+                    .is_some_and(|s| s.load(Ordering::Relaxed))
+                {
+                    return Err(BatchStop::Limit(crate::cpu::LimitKind::Stopped));
                 }
-                allowance = allowance.min(u32::try_from(left).unwrap_or(u32::MAX));
+                if let Some(max) = limits.max_instructions {
+                    let left = max.saturating_sub(limits.used.load(Ordering::Relaxed));
+                    if left == 0 {
+                        return Err(BatchStop::Limit(crate::cpu::LimitKind::Instructions));
+                    }
+                    allowance = allowance.min(u32::try_from(left).unwrap_or(u32::MAX));
+                }
             }
             self.allowance = allowance;
         }
@@ -663,6 +679,7 @@ impl M68kCpu {
             BatchStop::Limit(kind) => StopReason::LimitReached(kind),
             BatchStop::WatchedPc => StopReason::WatchedPc { pc: self.core.pc },
             BatchStop::BudgetExhausted => StopReason::BudgetExhausted,
+            BatchStop::Preempt => StopReason::Preempted,
         }
     }
 
@@ -688,7 +705,8 @@ impl M68kCpu {
 
     /// Recomputes [`Self::limited`].
     fn refresh_limited(&mut self) {
-        self.limited = self.limits.is_some() || self.watch.active;
+        self.limited =
+            self.limits.is_some() || self.watch.active || self.preempt_deadline.is_some();
     }
 
     /// Counts `n` retired instructions, which took `cost` out of
@@ -699,8 +717,10 @@ impl M68kCpu {
     /// of a tail of ever-smaller ones, while the allowance still never
     /// exceeds the instructions left.
     fn spend(&mut self, n: u32, cost: u32) {
-        if self.limits.is_some() {
+        if self.limits.is_some() || self.preempt_deadline.is_some() {
             self.allowance = self.allowance.saturating_sub(cost.max(n));
+        }
+        if self.limits.is_some() {
             self.unpublished = self.unpublished.saturating_add(n);
         }
     }
@@ -1494,6 +1514,16 @@ impl Cpu for M68kCpu {
         // Whatever ran under the old limits is theirs.
         self.publish();
         self.limits = limits.active().then_some(limits);
+        self.refresh_limited();
+    }
+
+    fn set_preempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        if self.preempt_deadline != deadline {
+            // Check the new deadline at the first batch, not after
+            // whatever allowance the old one left.
+            self.allowance = 0;
+        }
+        self.preempt_deadline = deadline;
         self.refresh_limited();
     }
 
