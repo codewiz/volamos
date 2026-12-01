@@ -23,11 +23,26 @@
 //! implements them (the count starts at 1 and never changes, as the media is fixed)
 //! because a filesystem handler asks for them when `TD_CHANGENUM` works.
 //!
-//! **Not in stage 1:** `CMD_STOP`/`CMD_START`, `TD_REMOVE`, `TD_EJECT`,
-//! `TD_ADDCHANGEINT`/`TD_REMCHANGEINT` (the removable-media machinery),
-//! and `TD_RAWREAD`/`TD_RAWWRITE`/`TD_GETDRIVETYPE`/`TD_GETNUMTRACKS`,
-//! which real `scsi.device` doesn't implement either. All answer
-//! `IOERR_NOCMD` and are not listed.
+//! `TD_RAWREAD`/`TD_RAWWRITE`/`TD_GETDRIVETYPE`/`TD_GETNUMTRACKS` are not
+//! implemented, as in real `scsi.device`: they answer `IOERR_NOCMD` and
+//! are not listed.
+//!
+//! # Removable media
+//!
+//! A unit given `,removable` has media that `TD_EJECT` (and `START STOP
+//! UNIT` with LOEJ) takes out and puts back. Each change adds one to the
+//! change count `TD_CHANGENUM` reports (an eject and an insert make two),
+//! flips `TD_CHANGESTATE`, and `Cause`s every interrupt a client left with
+//! `TD_ADDCHANGEINT` or `TD_REMOVE` (through the software-interrupt queue,
+//! so each runs as the call that changed the media returns). With no media
+//! a read, write, format or seek is `TDERR_DISKCHANGED`, and `TEST UNIT
+//! READY` is NOT READY.
+//!
+//! `TD_ADDCHANGEINT` is a request the unit **keeps**: it is not replied
+//! until `TD_REMCHANGEINT` (on any request carrying the same `Interrupt`)
+//! or `AbortIO` ends it (`IOERR_ABORTED`). `CMD_STOP` holds back reads,
+//! writes, formats and seeks until `CMD_START` or `CMD_RESET` runs them in
+//! order; `CMD_FLUSH` aborts them instead.
 //!
 //! # Errors
 //!
@@ -49,16 +64,19 @@
 //! `scsidisk.doc`; the command semantics were checked against devsoak's
 //! expectations (`~/src/devsoak`).
 
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 
 use crate::cpu::Cpu;
-use crate::diskimage::{BlockDevice, Geometry, SECTOR_SIZE};
+use crate::diskimage::{BlockDevice, Geometry, SECTOR_SIZE, SharedBlockDevice};
 use crate::dispatch::{DispatchError, HandlerContext, LibraryTable, SCSI_DEVICE_BASE};
 use crate::execio::{
     BeginIo, DeviceDriver, DeviceRegistry, IO_COMMAND_OFFSET, IO_ERROR_OFFSET, IO_UNIT_OFFSET,
     IOERR_NOCMD, IoCall,
 };
 use crate::memory::AddressSpace;
+use crate::taskswitch::TaskScheduler;
 
 pub const NAME: &str = "scsi.device";
 
@@ -70,6 +88,7 @@ const TDERR_NOTSPECIFIED: i8 = 20;
 const TDERR_WRITEPROT: i8 = 28;
 const TDERR_DISKCHANGED: i8 = 29;
 const TDERR_BADUNITNUM: i8 = 32;
+const IOERR_ABORTED: i8 = -2;
 // `devices/scsidisk.h`.
 const HFERR_BADSTATUS: i8 = 45;
 const HFERR_NOBOARD: i8 = 50;
@@ -86,16 +105,22 @@ const IOTD_COUNT: u32 = 48;
 const CMD_RESET: u16 = 1;
 const CMD_READ: u16 = 2;
 const CMD_WRITE: u16 = 3;
+const CMD_STOP: u16 = 6;
+const CMD_START: u16 = 7;
 const CMD_UPDATE: u16 = 4;
 const CMD_CLEAR: u16 = 5;
 const CMD_FLUSH: u16 = 8;
 const TD_MOTOR: u16 = 9;
 const TD_SEEK: u16 = 10;
 const TD_FORMAT: u16 = 11;
+const TD_REMOVE: u16 = 12;
 const TD_CHANGENUM: u16 = 13;
 const TD_CHANGESTATE: u16 = 14;
 const TD_PROTSTATUS: u16 = 15;
+const TD_ADDCHANGEINT: u16 = 20;
+const TD_REMCHANGEINT: u16 = 21;
 const TD_GETGEOMETRY: u16 = 22;
+const TD_EJECT: u16 = 23;
 const TD_READ64: u16 = 24;
 const TD_WRITE64: u16 = 25;
 const TD_SEEK64: u16 = 26;
@@ -128,14 +153,20 @@ pub const COMMANDS: &[u16] = &[
     CMD_WRITE,
     CMD_UPDATE,
     CMD_CLEAR,
+    CMD_STOP,
+    CMD_START,
     CMD_FLUSH,
     TD_MOTOR,
     TD_SEEK,
     TD_FORMAT,
+    TD_REMOVE,
     TD_CHANGENUM,
     TD_CHANGESTATE,
     TD_PROTSTATUS,
+    TD_ADDCHANGEINT,
+    TD_REMCHANGEINT,
     TD_GETGEOMETRY,
+    TD_EJECT,
     TD_READ64,
     TD_WRITE64,
     TD_SEEK64,
@@ -170,6 +201,12 @@ enum Op {
     Update,
     Clear,
     Flush,
+    Stop,
+    Start,
+    Remove,
+    AddChangeInt,
+    RemChangeInt,
+    Eject,
     Motor,
     ChangeNum,
     ChangeState,
@@ -197,6 +234,12 @@ fn decode(command: u16) -> Option<Decoded> {
         CMD_UPDATE => d(Op::Update, false, false),
         CMD_CLEAR => d(Op::Clear, false, false),
         CMD_FLUSH => d(Op::Flush, false, false),
+        CMD_STOP => d(Op::Stop, false, false),
+        CMD_START => d(Op::Start, false, false),
+        TD_REMOVE => d(Op::Remove, false, false),
+        TD_ADDCHANGEINT => d(Op::AddChangeInt, false, false),
+        TD_REMCHANGEINT => d(Op::RemChangeInt, false, false),
+        TD_EJECT => d(Op::Eject, false, false),
         TD_MOTOR => d(Op::Motor, false, false),
         TD_SEEK => d(Op::Seek, false, false),
         TD_FORMAT => d(Op::Format, false, false),
@@ -229,10 +272,38 @@ fn decode(command: u16) -> Option<Decoded> {
 /// `unit_pad`, `unit_OpenCnt`. What a request's `io_Unit` points at.
 pub const UNIT_STRUCT_SIZE: u32 = 38;
 
+/// The state of a unit's media, shared with the nested runtimes
+/// `System()`/`Execute()` start: a command such as `tdeject`, run that
+/// way, ejects the disk the parent's guest is using. Each runtime fires
+/// its own change interrupts when it sees `changes` move.
+#[derive(Debug)]
+pub struct SharedMedia {
+    present: Cell<bool>,
+    /// What `TD_CHANGENUM` reports.
+    count: Cell<u32>,
+    /// How many times the media has changed, for noticing a change made
+    /// elsewhere.
+    changes: Cell<u64>,
+}
+
+/// A unit's disk and media, as a nested runtime gets it from the one that
+/// started it.
+#[derive(Clone)]
+pub struct SharedDisk {
+    number: u32,
+    dev: SharedBlockDevice,
+    media: Rc<SharedMedia>,
+    label: String,
+    removable: bool,
+}
+
 /// One disk behind `scsi.device`.
 pub struct ScsiUnit {
     number: u32,
-    dev: Box<dyn BlockDevice>,
+    dev: SharedBlockDevice,
+    media: Rc<SharedMedia>,
+    /// The `media.changes` this runtime has already acted on.
+    seen_changes: u64,
     geometry: Geometry,
     /// The guest `struct Unit` that `io_Unit` holds. One per unit, not per
     /// open: every request copied from an opened one has to resolve to the
@@ -240,15 +311,45 @@ pub struct ScsiUnit {
     unit_struct: u32,
     label: String,
     open_count: u16,
-    change_count: u32,
     motor_on: bool,
     /// The last CHECK CONDITION's key, ASC and ASCQ, for `REQUEST SENSE`.
     last_sense: Sense,
+    /// `,removable`: `TD_EJECT` and `START STOP UNIT` take the media out.
+    removable: bool,
+    /// `CMD_STOP` is in effect: transfers queue in `held` until `CMD_START`.
+    stopped: bool,
+    /// `TD_ADDCHANGEINT` requests the unit keeps: `(request, Interrupt*)`.
+    change_ints: Vec<(u32, u32)>,
+    /// `TD_REMOVE`'s single `Interrupt*`, 0 for none.
+    remove_int: u32,
+    /// Requests held back by `CMD_STOP`, in arrival order.
+    held: VecDeque<u32>,
 }
 
 impl ScsiUnit {
     fn total_bytes(&self) -> u64 {
         self.geometry.total_sectors * u64::from(SECTOR_SIZE)
+    }
+
+    /// The last opener has closed the unit, and with it goes the right to
+    /// have interrupts caused or requests answered: the memory they name
+    /// may be freed by now.
+    fn drop_registrations(&mut self) {
+        self.change_ints.clear();
+        self.remove_int = 0;
+        self.held.clear();
+    }
+
+    fn media_present(&self) -> bool {
+        self.media.present.get()
+    }
+
+    fn change_count(&self) -> u32 {
+        self.media.count.get()
+    }
+
+    fn read_only(&self) -> bool {
+        self.dev.borrow().read_only()
     }
 }
 
@@ -291,24 +392,80 @@ impl ScsiDevice {
         dev: Box<dyn BlockDevice>,
         unit_struct: u32,
         label: String,
+        removable: bool,
     ) {
-        let geometry = Geometry::for_sectors(dev.total_blocks());
-        self.units.insert(
-            number,
-            ScsiUnit {
+        let dev: SharedBlockDevice = Rc::new(RefCell::new(dev));
+        let media = Rc::new(SharedMedia {
+            present: Cell::new(true),
+            // A disk has been inserted once, as on a real drive: a count
+            // starts above 0, so an ETD request can be stale.
+            count: Cell::new(1),
+            changes: Cell::new(0),
+        });
+        self.attach(
+            SharedDisk {
                 number,
                 dev,
+                media,
+                label,
+                removable,
+            },
+            unit_struct,
+        );
+    }
+
+    /// Adds the unit `disk` describes, which another runtime already has:
+    /// the disk and its media state are shared, the guest-side state
+    /// (`unit_struct`, open counts, held requests) is this runtime's own.
+    pub fn attach(&mut self, disk: SharedDisk, unit_struct: u32) {
+        let geometry = Geometry::for_sectors(disk.dev.borrow().total_blocks());
+        self.units.insert(
+            disk.number,
+            ScsiUnit {
+                number: disk.number,
+                seen_changes: disk.media.changes.get(),
+                dev: disk.dev,
+                media: disk.media,
                 geometry,
                 unit_struct,
-                label,
+                label: disk.label,
                 open_count: 0,
-                // A disk has been inserted once, as on a real drive: a
-                // count starts above 0, so an ETD request can be stale.
-                change_count: 1,
                 motor_on: false,
                 last_sense: Sense::NONE,
+                removable: disk.removable,
+                stopped: false,
+                change_ints: Vec::new(),
+                remove_int: 0,
+                held: VecDeque::new(),
             },
         );
+    }
+
+    /// Every unit, for a nested runtime to [`Self::attach`].
+    pub fn shared_disks(&self) -> Vec<SharedDisk> {
+        self.units
+            .values()
+            .map(|unit| SharedDisk {
+                number: unit.number,
+                dev: Rc::clone(&unit.dev),
+                media: Rc::clone(&unit.media),
+                label: unit.label.clone(),
+                removable: unit.removable,
+            })
+            .collect()
+    }
+
+    /// Causes the interrupts for any media change another runtime made
+    /// since this one last looked, on every unit: called as a nested
+    /// `Execute()`/`System()` returns.
+    pub(crate) fn notice_changes<M: AddressSpace>(
+        &mut self,
+        mem: &mut M,
+        tasks: &mut TaskScheduler,
+    ) {
+        for unit in self.units.values_mut() {
+            unit.sync_shared(mem, tasks);
+        }
     }
 
     /// Syncs every writable unit, as the run ends. Errors are returned
@@ -316,7 +473,7 @@ impl ScsiDevice {
     pub fn close_all(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
         for unit in self.units.values_mut() {
-            if let Err(e) = unit.dev.sync() {
+            if let Err(e) = unit.dev.borrow_mut().sync() {
                 errors.push(format!(
                     "scsi.device unit {}: sync failed: {e}",
                     unit.number
@@ -428,12 +585,12 @@ fn scsi_open<C: Cpu>(
         "device \"{NAME}\" unit {} -> {} ({}, {} blocks)",
         found.number,
         found.label,
-        if found.dev.read_only() {
+        if found.dev.borrow().read_only() {
             "read-only"
         } else {
             "read-write"
         },
-        found.dev.total_blocks()
+        found.dev.borrow().total_blocks()
     ));
     Ok(0)
 }
@@ -444,6 +601,9 @@ fn scsi_close<C: Cpu>(ctx: &mut HandlerContext<'_, C>, ioreq: u32) -> Result<(),
     if let Some(unit) = ctx.disks.unit_by_struct(unit_struct) {
         unit.open_count = unit.open_count.saturating_sub(1);
         let count = unit.open_count;
+        if count == 0 {
+            unit.drop_registrations();
+        }
         ctx.mem.write_u16(unit_struct + 36, count);
         ctx.disks.open_count = ctx.disks.open_count.saturating_sub(1);
         ctx.mem
@@ -464,61 +624,268 @@ fn scsi_begin_io<C: Cpu>(
             "request {ioreq:#010x}: io_Unit {unit_struct:#010x} is not a scsi.device unit"
         )));
     };
-    execute(unit, &mut *ctx.mem, ioreq);
-    Ok(BeginIo::Done)
+    Ok(match execute(unit, &mut *ctx.mem, &mut *ctx.tasks, ioreq) {
+        Exec::Done(_) => BeginIo::Done,
+        Exec::Kept => BeginIo::Pending,
+    })
 }
 
-/// `AbortIO`: every request is complete before `BeginIO` returns, so
-/// there is never one to abort.
+/// `AbortIO`: a request the unit is keeping (a change interrupt, or one
+/// held by `CMD_STOP`) ends with `IOERR_ABORTED`; every other request was
+/// complete before `BeginIO` returned, so aborting it does nothing.
 fn scsi_abort_io<C: Cpu>(
-    _ctx: &mut HandlerContext<'_, C>,
-    _ioreq: u32,
+    ctx: &mut HandlerContext<'_, C>,
+    ioreq: u32,
 ) -> Result<u32, DispatchError> {
+    let unit_struct = ctx.mem.read_u32(ioreq + IO_UNIT_OFFSET);
+    if let Some(unit) = ctx.disks.unit_by_struct(unit_struct) {
+        abort_kept(unit, &mut *ctx.mem, &mut *ctx.tasks, ioreq);
+    }
     Ok(0)
 }
 
 // --- Commands ------------------------------------------------------------
 
-/// Runs the command in `ioreq` against `unit` and stores `io_Error` (and,
-/// where the command has one, `io_Actual`). Returns the error.
-pub(crate) fn execute<M: AddressSpace>(unit: &mut ScsiUnit, mem: &mut M, ioreq: u32) -> i8 {
-    let command = mem.read_u16(ioreq + IO_COMMAND_OFFSET);
-    let error = match decode(command) {
-        Some(decoded) => run(unit, mem, ioreq, decoded),
-        None => IOERR_NOCMD,
-    };
-    mem.write_u8(ioreq + IO_ERROR_OFFSET, error as u8);
-    error
+/// How a command ended: done (with its `io_Error`), or kept by the unit
+/// to be replied later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exec {
+    Done(i8),
+    Kept,
 }
 
-fn run<M: AddressSpace>(unit: &mut ScsiUnit, mem: &mut M, ioreq: u32, d: Decoded) -> i8 {
-    if d.etd && mem.read_u32(ioreq + IOTD_COUNT) < unit.change_count {
+/// Runs the command in `ioreq` against `unit` and stores `io_Error` (and,
+/// where the command has one, `io_Actual`). A request the unit keeps
+/// (`TD_ADDCHANGEINT`, a transfer held by `CMD_STOP`) leaves `io_Error` 0
+/// and is replied by whatever ends it.
+pub(crate) fn execute<M: AddressSpace>(
+    unit: &mut ScsiUnit,
+    mem: &mut M,
+    tasks: &mut TaskScheduler,
+    ioreq: u32,
+) -> Exec {
+    unit.sync_shared(mem, tasks);
+    let command = mem.read_u16(ioreq + IO_COMMAND_OFFSET);
+    let outcome = match decode(command) {
+        Some(decoded) => run(unit, mem, tasks, ioreq, decoded),
+        None => Exec::Done(IOERR_NOCMD),
+    };
+    match outcome {
+        Exec::Done(error) => mem.write_u8(ioreq + IO_ERROR_OFFSET, error as u8),
+        Exec::Kept => mem.write_u8(ioreq + IO_ERROR_OFFSET, 0),
+    }
+    outcome
+}
+
+/// Ends a request the unit is keeping, with `IOERR_ABORTED`, and replies
+/// it. Does nothing for any other request.
+fn abort_kept<M: AddressSpace>(
+    unit: &mut ScsiUnit,
+    mem: &mut M,
+    tasks: &mut TaskScheduler,
+    ioreq: u32,
+) {
+    let was_kept = if let Some(at) = unit.change_ints.iter().position(|&(r, _)| r == ioreq) {
+        unit.change_ints.remove(at);
+        true
+    } else if let Some(at) = unit.held.iter().position(|&r| r == ioreq) {
+        unit.held.remove(at);
+        true
+    } else {
+        false
+    };
+    if was_kept {
+        reply_aborted(mem, tasks, ioreq);
+    }
+}
+
+/// Replies a request the unit was keeping with `IOERR_ABORTED`.
+fn reply_aborted<M: AddressSpace>(mem: &mut M, tasks: &mut TaskScheduler, ioreq: u32) {
+    mem.write_u8(ioreq + IO_ERROR_OFFSET, IOERR_ABORTED as u8);
+    mem.write_u32(ioreq + IO_ACTUAL, 0);
+    crate::execio::reply_io_request(mem, tasks, ioreq);
+}
+
+/// Runs and replies every request `CMD_STOP` held back, in order.
+fn release_held<M: AddressSpace>(unit: &mut ScsiUnit, mem: &mut M, tasks: &mut TaskScheduler) {
+    while let Some(ioreq) = unit.held.pop_front() {
+        let command = mem.read_u16(ioreq + IO_COMMAND_OFFSET);
+        let error = match decode(command) {
+            Some(d) => transfer_checked(unit, mem, ioreq, d),
+            None => IOERR_NOCMD,
+        };
+        mem.write_u8(ioreq + IO_ERROR_OFFSET, error as u8);
+        crate::execio::reply_io_request(mem, tasks, ioreq);
+    }
+}
+
+impl ScsiUnit {
+    /// Puts the media in or takes it out: the change count goes up and
+    /// every interrupt a client left is queued (each runs as the call that
+    /// changed the media returns). Nothing happens if the media is already
+    /// as asked.
+    fn set_media<M: AddressSpace>(
+        &mut self,
+        mem: &mut M,
+        tasks: &mut TaskScheduler,
+        present: bool,
+    ) {
+        if self.media_present() == present {
+            return;
+        }
+        self.media.present.set(present);
+        self.media.count.set(self.media.count.get() + 1);
+        let changes = self.media.changes.get() + 1;
+        self.media.changes.set(changes);
+        // This runtime is the one that made the change: it fires its own
+        // interrupts below, and must not fire them again when it next
+        // looks for changes made elsewhere.
+        self.seen_changes = changes;
+        self.fire_change_ints(mem, tasks);
+    }
+
+    /// Queues every interrupt a client left, as the media changing does.
+    fn fire_change_ints<M: AddressSpace>(&self, mem: &mut M, tasks: &mut TaskScheduler) {
+        let source = format!("scsi.device unit {}: change interrupt", self.number);
+        let nodes: Vec<u32> = self
+            .change_ints
+            .iter()
+            .map(|&(_, node)| node)
+            .chain((self.remove_int != 0).then_some(self.remove_int))
+            .collect();
+        for node in nodes {
+            tasks.softints.queue_for_device(mem, &source, node);
+        }
+    }
+
+    /// Notices a media change made by another runtime (a command the
+    /// guest started with `Execute()`, say) since this one last looked,
+    /// and causes this runtime's interrupts for it.
+    fn sync_shared<M: AddressSpace>(&mut self, mem: &mut M, tasks: &mut TaskScheduler) {
+        let changes = self.media.changes.get();
+        if changes != self.seen_changes {
+            self.seen_changes = changes;
+            self.fire_change_ints(mem, tasks);
+        }
+    }
+}
+
+/// A transfer with the checks that come before it: media in the drive.
+fn transfer_checked<M: AddressSpace>(
+    unit: &mut ScsiUnit,
+    mem: &mut M,
+    ioreq: u32,
+    d: Decoded,
+) -> i8 {
+    if !unit.media_present() {
         mem.write_u32(ioreq + IO_ACTUAL, 0);
         return TDERR_DISKCHANGED;
     }
+    transfer(unit, mem, ioreq, d)
+}
+
+fn run<M: AddressSpace>(
+    unit: &mut ScsiUnit,
+    mem: &mut M,
+    tasks: &mut TaskScheduler,
+    ioreq: u32,
+    d: Decoded,
+) -> Exec {
+    if d.etd && mem.read_u32(ioreq + IOTD_COUNT) < unit.change_count() {
+        mem.write_u32(ioreq + IO_ACTUAL, 0);
+        return Exec::Done(TDERR_DISKCHANGED);
+    }
     match d.op {
-        Op::Read | Op::Write | Op::Format | Op::Seek => transfer(unit, mem, ioreq, d),
-        Op::Update => match unit.dev.sync() {
+        Op::Read | Op::Write | Op::Format | Op::Seek => {
+            if unit.stopped {
+                unit.held.push_back(ioreq);
+                return Exec::Kept;
+            }
+            Exec::Done(transfer_checked(unit, mem, ioreq, d))
+        }
+        Op::Update => Exec::Done(match unit.dev.borrow_mut().sync() {
             Ok(()) => finish(mem, ioreq, 0),
             Err(_) => TDERR_NOTSPECIFIED,
-        },
-        Op::Clear | Op::Flush => finish(mem, ioreq, 0),
+        }),
+        Op::Clear => Exec::Done(finish(mem, ioreq, 0)),
+        Op::Flush => {
+            // Aborts what `CMD_STOP` is holding; change interrupts stay.
+            while let Some(held) = unit.held.pop_front() {
+                reply_aborted(mem, tasks, held);
+            }
+            Exec::Done(finish(mem, ioreq, 0))
+        }
+        Op::Stop => {
+            unit.stopped = true;
+            Exec::Done(finish(mem, ioreq, 0))
+        }
+        Op::Start => {
+            unit.stopped = false;
+            release_held(unit, mem, tasks);
+            Exec::Done(finish(mem, ioreq, 0))
+        }
         Op::Reset => {
             unit.motor_on = false;
-            finish(mem, ioreq, 0)
+            unit.stopped = false;
+            release_held(unit, mem, tasks);
+            Exec::Done(finish(mem, ioreq, 0))
+        }
+        Op::Remove => {
+            // NULL clears it; anything else must be an interrupt that can
+            // be caused, refused now rather than when the disk changes.
+            let node = mem.read_u32(ioreq + IO_DATA);
+            if node != 0 && crate::execint::SoftInts::validate_node(mem, node).is_err() {
+                return Exec::Done(IOERR_BADADDRESS);
+            }
+            unit.remove_int = node;
+            Exec::Done(finish(mem, ioreq, 0))
+        }
+        Op::AddChangeInt => {
+            let node = mem.read_u32(ioreq + IO_DATA);
+            if mem.read_u32(ioreq + IO_LENGTH) < 22 {
+                return Exec::Done(IOERR_BADLENGTH);
+            }
+            if node == 0 || crate::execint::SoftInts::validate_node(mem, node).is_err() {
+                return Exec::Done(IOERR_BADADDRESS);
+            }
+            unit.change_ints.push((ioreq, node));
+            Exec::Kept
+        }
+        Op::RemChangeInt => {
+            // The `Interrupt` that identifies the one to remove; the held
+            // request is replied, unless it is this very request (then it
+            // completes with this call).
+            let node = mem.read_u32(ioreq + IO_DATA);
+            let Some(at) = unit.change_ints.iter().position(|&(_, n)| n == node) else {
+                return Exec::Done(IOERR_BADADDRESS);
+            };
+            let (held, _) = unit.change_ints.remove(at);
+            if held != ioreq {
+                mem.write_u8(held + IO_ERROR_OFFSET, 0);
+                crate::execio::reply_io_request(mem, tasks, held);
+            }
+            Exec::Done(finish(mem, ioreq, 0))
+        }
+        Op::Eject => {
+            if !unit.removable {
+                return Exec::Done(TDERR_NOTSPECIFIED);
+            }
+            let eject = mem.read_u32(ioreq + IO_LENGTH) != 0;
+            unit.set_media(mem, tasks, !eject);
+            Exec::Done(finish(mem, ioreq, 0))
         }
         Op::Motor => {
             // `io_Actual` is the previous state, as the autodoc says.
             let previous = u32::from(unit.motor_on);
             unit.motor_on = mem.read_u32(ioreq + IO_LENGTH) != 0;
-            finish(mem, ioreq, previous)
+            Exec::Done(finish(mem, ioreq, previous))
         }
-        Op::ChangeNum => finish(mem, ioreq, unit.change_count),
-        Op::ChangeState => finish(mem, ioreq, 0),
-        Op::ProtStatus => finish(mem, ioreq, u32::from(unit.dev.read_only())),
-        Op::GetGeometry => get_geometry(unit, mem, ioreq),
-        Op::DeviceQuery => device_query(mem, ioreq),
-        Op::ScsiCmd => scsi_cmd(unit, mem, ioreq),
+        Op::ChangeNum => Exec::Done(finish(mem, ioreq, unit.change_count())),
+        Op::ChangeState => Exec::Done(finish(mem, ioreq, u32::from(!unit.media_present()))),
+        Op::ProtStatus => Exec::Done(finish(mem, ioreq, u32::from(unit.read_only()))),
+        Op::GetGeometry => Exec::Done(get_geometry(unit, mem, ioreq)),
+        Op::DeviceQuery => Exec::Done(device_query(mem, ioreq)),
+        Op::ScsiCmd => Exec::Done(scsi_cmd(unit, mem, tasks, ioreq)),
     }
 }
 
@@ -550,7 +917,7 @@ fn transfer<M: AddressSpace>(unit: &mut ScsiUnit, mem: &mut M, ioreq: u32, d: De
     if !d.wide && offset + length > 1 << 32 {
         return IOERR_BADADDRESS;
     }
-    if matches!(d.op, Op::Write | Op::Format) && unit.dev.read_only() {
+    if matches!(d.op, Op::Write | Op::Format) && unit.read_only() {
         return TDERR_WRITEPROT;
     }
     if length % u64::from(SECTOR_SIZE) != 0 {
@@ -574,9 +941,9 @@ fn transfer<M: AddressSpace>(unit: &mut ScsiUnit, mem: &mut M, ioreq: u32, d: De
     }
     let lba = offset / u64::from(SECTOR_SIZE);
     let result = if d.op == Op::Read {
-        read_to_guest(unit.dev.as_mut(), mem, lba, length, data)
+        read_to_guest(&mut *unit.dev.borrow_mut(), mem, lba, length, data)
     } else {
-        write_from_guest(unit.dev.as_mut(), mem, lba, length, data)
+        write_from_guest(&mut *unit.dev.borrow_mut(), mem, lba, length, data)
     };
     match result {
         Ok(()) => finish(mem, ioreq, length as u32),
@@ -650,7 +1017,7 @@ fn get_geometry<M: AddressSpace>(unit: &ScsiUnit, mem: &mut M, ioreq: u32) -> i8
         mem.write_u32(data + 4 * i as u32, value);
     }
     mem.write_u8(data + 28, 0); // dg_DeviceType: DG_DIRECT_ACCESS
-    mem.write_u8(data + 29, 0); // dg_Flags: not removable
+    mem.write_u8(data + 29, u8::from(unit.removable)); // dg_Flags: DGF_REMOVABLE
     mem.write_u16(data + 30, 0);
     finish(mem, ioreq, 32)
 }
@@ -686,6 +1053,7 @@ impl Sense {
     const fn new(key: u8, asc: u8, ascq: u8) -> Self {
         Self { key, asc, ascq }
     }
+    const NO_MEDIA: Sense = Sense::new(2, 0x3A, 0);
     const INVALID_OPCODE: Sense = Sense::new(5, 0x20, 0);
     const LBA_OUT_OF_RANGE: Sense = Sense::new(5, 0x21, 0);
     const INVALID_FIELD: Sense = Sense::new(5, 0x24, 0);
@@ -725,7 +1093,12 @@ const SCSIF_OLDAUTOSENSE: u8 = 6;
 /// says a real scsi.device emulates the same handful of commands for
 /// non-SCSI drives). An unsupported opcode is CHECK CONDITION, ILLEGAL
 /// REQUEST, INVALID COMMAND OPERATION CODE.
-fn scsi_cmd<M: AddressSpace>(unit: &mut ScsiUnit, mem: &mut M, ioreq: u32) -> i8 {
+fn scsi_cmd<M: AddressSpace>(
+    unit: &mut ScsiUnit,
+    mem: &mut M,
+    tasks: &mut TaskScheduler,
+    ioreq: u32,
+) -> i8 {
     let p = mem.read_u32(ioreq + IO_DATA);
     if p == 0 {
         return IOERR_BADADDRESS;
@@ -760,7 +1133,7 @@ fn scsi_cmd<M: AddressSpace>(unit: &mut ScsiUnit, mem: &mut M, ioreq: u32) -> i8
     let result = if short_cdb {
         Err(Sense::INVALID_FIELD)
     } else {
-        run_cdb(unit, mem, &cdb, data, data_len)
+        run_cdb(unit, mem, tasks, &cdb, data, data_len)
     };
     mem.write_u16(p + SC_CMDACTUAL, cdb_len);
     let flags = mem.read_u8(p + SC_FLAGS);
@@ -822,17 +1195,43 @@ fn put_data<M: AddressSpace>(
 fn run_cdb<M: AddressSpace>(
     unit: &mut ScsiUnit,
     mem: &mut M,
+    tasks: &mut TaskScheduler,
     cdb: &[u8; 16],
     data: u32,
     data_len: u32,
 ) -> Result<u32, Sense> {
     let total = unit.geometry.total_sectors;
+    // With no media in the drive, only the commands that don't touch it
+    // answer (SPC: INQUIRY and REQUEST SENSE answer whatever the unit's
+    // state, and START STOP UNIT is how it is loaded again); the rest are
+    // NOT READY, MEDIUM NOT PRESENT.
+    let needs_media = !matches!(cdb[0], 0x03 | 0x12 | 0x1B | 0x16 | 0x17);
+    if needs_media && !unit.media_present() {
+        return Err(Sense::NO_MEDIA);
+    }
     match cdb[0] {
+        // START STOP UNIT: LOEJ ejects (START clear) or loads (START set)
+        // the media of a removable unit.
+        0x1B => {
+            if cdb[4] & 0x02 != 0 {
+                if !unit.removable {
+                    return Err(Sense::INVALID_FIELD);
+                }
+                let load = cdb[4] & 0x01 != 0;
+                unit.set_media(mem, tasks, load);
+            }
+            Ok(0)
+        }
         // TEST UNIT READY, REZERO, SEEK(6), RESERVE, RELEASE, SEND
-        // DIAGNOSTIC, FORMAT UNIT, SEEK(10), VERIFY, START STOP UNIT:
-        // nothing to do for a fixed disk image.
-        0x00 | 0x01 | 0x04 | 0x0B | 0x16 | 0x17 | 0x1B | 0x1D | 0x2B | 0x2F => Ok(0),
-        0x35 => unit.dev.sync().map(|()| 0).map_err(|_| Sense::WRITE_ERROR),
+        // DIAGNOSTIC, FORMAT UNIT, SEEK(10), VERIFY: nothing to do for a
+        // disk image.
+        0x00 | 0x01 | 0x04 | 0x0B | 0x16 | 0x17 | 0x1D | 0x2B | 0x2F => Ok(0),
+        0x35 => unit
+            .dev
+            .borrow_mut()
+            .sync()
+            .map(|()| 0)
+            .map_err(|_| Sense::WRITE_ERROR),
         0x03 => {
             let sense = std::mem::replace(&mut unit.last_sense, Sense::NONE);
             Ok(put_data(
@@ -845,6 +1244,7 @@ fn run_cdb<M: AddressSpace>(
         }
         0x12 => {
             let mut inquiry = [0u8; 36];
+            inquiry[1] = if unit.removable { 0x80 } else { 0 }; // RMB
             inquiry[2] = 0x02; // SCSI-2
             inquiry[3] = 0x02; // response data format
             inquiry[4] = 31; // additional length
@@ -896,7 +1296,7 @@ fn run_cdb<M: AddressSpace>(
                 ),
             };
             let write = matches!(op, 0x0A | 0x2A | 0x8A);
-            if write && unit.dev.read_only() {
+            if write && unit.read_only() {
                 return Err(Sense::WRITE_PROTECTED);
             }
             if lba.saturating_add(count) > total {
@@ -913,10 +1313,10 @@ fn run_cdb<M: AddressSpace>(
                 return Ok(0);
             }
             let moved = if write {
-                write_from_guest(unit.dev.as_mut(), mem, lba, bytes, data)
+                write_from_guest(&mut *unit.dev.borrow_mut(), mem, lba, bytes, data)
                     .map_err(|_| Sense::WRITE_ERROR)
             } else {
-                read_to_guest(unit.dev.as_mut(), mem, lba, bytes, data)
+                read_to_guest(&mut *unit.dev.borrow_mut(), mem, lba, bytes, data)
                     .map_err(|_| Sense::READ_ERROR)
             };
             moved.map(|()| bytes as u32)
@@ -958,7 +1358,7 @@ fn mode_sense<M: AddressSpace>(
         return Err(Sense::INVALID_FIELD);
     }
     let mut out = vec![0u8; 12];
-    out[2] = if unit.dev.read_only() { 0x80 } else { 0 }; // WP
+    out[2] = if unit.read_only() { 0x80 } else { 0 }; // WP
     out[3] = 8; // block descriptor length
     let blocks = u32::try_from(g.total_sectors)
         .unwrap_or(u32::MAX)
@@ -989,7 +1389,7 @@ mod tests {
         for n in 0..blocks {
             dev.write_blocks(n, &[n as u8; 512]).unwrap();
         }
-        device.add_unit(0, Box::new(dev), 0x50, "test".to_string());
+        device.add_unit(0, Box::new(dev), 0x50, "test".to_string(), false);
         device.units.remove(&0).unwrap()
     }
 
@@ -997,8 +1397,35 @@ mod tests {
         FlatMemory::new(0x4_0000)
     }
 
-    /// Issues `command` with the given fields and returns `io_Error` and
-    /// `io_Actual`.
+    thread_local! {
+        /// One scheduler per test (each test has its own thread), so the
+        /// software interrupts a test queues stay queued across calls.
+        static TASKS: std::cell::RefCell<TaskScheduler> =
+            std::cell::RefCell::new(TaskScheduler::new(0x1000));
+    }
+
+    /// Issues `command` as request `req` and returns how it ended.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_at(
+        unit: &mut ScsiUnit,
+        mem: &mut FlatMemory,
+        req: u32,
+        command: u16,
+        length: u32,
+        data: u32,
+        offset: u32,
+        high: u32,
+    ) -> Exec {
+        mem.write_u16(req + IO_COMMAND_OFFSET, command);
+        mem.write_u32(req + IO_LENGTH, length);
+        mem.write_u32(req + IO_DATA, data);
+        mem.write_u32(req + IO_OFFSET, offset);
+        mem.write_u32(req + IO_ACTUAL, high);
+        mem.write_u8(req + crate::execlist::LN_TYPE, 1); // NT_MESSAGE: in flight
+        TASKS.with(|t| execute(unit, mem, &mut t.borrow_mut(), req))
+    }
+
+    /// [`exec_at`] on the main request, as `io_Error` and `io_Actual`.
     fn issue(
         unit: &mut ScsiUnit,
         mem: &mut FlatMemory,
@@ -1008,13 +1435,36 @@ mod tests {
         offset: u32,
         high: u32,
     ) -> (i8, u32) {
-        mem.write_u16(REQ + IO_COMMAND_OFFSET, command);
-        mem.write_u32(REQ + IO_LENGTH, length);
-        mem.write_u32(REQ + IO_DATA, data);
-        mem.write_u32(REQ + IO_OFFSET, offset);
-        mem.write_u32(REQ + IO_ACTUAL, high);
-        let error = execute(unit, mem, REQ);
-        (error, mem.read_u32(REQ + IO_ACTUAL))
+        exec_at(unit, mem, REQ, command, length, data, offset, high);
+        (
+            mem.read_u8(REQ + IO_ERROR_OFFSET) as i8,
+            mem.read_u32(REQ + IO_ACTUAL),
+        )
+    }
+
+    fn removable_unit(blocks: u64) -> ScsiUnit {
+        let mut u = unit(blocks, false);
+        u.removable = true;
+        u
+    }
+
+    const REQ2: u32 = 0x180;
+    const REQ3: u32 = 0x1C0;
+    const INT_A: u32 = 0x600;
+    const INT_B: u32 = 0x640;
+    const NT_SOFTINT: u8 = 11;
+    const NT_REPLYMSG: u8 = 7;
+
+    /// A well-formed `struct Interrupt` at `at`.
+    fn interrupt(mem: &mut FlatMemory, at: u32) {
+        mem.write_u8(at + 8, 2); // NT_INTERRUPT
+        mem.write_u8(at + 9, 0); // ln_Pri
+        mem.write_u32(at + 14, 0x700); // is_Data
+        mem.write_u32(at + 18, 0x800); // is_Code
+    }
+
+    fn type_of(mem: &FlatMemory, at: u32) -> u8 {
+        mem.read_u8(at + crate::execlist::LN_TYPE)
     }
 
     #[test]
@@ -1039,7 +1489,7 @@ mod tests {
             (0, 512)
         );
         let mut back = [0u8; 512];
-        writable.dev.read_blocks(1, &mut back).unwrap();
+        writable.dev.borrow_mut().read_blocks(1, &mut back).unwrap();
         assert_eq!(back, [0xAB; 512]);
 
         let mut ro = unit(8, true);
@@ -1159,7 +1609,7 @@ mod tests {
         );
         m.write_u32(REQ + IOTD_COUNT, 1);
         assert_eq!(issue(&mut u, &mut m, ETD_READ, 512, BUF, 0, 0), (0, 512));
-        u.change_count = 3;
+        u.media.count.set(3);
         m.write_u32(REQ + IOTD_COUNT, 2);
         assert_eq!(
             issue(&mut u, &mut m, ETD_READ, 512, BUF, 0, 0).0,
@@ -1231,9 +1681,9 @@ mod tests {
     fn unimplemented_commands_answer_nocmd() {
         let mut u = unit(8, true);
         let mut m = memory();
-        // CMD_INVALID, CMD_STOP, CMD_START, TD_REMOVE, TD_EJECT,
-        // TD_ADDCHANGEINT, TD_RAWREAD, TD_GETDRIVETYPE, ETD_RAWREAD.
-        for command in [0u16, 6, 7, 12, 23, 20, 16, 18, 0x8010, 0x0100, 0x7FFF] {
+        // CMD_INVALID, TD_RAWREAD, TD_RAWWRITE, TD_GETDRIVETYPE,
+        // TD_GETNUMTRACKS, ETD_RAWREAD, and a few strays.
+        for command in [0u16, 16, 17, 18, 19, 0x8010, 0x0100, 0x7FFF] {
             assert_eq!(
                 issue(&mut u, &mut m, command, 0, 0, 0, 0).0,
                 IOERR_NOCMD,
@@ -1247,6 +1697,357 @@ mod tests {
         crate::execlist::init_list_header(mem, list);
         // The base lies below this test memory's 0x4_0000 end.
         install_scsi_device(mem, list);
+    }
+
+    // --- Removable media ---
+
+    #[test]
+    fn eject_and_insert_flip_the_state_and_count_each_change() {
+        let mut u = removable_unit(8);
+        let mut m = memory();
+        assert_eq!(issue(&mut u, &mut m, TD_CHANGESTATE, 0, 0, 0, 0), (0, 0));
+        assert_eq!(issue(&mut u, &mut m, TD_EJECT, 1, 0, 0, 0).0, 0);
+        assert_eq!(
+            issue(&mut u, &mut m, TD_CHANGESTATE, 0, 0, 0, 0),
+            (0, 1),
+            "no disk"
+        );
+        assert_eq!(issue(&mut u, &mut m, TD_CHANGENUM, 0, 0, 0, 0), (0, 2));
+        assert_eq!(
+            issue(&mut u, &mut m, CMD_READ, 512, BUF, 0, 0),
+            (TDERR_DISKCHANGED, 0),
+            "a read with no disk"
+        );
+        assert_eq!(issue(&mut u, &mut m, TD_EJECT, 1, 0, 0, 0).0, 0);
+        assert_eq!(
+            issue(&mut u, &mut m, TD_CHANGENUM, 0, 0, 0, 0).1,
+            2,
+            "already out"
+        );
+        assert_eq!(issue(&mut u, &mut m, TD_EJECT, 0, 0, 0, 0).0, 0);
+        assert_eq!(issue(&mut u, &mut m, TD_CHANGESTATE, 0, 0, 0, 0), (0, 0));
+        assert_eq!(issue(&mut u, &mut m, TD_CHANGENUM, 0, 0, 0, 0).1, 3);
+        assert_eq!(issue(&mut u, &mut m, CMD_READ, 512, BUF, 0, 0), (0, 512));
+    }
+
+    #[test]
+    fn a_fixed_unit_cannot_be_ejected() {
+        let mut u = unit(8, false);
+        let mut m = memory();
+        assert_eq!(
+            issue(&mut u, &mut m, TD_EJECT, 1, 0, 0, 0).0,
+            TDERR_NOTSPECIFIED
+        );
+        assert_eq!(issue(&mut u, &mut m, TD_CHANGESTATE, 0, 0, 0, 0), (0, 0));
+    }
+
+    #[test]
+    fn a_media_change_causes_every_change_interrupt_and_the_remove_one() {
+        let mut u = removable_unit(8);
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        interrupt(&mut m, INT_B);
+        let kept = exec_at(&mut u, &mut m, REQ, TD_ADDCHANGEINT, 22, INT_A, 0, 0);
+        assert_eq!(kept, Exec::Kept, "the request stays with the unit");
+        assert_eq!(
+            exec_at(&mut u, &mut m, REQ2, TD_REMOVE, 0, INT_B, 0, 0),
+            Exec::Done(0)
+        );
+        assert_eq!(type_of(&m, INT_A), 2, "not yet");
+        issue(&mut u, &mut m, TD_EJECT, 1, 0, 0, 0);
+        assert_eq!(type_of(&m, INT_A), NT_SOFTINT, "queued by the eject");
+        assert_eq!(type_of(&m, INT_B), NT_SOFTINT, "TD_REMOVE's too");
+        assert_ne!(
+            type_of(&m, REQ),
+            NT_REPLYMSG,
+            "the held request isn't replied"
+        );
+    }
+
+    #[test]
+    fn a_bad_change_interrupt_is_refused_when_it_is_added() {
+        let mut u = removable_unit(8);
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        assert_eq!(
+            issue(&mut u, &mut m, TD_ADDCHANGEINT, 10, INT_A, 0, 0).0,
+            IOERR_BADLENGTH,
+            "shorter than a struct Interrupt"
+        );
+        assert_eq!(
+            issue(&mut u, &mut m, TD_ADDCHANGEINT, 22, 0, 0, 0).0,
+            IOERR_BADADDRESS
+        );
+        m.write_u32(INT_A + 18, 0); // is_Code == NULL
+        assert_eq!(
+            issue(&mut u, &mut m, TD_ADDCHANGEINT, 22, INT_A, 0, 0).0,
+            IOERR_BADADDRESS
+        );
+        assert!(u.change_ints.is_empty());
+    }
+
+    #[test]
+    fn remchangeint_ends_the_held_request_whether_or_not_it_carries_the_call() {
+        let mut u = removable_unit(8);
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        interrupt(&mut m, INT_B);
+        exec_at(&mut u, &mut m, REQ, TD_ADDCHANGEINT, 22, INT_A, 0, 0);
+        exec_at(&mut u, &mut m, REQ2, TD_ADDCHANGEINT, 22, INT_B, 0, 0);
+        // The same request that added A carries the removal: it completes
+        // with the call, and nothing is replied for it here.
+        assert_eq!(
+            exec_at(&mut u, &mut m, REQ, TD_REMCHANGEINT, 22, INT_A, 0, 0),
+            Exec::Done(0)
+        );
+        assert_ne!(type_of(&m, REQ), NT_REPLYMSG);
+        // Another request removes B: the held one is replied.
+        assert_eq!(
+            exec_at(&mut u, &mut m, REQ3, TD_REMCHANGEINT, 22, INT_B, 0, 0),
+            Exec::Done(0)
+        );
+        assert_eq!(type_of(&m, REQ2), NT_REPLYMSG);
+        assert_eq!(m.read_u8(REQ2 + IO_ERROR_OFFSET), 0);
+        assert!(u.change_ints.is_empty());
+        assert_eq!(
+            exec_at(&mut u, &mut m, REQ3, TD_REMCHANGEINT, 22, INT_B, 0, 0),
+            Exec::Done(IOERR_BADADDRESS),
+            "nothing left to remove"
+        );
+        issue(&mut u, &mut m, TD_EJECT, 1, 0, 0, 0);
+        assert_eq!(
+            type_of(&m, INT_A),
+            2,
+            "a removed interrupt is no longer caused"
+        );
+    }
+
+    #[test]
+    fn aborting_a_held_change_interrupt_ends_it_with_ioerr_aborted() {
+        let mut u = removable_unit(8);
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        exec_at(&mut u, &mut m, REQ, TD_ADDCHANGEINT, 22, INT_A, 0, 0);
+        TASKS.with(|t| abort_kept(&mut u, &mut m, &mut t.borrow_mut(), REQ));
+        assert_eq!(type_of(&m, REQ), NT_REPLYMSG);
+        assert_eq!(m.read_u8(REQ + IO_ERROR_OFFSET) as i8, IOERR_ABORTED);
+        issue(&mut u, &mut m, TD_EJECT, 1, 0, 0, 0);
+        assert_eq!(type_of(&m, INT_A), 2, "and it is no longer caused");
+        // A request that was never held: nothing happens.
+        TASKS.with(|t| abort_kept(&mut u, &mut m, &mut t.borrow_mut(), REQ3));
+    }
+
+    #[test]
+    fn cmd_stop_holds_transfers_until_cmd_start_runs_them_in_order() {
+        let mut u = unit(8, false);
+        let mut m = memory();
+        assert_eq!(issue(&mut u, &mut m, CMD_STOP, 0, 0, 0, 0), (0, 0));
+        m.write_u8(BUF, 0x77);
+        m.write_u8(BUF + 512, 0x77);
+        assert_eq!(
+            exec_at(&mut u, &mut m, REQ, CMD_READ, 512, BUF, 2 * 512, 0),
+            Exec::Kept
+        );
+        assert_eq!(
+            exec_at(&mut u, &mut m, REQ2, CMD_READ, 512, BUF + 512, 5 * 512, 0),
+            Exec::Kept
+        );
+        assert_eq!(m.read_u8(BUF), 0x77, "held, not run");
+        assert_eq!(
+            exec_at(&mut u, &mut m, REQ3, TD_CHANGENUM, 0, 0, 0, 0),
+            Exec::Done(0),
+            "housekeeping isn't held"
+        );
+        assert_eq!(
+            exec_at(&mut u, &mut m, REQ3, CMD_START, 0, 0, 0, 0),
+            Exec::Done(0)
+        );
+        assert_eq!((m.read_u8(BUF), m.read_u8(BUF + 512)), (2, 5));
+        assert_eq!(
+            (type_of(&m, REQ), type_of(&m, REQ2)),
+            (NT_REPLYMSG, NT_REPLYMSG)
+        );
+        assert_eq!(
+            issue(&mut u, &mut m, CMD_READ, 512, BUF, 3 * 512, 0),
+            (0, 512),
+            "running again"
+        );
+    }
+
+    #[test]
+    fn cmd_flush_aborts_what_cmd_stop_holds_and_leaves_change_interrupts() {
+        let mut u = removable_unit(8);
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        exec_at(&mut u, &mut m, REQ3, TD_ADDCHANGEINT, 22, INT_A, 0, 0);
+        issue(&mut u, &mut m, CMD_STOP, 0, 0, 0, 0);
+        exec_at(&mut u, &mut m, REQ, CMD_READ, 512, BUF, 0, 0);
+        assert_eq!(
+            exec_at(&mut u, &mut m, REQ2, CMD_FLUSH, 0, 0, 0, 0),
+            Exec::Done(0)
+        );
+        assert_eq!(m.read_u8(REQ + IO_ERROR_OFFSET) as i8, IOERR_ABORTED);
+        assert_eq!(type_of(&m, REQ), NT_REPLYMSG);
+        assert_eq!(u.change_ints.len(), 1, "the change interrupt stays");
+        assert!(u.held.is_empty());
+    }
+
+    #[test]
+    fn scsi_commands_see_the_media_going_away() {
+        let mut u = removable_unit(8);
+        let mut m = memory();
+        let tur = [0u8; 6];
+        assert_eq!(scsi(&mut u, &mut m, &tur, 0, SCSIF_AUTOSENSE).1, 0);
+        // START STOP UNIT with LOEJ and START clear ejects.
+        assert_eq!(
+            scsi(&mut u, &mut m, &[0x1B, 0, 0, 0, 0x02, 0], 0, 0),
+            (0, 0, 0)
+        );
+        assert!(!u.media_present());
+        let (e, status, _) = scsi(&mut u, &mut m, &tur, 0, SCSIF_AUTOSENSE);
+        assert_eq!((e, status), (HFERR_BADSTATUS, 2));
+        assert_eq!(
+            (m.read_u8(SENSE + 2) & 0x0F, m.read_u8(SENSE + 12)),
+            (2, 0x3A),
+            "NOT READY, MEDIUM NOT PRESENT"
+        );
+        assert_eq!(
+            scsi(&mut u, &mut m, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, 1).1,
+            2
+        );
+        // INQUIRY still answers, and says removable.
+        let (_, status, actual) = scsi(&mut u, &mut m, &[0x12, 0, 0, 0, 36, 0], 36, 1);
+        assert_eq!((status, actual, m.read_u8(BUF + 1)), (0, 36, 0x80));
+        // LOEJ with START loads it again.
+        assert_eq!(scsi(&mut u, &mut m, &[0x1B, 0, 0, 0, 0x03, 0], 0, 0).1, 0);
+        assert_eq!(scsi(&mut u, &mut m, &tur, 0, 0).1, 0);
+        assert_eq!(u.change_count(), 3, "an eject and an insert");
+    }
+
+    #[test]
+    fn a_nested_runtimes_eject_reaches_the_parents_unit_and_its_interrupts() {
+        // The parent's unit, then a second runtime's view of the same disk
+        // (what `Execute("tdeject ...")` runs in).
+        let mut parent = ScsiDevice::new();
+        parent.add_unit(
+            0,
+            Box::new(MemBlockDevice::new(8, false)),
+            0x50,
+            "d".to_string(),
+            true,
+        );
+        let mut child = ScsiDevice::new();
+        for disk in parent.shared_disks() {
+            child.attach(disk, 0x90);
+        }
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        let p = parent.units.get_mut(&0).unwrap();
+        exec_at(p, &mut m, REQ, TD_ADDCHANGEINT, 22, INT_A, 0, 0);
+
+        // The child ejects; the parent's interrupt has not run yet, but the
+        // media state is shared at once.
+        let c = child.units.get_mut(&0).unwrap();
+        assert_eq!(issue(c, &mut m, TD_EJECT, 1, 0, 0, 0).0, 0);
+        assert_eq!(type_of(&m, INT_A), 2, "not caused by the child's runtime");
+        let p = parent.units.get_mut(&0).unwrap();
+        assert!(!p.media_present(), "the parent's disk is out");
+        // The parent's next request on the unit notices and causes it.
+        assert_eq!(issue(p, &mut m, TD_CHANGESTATE, 0, 0, 0, 0), (0, 1));
+        assert_eq!(type_of(&m, INT_A), NT_SOFTINT);
+        assert_eq!(issue(p, &mut m, TD_CHANGENUM, 0, 0, 0, 0).1, 2);
+        // And only once per change.
+        m.write_u8(INT_A + 8, 2);
+        issue(p, &mut m, TD_CHANGESTATE, 0, 0, 0, 0);
+        assert_eq!(type_of(&m, INT_A), 2, "no new change, no new interrupt");
+    }
+
+    #[test]
+    fn td_remove_checks_its_interrupt_and_null_clears_it() {
+        let mut u = removable_unit(8);
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        assert_eq!(issue(&mut u, &mut m, TD_REMOVE, 0, INT_A, 0, 0).0, 0);
+        assert_eq!(u.remove_int, INT_A);
+        m.write_u32(INT_B + 18, 0); // an Interrupt with is_Code == NULL
+        assert_eq!(
+            issue(&mut u, &mut m, TD_REMOVE, 0, INT_B, 0, 0).0,
+            IOERR_BADADDRESS
+        );
+        assert_eq!(u.remove_int, INT_A, "a refused one changes nothing");
+        assert_eq!(issue(&mut u, &mut m, TD_REMOVE, 0, 0, 0, 0).0, 0);
+        assert_eq!(u.remove_int, 0, "NULL clears it");
+    }
+
+    #[test]
+    fn closing_the_unit_drops_what_clients_left_with_it() {
+        let mut u = removable_unit(8);
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        exec_at(&mut u, &mut m, REQ, TD_ADDCHANGEINT, 22, INT_A, 0, 0);
+        issue(&mut u, &mut m, TD_REMOVE, 0, INT_A, 0, 0);
+        issue(&mut u, &mut m, CMD_STOP, 0, 0, 0, 0);
+        exec_at(&mut u, &mut m, REQ2, CMD_READ, 512, BUF, 0, 0);
+        u.drop_registrations();
+        assert!(u.change_ints.is_empty() && u.held.is_empty() && u.remove_int == 0);
+        issue(&mut u, &mut m, TD_EJECT, 1, 0, 0, 0);
+        assert_eq!(type_of(&m, INT_A), 2, "nothing is caused after the close");
+    }
+
+    #[test]
+    fn notice_changes_causes_the_interrupts_when_a_nested_run_returns() {
+        let mut parent = ScsiDevice::new();
+        parent.add_unit(
+            0,
+            Box::new(MemBlockDevice::new(8, false)),
+            0x50,
+            "d".to_string(),
+            true,
+        );
+        let mut child = ScsiDevice::new();
+        for disk in parent.shared_disks() {
+            child.attach(disk, 0x90);
+        }
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        exec_at(
+            parent.units.get_mut(&0).unwrap(),
+            &mut m,
+            REQ,
+            TD_ADDCHANGEINT,
+            22,
+            INT_A,
+            0,
+            0,
+        );
+        issue(
+            child.units.get_mut(&0).unwrap(),
+            &mut m,
+            TD_EJECT,
+            1,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(type_of(&m, INT_A), 2, "still waiting");
+        // No request on the parent's unit: only the runtime noticing as
+        // `Execute()` returns.
+        TASKS.with(|t| parent.notice_changes(&mut m, &mut t.borrow_mut()));
+        assert_eq!(type_of(&m, INT_A), NT_SOFTINT);
+    }
+
+    #[test]
+    fn a_fixed_unit_refuses_loej_and_is_not_removable_in_inquiry_or_geometry() {
+        let mut u = unit(8, false);
+        let mut m = memory();
+        assert_eq!(scsi(&mut u, &mut m, &[0x1B, 0, 0, 0, 0x02, 0], 0, 0).1, 2);
+        scsi(&mut u, &mut m, &[0x12, 0, 0, 0, 36, 0], 36, 1);
+        assert_eq!(m.read_u8(BUF + 1), 0);
+        issue(&mut u, &mut m, TD_GETGEOMETRY, 32, BUF, 0, 0);
+        assert_eq!(m.read_u8(BUF + 29), 0, "dg_Flags");
+        let mut r = removable_unit(8);
+        issue(&mut r, &mut m, TD_GETGEOMETRY, 32, BUF, 0, 0);
+        assert_eq!(m.read_u8(BUF + 29), 1, "DGF_REMOVABLE");
     }
 
     // --- HD_SCSICMD ---
@@ -1320,7 +2121,7 @@ mod tests {
             0
         );
         let mut back = [0u8; 512];
-        u.dev.read_blocks(4, &mut back).unwrap();
+        u.dev.borrow_mut().read_blocks(4, &mut back).unwrap();
         assert_eq!(back, [0x5A; 512]);
         // READ(6) with a count of 0 is 256 blocks: past this disk's end.
         assert_eq!(scsi(&mut u, &mut m, &[0x08, 0, 0, 0, 0, 0], 512, 1).1, 2);
@@ -1391,7 +2192,7 @@ mod tests {
         let mut dev = MemBlockDevice::new(8, false);
         dev.fail_io = true;
         let mut device = ScsiDevice::new();
-        device.add_unit(0, Box::new(dev), 0x50, "x".to_string());
+        device.add_unit(0, Box::new(dev), 0x50, "x".to_string(), false);
         let mut u = device.units.remove(&0).unwrap();
         let mut m = memory();
         assert_eq!(
@@ -1416,8 +2217,20 @@ mod tests {
     fn unit_numbers_are_handed_out_lowest_free_first() {
         let mut device = ScsiDevice::new();
         assert_eq!(device.next_free_unit(), 0);
-        device.add_unit(0, Box::new(MemBlockDevice::new(1, true)), 1, String::new());
-        device.add_unit(2, Box::new(MemBlockDevice::new(1, true)), 2, String::new());
+        device.add_unit(
+            0,
+            Box::new(MemBlockDevice::new(1, true)),
+            1,
+            String::new(),
+            false,
+        );
+        device.add_unit(
+            2,
+            Box::new(MemBlockDevice::new(1, true)),
+            2,
+            String::new(),
+            false,
+        );
         assert_eq!(device.next_free_unit(), 1);
         assert!(device.has_unit(2) && !device.has_unit(1));
     }

@@ -172,3 +172,57 @@ fn a_named_unit_is_taken_before_images_are_numbered_in_order() {
     assert_eq!(&block(&b, 2)[..4], b"VOLA", "unit 0 is b, written");
     assert_eq!(block(&a, 2), vec![2u8; 512], "a, read-only, is unit 1");
 }
+
+const REMOVABLETEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/removabletest");
+const TDEJECT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/tdeject");
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+
+#[test]
+fn a_removable_unit_ejects_and_inserts_causing_its_change_interrupts() {
+    let dir = TempDir::new("removable");
+    let image = make_image(&dir, "disk.hdf");
+    let spec = format!("{},rw,removable", image.display());
+    // `removabletest` leaves a change interrupt, ejects (the interrupt
+    // runs, a read fails with TDERR_DiskChanged), inserts (it runs again),
+    // removes the interrupt and ejects once more (it doesn't run).
+    let output = volamos(&dir, &["-D", &spec, REMOVABLETEST]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+}
+
+#[test]
+fn a_command_run_by_execute_ejects_the_disk_the_parent_is_using() {
+    let dir = TempDir::new("nested-eject");
+    let image = make_image(&dir, "disk.hdf");
+    let spec = format!("{},rw,removable", image.display());
+    let test_volume = format!("TEST:{FIXTURES}");
+    // The same program, but each eject and insert is `Execute("TEST:tdeject
+    // scsi.device 0")`, a nested run with its own memory: the disk and its
+    // media state are shared, and the parent's interrupt runs at its next
+    // request on the unit.
+    let output = volamos(&dir, &["-D", &spec, "-V", &test_volume, REMOVABLETEST, "x"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+}
+
+#[test]
+fn a_fixed_unit_cannot_be_ejected() {
+    let dir = TempDir::new("fixed-eject");
+    let image = make_image(&dir, "disk.hdf");
+    let spec = format!("{},rw", image.display());
+    // Step 2, the eject, fails.
+    let output = volamos(&dir, &["-D", &spec, REMOVABLETEST]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    // tdeject itself reports TD_EJECT's TDERR_NotSpecified.
+    let output = volamos(&dir, &["-D", &spec, TDEJECT, "scsi.device", "0"]);
+    assert_eq!(output.status.code(), Some(20), "{}", stderr(&output));
+}
+
+#[test]
+fn tdeject_toggles_a_removable_unit_and_needs_an_argument() {
+    let dir = TempDir::new("tdeject");
+    let image = make_image(&dir, "disk.hdf");
+    let spec = format!("{},removable", image.display());
+    let output = volamos(&dir, &["-D", &spec, TDEJECT, "scsi.device", "0"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let output = volamos(&dir, &["-D", &spec, TDEJECT]);
+    assert_eq!(output.status.code(), Some(5), "no unit given");
+}

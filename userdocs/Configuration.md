@@ -40,7 +40,7 @@ Each key mirrors a [CLI Reference](CLI-Reference.md) flag directly:
 | Key | Equivalent flag | Notes |
 |---|---|---|
 | `VOLUME` | `-V`/`--volume` | `NAME:hostdir`, repeatable |
-| `DISK` | `-D`/`--disk` | `IMAGE[,rw][,unit=N]`, repeatable; a relative `IMAGE` is taken from the config file's directory |
+| `DISK` | `-D`/`--disk` | `IMAGE[,rw][,unit=N][,removable]`, repeatable; a relative `IMAGE` is taken from the config file's directory |
 | `ASSIGN` | `-a`/`--assign` | `NAME:target[+target...]`, repeatable |
 | `READ_ONLY` | `--read-only` | a volume or assign `NAME`, repeatable; see [Read-only volumes](Volumes-and-Assigns.md#read-only-volumes-read-only) |
 | `VAR` | `--var` | `NAME=VALUE` (so `VAR=NAME=VALUE`), repeatable |

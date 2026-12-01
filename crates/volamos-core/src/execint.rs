@@ -277,6 +277,42 @@ impl SoftInts {
         Ok(())
     }
 
+    /// Whether `node` could be queued by [`Self::queue`]: the checks a
+    /// device makes when it is *given* an interrupt to run later
+    /// (`TD_ADDCHANGEINT`), so a bad node is refused then rather than
+    /// when the disk changes.
+    pub(crate) fn validate_node<M: AddressSpace + ?Sized>(
+        mem: &M,
+        node: u32,
+    ) -> Result<(), String> {
+        if mem.read_u32(node + IS_CODE) == 0 {
+            return Err(format!(
+                "software interrupt node {node:#010x} has is_Code == NULL"
+            ));
+        }
+        let pri = mem.read_u8(node + LN_PRI) as i8;
+        if level_for_priority(pri).is_none() {
+            return Err(format!(
+                "software interrupt node {node:#010x}: ln_Pri {pri} is outside the -32..=+32 range"
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Self::queue`] for an interrupt a device holds for `source` (what
+    /// the error message names): there is no caller to fail, so a bad
+    /// node is kept for [`run_pending_softints`] to report.
+    pub(crate) fn queue_for_device<M: AddressSpace + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        source: &str,
+        node: u32,
+    ) {
+        if let Err(e) = self.queue(mem, node) {
+            self.error.get_or_insert(format!("{source}: {e}"));
+        }
+    }
+
     /// [`Self::queue`] for a message port's `mp_SoftInt`, which has no
     /// caller to fail to: a bad node is kept for [`run_pending_softints`]
     /// to report.

@@ -601,7 +601,7 @@ back before the emulated counter reaches its target.
 
 ## scsi.device
 
-Always present, with no units until a [`-D`/`--disk`](CLI-Reference.md#-d-disk-imagerwunitn)
+Always present, with no units until a [`-D`/`--disk`](CLI-Reference.md#-d-disk-imagerwunitnremovable)
 image gives it some. `OpenDevice("scsi.device", UNIT, ...)` of a unit with
 no image fails as it does on a controller with nothing attached
 (`TDERR_BadUnitNum`, or `HFERR_NoBoard` for a unit of 100 or more). Every
@@ -611,12 +611,31 @@ whole of the work. The device identifies itself as
 driver.
 
 - **Commands:** `CMD_READ`, `CMD_WRITE`, `CMD_UPDATE` (syncs the file),
-  `CMD_CLEAR`, `CMD_FLUSH`, `CMD_RESET`, `TD_MOTOR`, `TD_SEEK`,
-  `TD_FORMAT`, `TD_CHANGENUM`, `TD_CHANGESTATE`, `TD_PROTSTATUS`,
-  `TD_GETGEOMETRY`, the 64-bit `TD_READ64`/`TD_WRITE64`/`TD_SEEK64`/
+  `CMD_CLEAR`, `CMD_FLUSH`, `CMD_RESET`, `CMD_STOP`, `CMD_START`,
+  `TD_MOTOR`, `TD_SEEK`, `TD_FORMAT`, `TD_REMOVE`, `TD_CHANGENUM`,
+  `TD_CHANGESTATE`, `TD_PROTSTATUS`, `TD_ADDCHANGEINT`,
+  `TD_REMCHANGEINT`, `TD_GETGEOMETRY`, `TD_EJECT`, the 64-bit `TD_READ64`/`TD_WRITE64`/`TD_SEEK64`/
   `TD_FORMAT64` and `NSCMD_TD_*64` forms, `NSCMD_DEVICEQUERY` (whose list
   is exactly this set) and `HD_SCSICMD`. Everything else, including
-  `TD_RAWREAD`, `TD_GETDRIVETYPE` and `CMD_STOP`, answers `IOERR_NOCMD`.
+  `TD_RAWREAD` and `TD_GETDRIVETYPE`, answers `IOERR_NOCMD`.
+- **Removable media** (`,removable`): `TD_EJECT` (`io_Length` 1 ejects, 0
+  loads) and `START STOP UNIT` with LOEJ take the media out and put it
+  back. Each change adds one to `TD_CHANGENUM`, flips `TD_CHANGESTATE`,
+  and causes every interrupt left with `TD_ADDCHANGEINT` or `TD_REMOVE`
+  as the call that changed it returns. A `TD_ADDCHANGEINT` request stays
+  with the unit, not replied, until `TD_REMCHANGEINT` (with the same
+  `Interrupt`) or `AbortIO` (`IOERR_ABORTED`) ends it. With no disk, a
+  read, write, format or seek is `TDERR_DiskChanged` and `TEST UNIT READY`
+  is NOT READY, MEDIUM NOT PRESENT. A command started with `Execute()`
+  or `System()` shares the unit, so `tdeject` run that way ejects the
+  parent's disk and the parent's interrupts run as that call returns. The
+  last `CloseDevice` of a unit drops the interrupts and held requests its
+  clients left, since their memory may be gone. A fixed unit refuses
+  `START STOP UNIT` with LOEJ (CHECK CONDITION, ILLEGAL REQUEST), as a
+  real hard disk does.
+- **`CMD_STOP`** holds back reads, writes, formats and seeks until
+  `CMD_START` or `CMD_RESET` runs them in order; `CMD_FLUSH` aborts them
+  with `IOERR_ABORTED` instead.
 - **`ETD_*`** commands work, although real `scsi.device` rejects them: the
   change count starts at 1 and never changes (the media is fixed), so a
   request with an older count fails with `TDERR_DiskChanged`.
@@ -635,9 +654,8 @@ driver.
   a few no-ops. Any other opcode is CHECK CONDITION with ILLEGAL REQUEST,
   and with `SCSIF_AUTOSENSE` the sense data is filled in.
 
-Not yet: removable media (`TD_EJECT`, `TD_ADDCHANGEINT`, `TD_REMOVE`),
-`CMD_STOP`/`CMD_START`, and mounting an image as a DOS volume with a real
-filesystem handler.
+Not yet: mounting an image as a DOS volume with a real filesystem
+handler.
 
 ## console.device
 

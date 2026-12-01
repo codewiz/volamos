@@ -1520,3 +1520,28 @@ the test.
 ```sh
 vasmm68k_mot -Fhunkexe -nosym -o fixtures/scsitest fixtures/scsitest.s
 ```
+
+## issue #461 fixtures: `removabletest`, `tdeject`
+
+Sources: `removabletest.s` and `tdeject.s` (vasm only, no `gen_*.py`).
+
+`removabletest` drives a removable `scsi.device` unit 0 through exec: it
+leaves a change interrupt (`addq.l #1,(a1); rts`) with `TD_ADDCHANGEINT`,
+ejects, checks that the interrupt ran and that a read now fails with
+`TDERR_DiskChanged`, inserts, checks that it ran again, removes it with
+`TD_REMCHANGEINT` and ejects once more. With the argument `x` the ejects
+and inserts are `Execute("TEST:tdeject scsi.device 0")`, a nested run.
+Exit 0, or the number of the step that failed.
+
+`tdeject scsi.device UNIT` toggles a removable unit's media (eject if a
+disk is in, load if not), which is what devsoak's `-R -H "tdeject
+scsi.device 0"` needs. It exits with `TD_EJECT`'s `io_Error` (20 on a fixed
+unit), 5 with no argument, or a failed `OpenDevice`'s error.
+`crates/volamos/tests/disk_e2e.rs` runs both.
+
+### Regenerating
+
+```sh
+vasmm68k_mot -Fhunkexe -nosym -o fixtures/removabletest fixtures/removabletest.s
+vasmm68k_mot -Fhunkexe -nosym -o fixtures/tdeject fixtures/tdeject.s
+```

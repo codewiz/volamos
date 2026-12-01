@@ -3110,6 +3110,7 @@ fn build_nested_runtime(
     net: bool,
     libs_dir_override: bool,
     cpu_library: Option<&str>,
+    disks: &[volamos_core::scsidev::SharedDisk],
 ) -> Option<Runtime<M68kCpu>> {
     let bytes = std::fs::read(host_path).ok()?;
     let hunk_file = loader::parse(&bytes).ok()?;
@@ -3181,6 +3182,9 @@ fn build_nested_runtime(
     cpu.set_emulate_unimplemented_060(fpsp_emulate);
     cpu.set_emulate_unimplemented_040(fpsp_emulate);
     let mut runtime = Runtime::new(cpu, mem, config);
+    // Issue #461: the parent's scsi.device units, with their disks and
+    // media, so a command it starts (tdeject, say) acts on the same disk.
+    runtime.attach_shared_disks(disks).ok()?;
     // issue #167 (second half): a nested System()/Execute() run builds
     // its own independent CpuCore/FlatMemory, so it needs this pre-seed
     // exactly as much as the top-level run does -- see
@@ -3251,6 +3255,7 @@ fn run_nested_program(
     libs_dir_override: bool,
     cpu_library: Option<String>,
     run_limits: volamos_core::cpu::RunLimits,
+    disks: &[volamos_core::scsidev::SharedDisk],
 ) -> i32 {
     let Some(mut runtime) = build_nested_runtime(
         host_path,
@@ -3270,6 +3275,7 @@ fn run_nested_program(
         net,
         libs_dir_override,
         cpu_library.as_deref(),
+        disks,
     ) else {
         return -1;
     };
@@ -3605,6 +3611,7 @@ fn run(opts: &Options) -> Result<i32, String> {
     let (limits, watchdog) = run_limits(opts);
     runtime.set_run_limits(limits.clone());
     let nested_limits = limits.clone();
+    let nested_disks = runtime.shared_disks();
     runtime.set_system_runner(move |req| {
         run_nested_program(
             &req.resolved_program_host_path,
@@ -3626,6 +3633,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             nested_libs_dir_override,
             nested_cpu_library.clone(),
             nested_limits.clone(),
+            &nested_disks,
         )
     });
 
@@ -6358,6 +6366,7 @@ mod tests {
             false, // net
             false, // libs_dir_override
             None,  // cpu_library
+            &[],   // no disks
         );
         let mut runtime = runtime.expect("build_nested_runtime should succeed");
 

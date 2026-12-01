@@ -4593,6 +4593,34 @@ impl<C: Cpu + 'static> Runtime<C> {
         &mut self.table
     }
 
+    /// The `scsi.device` units, to hand to a nested runtime
+    /// ([`Self::attach_shared_disks`]).
+    pub fn shared_disks(&self) -> Vec<crate::scsidev::SharedDisk> {
+        self.disks.shared_disks()
+    }
+
+    /// Gives this runtime the `scsi.device` units another runtime has, with
+    /// the same disks and media: what a `System()`/`Execute()` child needs
+    /// to open the unit its parent has, and to eject the disk the parent
+    /// is using.
+    pub fn attach_shared_disks(
+        &mut self,
+        disks: &[crate::scsidev::SharedDisk],
+    ) -> Result<(), String> {
+        for disk in disks {
+            let unit_struct = self
+                .heap
+                .alloc(&mut self.mem, crate::scsidev::UNIT_STRUCT_SIZE)
+                .map_err(|_| "the guest heap is full".to_string())?;
+            for i in 0..crate::scsidev::UNIT_STRUCT_SIZE {
+                self.mem.write_u8(unit_struct + i, 0);
+            }
+            self.mem.write_u8(unit_struct + crate::execlist::LN_TYPE, 4); // NT_MSGPORT
+            self.disks.attach(disk.clone(), unit_struct);
+        }
+        Ok(())
+    }
+
     /// Syncs every writable disk image, as the run ends, and returns what
     /// failed (the units also sync as the runtime is dropped, but nothing
     /// can report an error from there).
@@ -4641,6 +4669,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             Box::new(image),
             unit_struct,
             path.display().to_string(),
+            spec.removable,
         );
         Ok(unit)
     }

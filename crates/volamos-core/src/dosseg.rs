@@ -1264,7 +1264,9 @@ fn system_tag_list_handler<C: Cpu + 'static>(
             }
         }
     } else {
-        ctx.dos.system(&command_line, copy_vars)
+        let code = ctx.dos.system(&command_line, copy_vars);
+        ctx.disks.notice_changes(ctx.mem, ctx.tasks);
+        code
     };
     ctx.cpu.set_data_register(DataRegister(0), code as u32);
     Ok(())
@@ -1364,6 +1366,9 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     let _output_bptr = ctx.cpu.data_register(DataRegister(3)); // unused: see module docs
     let command_line = String::from_utf8_lossy(&read_c_string(ctx.mem, cmd_ptr)).into_owned();
     let ok = ctx.dos.execute(&command_line);
+    // A command that ejected a disk causes this runtime's change
+    // interrupts as the call returns, not at its next request on the unit.
+    ctx.disks.notice_changes(ctx.mem, ctx.tasks);
     ctx.cpu
         .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
     Ok(())

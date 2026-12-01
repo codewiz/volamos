@@ -157,7 +157,7 @@ A name that isn't a volume or assign is an error (exit `98`), and one
 with a path in it (`WORK:sub`) a usage error (exit `2`). The `.volamos`
 key is `READ_ONLY`.
 
-## `-D`, `--disk IMAGE[,rw][,unit=N]`
+## `-D`, `--disk IMAGE[,rw][,unit=N][,removable]`
 
 Exposes a raw disk image to the guest as a `scsi.device` unit. `IMAGE`
 is an ADF, HDF or hard-disk image file; the guest opens it with
@@ -178,8 +178,19 @@ volamos -D disk.hdf,rw some-disk-tool 0
   `,unit=N` picks one (0 to 99). A unit with no image fails to open with
   `TDERR_BadUnitNum` (32), and a unit of 100 or more, which names another
   controller board, with `HFERR_NoBoard` (50).
+- **`,removable`** makes the unit's media something the guest can eject
+  and insert (`TD_EJECT`, or `START STOP UNIT` with LOEJ): the unit then
+  reports `DGF_REMOVABLE`, a change interrupt left with `TD_ADDCHANGEINT`
+  runs at each change, `TD_CHANGENUM` goes up by one for each, and a read
+  with no disk fails with `TDERR_DiskChanged`. The image file stays open
+  and locked throughout. Without it the unit's media is fixed and
+  `TD_EJECT` fails with `TDERR_NotSpecified`.
 - The `.volamos` key is `DISK`, with the same value; a relative path is
   taken from the config file's directory.
+
+A command the guest starts with `Execute()` or `System()` sees the same
+units, disks and media as its parent, so `tdeject` run that way ejects the
+disk the parent is using.
 
 An image shorter than one 512-byte block is an error, and a size that
 isn't a whole number of blocks loses its tail. The image is a raw disk,
