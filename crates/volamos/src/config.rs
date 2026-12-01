@@ -68,6 +68,10 @@ pub(crate) struct Overrides {
     pub(crate) verbose: Option<bool>,
     pub(crate) snoop: Option<bool>,
     pub(crate) volumes: Vec<(String, PathBuf)>,
+    /// `DISK`/`-D`/`--disk` (issue #461): a disk image for `scsi.device`,
+    /// repeatable. A relative image path anchors to the config file's own
+    /// directory, like a `VOLUME` host directory.
+    pub(crate) disks: Vec<volamos_core::diskimage::DiskImageSpec>,
     pub(crate) assigns: Vec<(String, Vec<String>)>,
     /// `VAR`/`--var`: repeatable like `volumes`/`assigns`, but merged
     /// the other way round -- see [`merge`].
@@ -206,6 +210,11 @@ pub(crate) fn parse(source: &str) -> Result<Overrides, String> {
                     .volumes
                     .push((name.to_string(), PathBuf::from(hostdir)));
             }
+            "DISK" => {
+                let spec =
+                    volamos_core::diskimage::DiskImageSpec::parse(value).map_err(with_line)?;
+                overrides.disks.push(spec);
+            }
             "ASSIGN" => {
                 let (name, targets) = split_name_value("ASSIGN", value).map_err(with_line)?;
                 let targets: Vec<String> = targets.split('+').map(str::to_string).collect();
@@ -337,6 +346,7 @@ pub(crate) fn merge(higher: Overrides, lower: Overrides) -> Overrides {
         verbose: higher.verbose.or(lower.verbose),
         snoop: higher.snoop.or(lower.snoop),
         volumes: higher.volumes.into_iter().chain(lower.volumes).collect(),
+        disks: higher.disks.into_iter().chain(lower.disks).collect(),
         assigns: higher.assigns.into_iter().chain(lower.assigns).collect(),
         vars: lower.vars.into_iter().chain(higher.vars).collect(),
         read_only: lower
@@ -431,6 +441,11 @@ fn anchor_relative_host_paths(overrides: &mut Overrides, base: &Path) {
     for (_, hostdir) in &mut overrides.volumes {
         if hostdir.is_relative() {
             *hostdir = base.join(&*hostdir);
+        }
+    }
+    for disk in &mut overrides.disks {
+        if disk.path.is_relative() {
+            disk.path = base.join(&disk.path);
         }
     }
     if let Some(root) = &mut overrides.auto_assign_root

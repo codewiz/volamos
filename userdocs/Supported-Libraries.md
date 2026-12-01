@@ -599,6 +599,46 @@ which only advances while the guest runs, but a request still waits out
 host time (as `Delay()` does), so a `UNIT_WAITECLOCK` request can come
 back before the emulated counter reaches its target.
 
+## scsi.device
+
+Always present, with no units until a [`-D`/`--disk`](CLI-Reference.md#-d-disk-imagerwunitn)
+image gives it some. `OpenDevice("scsi.device", UNIT, ...)` of a unit with
+no image fails as it does on a controller with nothing attached
+(`TDERR_BadUnitNum`, or `HFERR_NoBoard` for a unit of 100 or more). Every
+request completes inside `BeginIO`: the host file read or write is the
+whole of the work. The device identifies itself as
+`scsi.device 40.10 (volamos disk image)`, so no one mistakes it for a real
+driver.
+
+- **Commands:** `CMD_READ`, `CMD_WRITE`, `CMD_UPDATE` (syncs the file),
+  `CMD_CLEAR`, `CMD_FLUSH`, `CMD_RESET`, `TD_MOTOR`, `TD_SEEK`,
+  `TD_FORMAT`, `TD_CHANGENUM`, `TD_CHANGESTATE`, `TD_PROTSTATUS`,
+  `TD_GETGEOMETRY`, the 64-bit `TD_READ64`/`TD_WRITE64`/`TD_SEEK64`/
+  `TD_FORMAT64` and `NSCMD_TD_*64` forms, `NSCMD_DEVICEQUERY` (whose list
+  is exactly this set) and `HD_SCSICMD`. Everything else, including
+  `TD_RAWREAD`, `TD_GETDRIVETYPE` and `CMD_STOP`, answers `IOERR_NOCMD`.
+- **`ETD_*`** commands work, although real `scsi.device` rejects them: the
+  change count starts at 1 and never changes (the media is fixed), so a
+  request with an older count fails with `TDERR_DiskChanged`.
+- **Errors:** a length that isn't whole sectors is `IOERR_BADLENGTH`; an
+  unaligned offset, a range past the end or a 32-bit command that would
+  cross 4 GiB is `IOERR_BADADDRESS`, with nothing transferred. A zero
+  length succeeds and leaves the buffer alone. A write to a read-only
+  image is `TDERR_WriteProt`, checked first. There is no `MaxTransfer`
+  limit and no buffer alignment requirement.
+- **Geometry:** 512-byte sectors; an 880 KiB image reports 80 cylinders,
+  2 heads and 11 sectors per track, anything else 16 heads and 63 sectors.
+  `dg_TotalSectors` is exact up to `0xFFFFFFFF`.
+- **`HD_SCSICMD`:** `TEST UNIT READY`, `REQUEST SENSE`, `INQUIRY`,
+  `MODE SENSE(6)` (pages 3 and 4), `READ CAPACITY` (10 and 16),
+  `READ`/`WRITE` (6, 10 and 16), `SEEK`, `VERIFY`, `SYNCHRONIZE CACHE` and
+  a few no-ops. Any other opcode is CHECK CONDITION with ILLEGAL REQUEST,
+  and with `SCSIF_AUTOSENSE` the sense data is filled in.
+
+Not yet: removable media (`TD_EJECT`, `TD_ADDCHANGEINT`, `TD_REMOVE`),
+`CMD_STOP`/`CMD_START`, and mounting an image as a DOS volume with a real
+filesystem handler.
+
 ## console.device
 
 Only the library unit: `OpenDevice("console.device", -1, ...)`

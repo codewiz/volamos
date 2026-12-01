@@ -157,6 +157,34 @@ A name that isn't a volume or assign is an error (exit `98`), and one
 with a path in it (`WORK:sub`) a usage error (exit `2`). The `.volamos`
 key is `READ_ONLY`.
 
+## `-D`, `--disk IMAGE[,rw][,unit=N]`
+
+Exposes a raw disk image to the guest as a `scsi.device` unit. `IMAGE`
+is an ADF, HDF or hard-disk image file; the guest opens it with
+`OpenDevice("scsi.device", UNIT, ...)` and reads and writes it by sector,
+with the trackdisk, TD64, NSD and `HD_SCSICMD` commands listed under
+[`scsi.device`](Supported-Libraries.md#scsidevice). Repeatable.
+
+```sh
+volamos -D disk.hdf,rw some-disk-tool 0
+```
+
+- **Read-only by default.** Writes fail with `TDERR_WriteProt` (28), and
+  `TD_PROTSTATUS` says so, unless the image is given with `,rw`.
+- **The file is locked** for as long as volamos runs: shared for a
+  read-only image, exclusive for a writable one, so two runs can't write
+  one image at once. A file that is in use is an error (exit `98`).
+- **Units** are numbered from 0 in the order the images are given, or
+  `,unit=N` picks one (0 to 99). A unit with no image fails to open with
+  `TDERR_BadUnitNum` (32), and a unit of 100 or more, which names another
+  controller board, with `HFERR_NoBoard` (50).
+- The `.volamos` key is `DISK`, with the same value; a relative path is
+  taken from the config file's directory.
+
+An image shorter than one 512-byte block is an error, and a size that
+isn't a whole number of blocks loses its tail. The image is a raw disk,
+not a filesystem: nothing here mounts it as a DOS volume yet.
+
 ## `--var NAME=VALUE`
 
 Starts the program with the local shell variable `NAME` set to `VALUE`,

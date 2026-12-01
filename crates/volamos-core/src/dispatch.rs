@@ -566,6 +566,15 @@ pub const CONSOLE_DEVICE_BASE: u32 = 0x33B0;
 /// #462).
 pub const KEYMAP_LIBRARY_BASE: u32 = 0x35B0;
 
+/// Real `scsi.device` base address -- a double `0x3604`..`0x3A04` chunk
+/// past [`KEYMAP_LIBRARY_BASE`]'s, base at the usual `0x1AC` into it. The
+/// negative side holds the six standard device vectors (`-6..-36`); the
+/// positive side the `struct Library` header, name, id string and
+/// `NSCMD_DEVICEQUERY`'s `SupportedCommands` list (see
+/// [`crate::scsidev`], issue #461), which needs more room than a
+/// single chunk leaves above the base.
+pub const SCSI_DEVICE_BASE: u32 = 0x37B0;
+
 /// `exec/nodes.h`'s `NT_DEVICE` -- [`TIMER_DEVICE_BASE`]'s node type
 /// (a device's base is `struct Device`, a `struct Library` whose
 /// `ln_Type` is `NT_DEVICE` rather than `NT_LIBRARY`).
@@ -1152,6 +1161,8 @@ pub struct HandlerContext<'a, C: Cpu> {
     /// [`crate::execio`]'s module docs. Fixed once [`Runtime::new`] has
     /// built it.
     pub devices: &'a crate::execio::DeviceRegistry<C>,
+    /// `scsi.device`'s units, one per `-D`/`--disk` image (issue #461).
+    pub disks: &'a mut crate::scsidev::ScsiDevice,
 }
 
 /// A host-side implementation of one AmigaOS library call.
@@ -2799,6 +2810,8 @@ pub struct Runtime<C: Cpu> {
     timers: exectask::PendingTimers,
     /// The host devices -- see [`HandlerContext::devices`]'s doc.
     devices: crate::execio::DeviceRegistry<C>,
+    /// `scsi.device`'s units -- see [`HandlerContext::disks`].
+    disks: crate::scsidev::ScsiDevice,
     /// When the running task's time slice ends (issue #461): armed while
     /// another task of equal or higher priority is `Ready`
     /// ([`TaskScheduler::has_ready_rival`]), cleared at every committed
@@ -3339,6 +3352,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         // default-keymap state.
         let keymap = crate::keymap::register_keymap_handlers(&mut table, &mut mem);
         crate::console::register_console_handlers(&mut table, &mut mem, &mut devices, keymap);
+        crate::scsidev::register_scsi_handlers(&mut table, &mut mem, &mut devices);
 
         // exec.library list/node primitives and single-threaded message
         // ports (Phase 3 stage 4): AddHead/AddTail/Remove/RemHead/
@@ -3489,6 +3503,17 @@ impl<C: Cpu + 'static> Runtime<C> {
         // docs -- including why the gcc/libstubs startup code makes
         // this the difference between a program running and dying
         // before main().
+        // scsi.device, on the device list, with no units until a `-D`
+        // gives it some (issue #461): a driver whose controller has
+        // nothing attached, not a missing driver.
+        crate::execlist::init_list_header(
+            &mut mem,
+            EXEC_LIBRARY_BASE + EXEC_BASE_DEVICELIST_OFFSET,
+        );
+        crate::scsidev::install_scsi_device(
+            &mut mem,
+            EXEC_LIBRARY_BASE + EXEC_BASE_DEVICELIST_OFFSET,
+        );
         crate::battclock::install_battclock_resource(&mut mem);
         // expansion.library's struct ExpansionBase: a real header and
         // two well-formed empty lists (boards, mounts). See
@@ -3750,6 +3775,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             intuition: crate::intuition::IntuitionState::new(),
             timers: exectask::PendingTimers::new(),
             devices,
+            disks: crate::scsidev::ScsiDevice::new(),
             quantum_end: None,
             host_break_poll: None,
             host_break_folding: false,
@@ -4565,6 +4591,58 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// [`Runtime::run`].
     pub fn library_table_mut(&mut self) -> &mut LibraryTable<C> {
         &mut self.table
+    }
+
+    /// Syncs every writable disk image, as the run ends, and returns what
+    /// failed (the units also sync as the runtime is dropped, but nothing
+    /// can report an error from there).
+    pub fn sync_disks(&mut self) -> Vec<String> {
+        self.disks.close_all()
+    }
+
+    /// Gives `scsi.device` a unit backed by the disk image `spec` names
+    /// (issue #461): the file is opened and locked here, so a bad path, a
+    /// file already in use, or a taken unit number is an error before the
+    /// guest starts. Returns the unit number it got -- the one `spec` asked
+    /// for, or the lowest free one.
+    pub fn add_disk_image(
+        &mut self,
+        spec: &crate::diskimage::DiskImageSpec,
+    ) -> Result<u32, String> {
+        let unit = spec.unit.unwrap_or_else(|| self.disks.next_free_unit());
+        if self.disks.has_unit(unit) {
+            return Err(format!(
+                "scsi.device unit {unit} is already used by another disk image"
+            ));
+        }
+        // The same file named twice (a global config and a project one, or
+        // a config and the command line) is one image, not a lock to fight.
+        let path = spec
+            .path
+            .canonicalize()
+            .unwrap_or_else(|_| spec.path.clone());
+        if let Some(other) = self.disks.unit_of_image(&path) {
+            return Err(format!(
+                "disk image {} is already attached as scsi.device unit {other}",
+                spec.path.display()
+            ));
+        }
+        let image = crate::diskimage::DiskImage::open(&spec.path, spec.read_only)?;
+        let unit_struct = self
+            .heap
+            .alloc(&mut self.mem, crate::scsidev::UNIT_STRUCT_SIZE)
+            .map_err(|_| "the guest heap is full".to_string())?;
+        for i in 0..crate::scsidev::UNIT_STRUCT_SIZE {
+            self.mem.write_u8(unit_struct + i, 0);
+        }
+        self.mem.write_u8(unit_struct + crate::execlist::LN_TYPE, 4); // NT_MSGPORT
+        self.disks.add_unit(
+            unit,
+            Box::new(image),
+            unit_struct,
+            path.display().to_string(),
+        );
+        Ok(unit)
     }
 
     /// Mutable access to the guest heap, so handlers/tests can allocate
@@ -5400,6 +5478,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                         intuition: &mut self.intuition,
                         timers: &mut self.timers,
                         devices: &self.devices,
+                        disks: &mut self.disks,
                     };
                     let pushes_before = ctx.continuations.pushes;
                     let call_info = self.table.dispatch(opcode, &mut ctx)?;

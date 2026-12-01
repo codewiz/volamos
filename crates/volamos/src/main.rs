@@ -305,6 +305,8 @@ struct Options {
     /// `--gdbserver-nowait`: start the program without waiting for gdb.
     gdbserver_nowait: bool,
     volumes: Vec<(String, PathBuf)>,
+    /// `-D`/`--disk`/`DISK`: disk images for `scsi.device` (issue #461).
+    disks: Vec<volamos_core::diskimage::DiskImageSpec>,
     assigns: Vec<(String, Vec<String>)>,
     /// `--var`/`VAR`: local variables the initial process starts with,
     /// applied in order so a later entry for the same name wins (see
@@ -696,6 +698,22 @@ struct Cli {
         help_heading = "Filesystem"
     )]
     volume: Vec<(String, PathBuf)>,
+
+    /// Expose a disk image as a scsi.device unit (repeatable)
+    #[arg(
+        short = 'D',
+        long = "disk",
+        value_name = "IMAGE[,rw][,unit=N]",
+        value_parser = volamos_core::diskimage::DiskImageSpec::parse,
+        help_heading = "Filesystem",
+        long_help = "Expose the raw disk image IMAGE (an ADF, HDF or hard-disk image) to \
+                      the guest as a scsi.device unit, which a program opens with \
+                      OpenDevice(\"scsi.device\", UNIT, ...) and reads and writes by sector. \
+                      The image is read-only unless you add ,rw, and its file is locked \
+                      while volamos runs. Units are numbered from 0 in the order given; \
+                      ,unit=N picks one (0..=99). Repeatable. Also the DISK= config key."
+    )]
+    disk: Vec<volamos_core::diskimage::DiskImageSpec>,
 
     /// Assign NAME: to one or more Amiga path targets (repeatable)
     #[arg(
@@ -1613,6 +1631,7 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
         verbose: cli.verbose.then_some(true),
         snoop: cli.snoop.then_some(true),
         volumes: cli.volume,
+        disks: cli.disk,
         assigns: cli.assign,
         vars: cli.var,
         read_only: cli.read_only,
@@ -2327,6 +2346,7 @@ fn resolve(
         gdbserver: None,
         gdbserver_nowait: false,
         volumes: overrides.volumes,
+        disks: overrides.disks,
         assigns: overrides.assigns,
         vars: overrides.vars,
         read_only: overrides.read_only,
@@ -3306,6 +3326,14 @@ fn build_runtime_with_vfs(
     vfs_config: Option<VfsConfig>,
 ) -> Result<Runtime<M68kCpu>, String> {
     let mut runtime = Runtime::new(cpu, mem, config);
+    // Issue #461: a bad image path, a locked file or a taken unit number
+    // fails here, before the guest runs.
+    // Units named with `,unit=N` first, so an image numbered in order can't
+    // take one a later option asked for.
+    let (named, numbered): (Vec<_>, Vec<_>) = opts.disks.iter().partition(|d| d.unit.is_some());
+    for spec in named.into_iter().chain(numbered) {
+        runtime.add_disk_image(spec)?;
+    }
     // issue #167 (second half): both of run()'s loading strategies reach
     // Runtime::new through here, so one call covers them both -- see
     // install_line_f_decline_stub's doc for why this has to
@@ -3653,6 +3681,9 @@ fn run(opts: &Options) -> Result<i32, String> {
         None => Ok(runtime.run(&mut out, Some(&mut trace))),
     };
     drop(watchdog);
+    for error in runtime.sync_disks() {
+        eprintln!("volamos: {error}");
+    }
     let mut limit_reached = false;
     let result = match run_result {
         // The debugger's own failure, already worded.
@@ -5420,6 +5451,8 @@ mod tests {
         let mut expected = vec![
             "-V",
             "--volume",
+            "-D",
+            "--disk",
             "-a",
             "--assign",
             "--read-only",

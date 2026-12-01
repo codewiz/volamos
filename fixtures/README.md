@@ -1503,3 +1503,20 @@ under `--sanitize`.
 ```sh
 vasmm68k_mot -Fhunkexe -nosym -o fixtures/iotest fixtures/iotest.s
 ```
+
+## issue #461 fixture: `scsitest`
+
+Source: `scsitest.s` (vasm only, no `gen_*.py`). Opens `scsi.device` on the
+unit named by its first argument character, reads block 1 and checks it
+starts with `VOLA`, then writes it to block 2. The exit code says how far
+it got: 0 for success, the `io_Error` of a failed `OpenDevice` (32 no such
+unit, 50 no board), 21 or 22 for a failed or wrong read, or the `io_Error`
+of a failed write (28 write protected).
+`crates/volamos/tests/disk_e2e.rs` runs it against image files made for
+the test.
+
+### Regenerating
+
+```sh
+vasmm68k_mot -Fhunkexe -nosym -o fixtures/scsitest fixtures/scsitest.s
+```
