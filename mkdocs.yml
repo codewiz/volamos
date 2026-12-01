@@ -54,6 +54,7 @@ nav:
       - Volumes and Assigns: Volumes-and-Assigns.md
       - Supported Libraries: Supported-Libraries.md
       - Differences from vamos: Differences-from-vamos.md
+      - SAS/C Debug Information: SAS-C-Debug-Format.md
       - Examples: Examples.md
   - Help:
       - Building from Source: Building-from-Source.md

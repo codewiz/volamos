@@ -1075,3 +1075,96 @@ fn the_instruction_limit_stops_a_debugged_program_in_gdb_and_ends_the_run_with_9
     assert_eq!(code, Some(97));
     assert!(stderr.contains("instruction limit reached"), "{stderr:?}");
 }
+
+/// `hex` of the path `qXfer:exec-file:read` reports, which gdb reads
+/// with host I/O.
+const SYMBOLS_PATH_HEX: &str = "2f766f6c616d6f732f70726f6772616d2e656c66"; // /volamos/program.elf
+
+#[test]
+fn a_program_with_line_info_offers_gdb_its_debug_information_as_a_file() {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    let mut gdb = Session::start(Path::new(&format!("{fixtures}/linetest")));
+
+    assert!(
+        gdb.request("qSupported:multiprocess+")
+            .contains("qXfer:exec-file:read+")
+    );
+    // gdbstub says `m` (more may follow) after any read that returned
+    // data, and `l` for the empty read that ends it.
+    assert_eq!(
+        gdb.request("qXfer:exec-file:read::0,ff"),
+        "m/volamos/program.elf",
+        "the name that host I/O serves"
+    );
+    assert_eq!(
+        gdb.request("qXfer:exec-file:read::9,ff"),
+        "mprogram.elf",
+        "the file name can be read from an offset"
+    );
+    assert_eq!(gdb.request("qXfer:exec-file:read::20,ff"), "l");
+
+    assert_eq!(
+        gdb.request("vFile:open:6e6f7065,0,0"),
+        "F-1,02",
+        "nothing else exists: ENOENT"
+    );
+    let opened = gdb.request(&format!("vFile:open:{SYMBOLS_PATH_HEX},0,0"));
+    let fd: u32 = opened
+        .strip_prefix('F')
+        .expect("an F reply")
+        .parse()
+        .unwrap();
+    // ELF magic, 32-bit big-endian version 1; ET_EXEC, EM_68K.
+    assert_eq!(gdb.request(&format!("vFile:pread:{fd},4,0")), "F04;\x7fELF");
+    assert_eq!(
+        gdb.request(&format!("vFile:pread:{fd},4,10")),
+        "F04;\0\x02\0\x04"
+    );
+    assert_eq!(
+        gdb.request(&format!("vFile:pread:{fd},4,99999999")),
+        "F00;",
+        "past the end"
+    );
+    assert!(
+        gdb.request(&format!("vFile:fstat:{fd}"))
+            .starts_with("F40;")
+    );
+    assert_eq!(gdb.request(&format!("vFile:close:{fd}")), "F0");
+    assert_eq!(
+        gdb.request(&format!("vFile:pread:{fd},4,0")),
+        "F-1,09",
+        "closed: EBADF"
+    );
+    // Opening to write (O_WRONLY is 1) is refused: the file is read-only.
+    assert_eq!(
+        gdb.request(&format!("vFile:open:{SYMBOLS_PATH_HEX},1,0")),
+        "F-1,1e"
+    );
+    assert_eq!(
+        gdb.request("vFile:pread:63,4,0"),
+        "F-1,09",
+        "a descriptor never opened: EBADF"
+    );
+
+    gdb.send("k");
+    gdb.finish();
+}
+
+#[test]
+fn a_program_without_line_info_offers_gdb_no_file() {
+    let dir = TempDir::new("nolines");
+    let mut gdb = Session::start(&dir.write("plain", &hunk_file(&ADD_PROGRAM, 0, 0)));
+
+    assert!(
+        !gdb.request("qSupported:multiprocess+")
+            .contains("exec-file")
+    );
+    assert_eq!(gdb.request("qXfer:exec-file:read::0,ff"), "");
+    assert_eq!(
+        gdb.request(&format!("vFile:open:{SYMBOLS_PATH_HEX},0,0")),
+        ""
+    );
+
+    gdb.send("k");
+    gdb.finish();
+}

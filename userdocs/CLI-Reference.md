@@ -1882,6 +1882,31 @@ Supported:
     kind, or about libraries: subtract a library hunk's address from an
     address in it to get an offset that `m68k-amigaos-objdump -d` or
     `nm` can resolve.
+- **Source lines without `-g`.** A program built with SAS/C
+  (`DEBUG=LINE` or more) or assembled with `LINEDEBUG` carries its line
+  numbers in `LINE` debug hunks, which gdb does not read. volamos
+  gives gdb the program's symbols over the debugging connection, built
+  from those hunks, so gdb needs no file and no script:
+
+    ```console
+    $ m68k-amigaos-gdb
+    (gdb) target remote :2345
+    Reading symbols from target:/volamos/program.elf...
+    (gdb) break prog.c:25
+    Breakpoint 1 at 0x3a2e: file prog.c, line 25.
+    (gdb) continue
+    Breakpoint 1, main () at prog.c:25
+    ```
+
+    Breakpoints by line and by function, `step`, `next`, `backtrace` and
+    `list` work. gdb opens the source on the host: a name such as
+    `WORK:src/prog.c` is looked up as the program would, through its
+    [volumes and assigns](Volumes-and-Assigns.md), so give
+    [`-V`](#-v-volume-namehostdir) the volume the program was built on. Only
+    the first code hunk is covered. Variables and types are not
+    (`print`, `info locals`). A program with no `LINE` data, such as a
+    gcc build, gets no file from volamos, and gdb reads the symbols from
+    the file it is given, as above.
 - **Errors.** A run that would end with a volamos error (exit code 98 --
   see [Exit codes](#exit-codes)) stops in gdb instead, as `SIGSEGV`, or
   as `SIGABRT` for an unimplemented or failed library call, with the

@@ -39,10 +39,24 @@ fn gdb() -> Option<PathBuf> {
 /// against it, after `target remote`. Returns what gdb printed, what the
 /// program printed, and volamos's exit code.
 fn session(gdb: &PathBuf, commands: &[&str]) -> (String, String, Option<i32>) {
+    run_session(gdb, GDBDEMO, true, &[], commands)
+}
+
+/// As [`session`] for `program`, which gdb is given as its file only if
+/// `file_for_gdb`: without it, the symbols can only come from volamos.
+fn run_session(
+    gdb: &PathBuf,
+    program: &str,
+    file_for_gdb: bool,
+    volamos_flags: &[&str],
+    commands: &[&str],
+) -> (String, String, Option<i32>) {
     let mut volamos = Command::new(env!("CARGO_BIN_EXE_volamos"))
         // No `~/.volamos` of whoever runs the test.
         .env_remove("HOME")
-        .args(["--gdbserver", "0", GDBDEMO])
+        .args(["--gdbserver", "0"])
+        .args(volamos_flags)
+        .arg(program)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -63,11 +77,10 @@ fn session(gdb: &PathBuf, commands: &[&str]) -> (String, String, Option<i32>) {
     for command in commands {
         session.args(["-ex", command]);
     }
-    let out = session
-        .arg(GDBDEMO)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run gdb");
+    if file_for_gdb {
+        session.arg(program);
+    }
+    let out = session.stdin(Stdio::null()).output().expect("run gdb");
     let gdb_output = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -143,5 +156,48 @@ fn gdb_breaks_steps_and_reads_data_in_a_program_with_debug_information() {
         rest = &rest[at + text.len()..];
     }
     assert_eq!(program_output, "starting\ntotal=18 uninitialized=6\n");
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+#[ignore = "needs m68k-amigaos-gdb: on the PATH, or named by VOLAMOS_TEST_GDB"]
+fn gdb_given_no_file_gets_line_numbers_from_the_server() {
+    let gdb = gdb().expect("no m68k-amigaos-gdb on the PATH and no VOLAMOS_TEST_GDB");
+    let linetest = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/linetest");
+
+    // `linetest` has `LINE` entries for its source lines 20, 25 and 30,
+    // which gdb ignores in the hunk file itself.
+    let (output, program_output, code) = run_session(
+        &gdb,
+        linetest,
+        false,
+        // The source is named `work:linetest.s`; gdb has to find it on the host.
+        &[
+            "-V",
+            concat!("WORK:", env!("CARGO_MANIFEST_DIR"), "/../../fixtures"),
+        ],
+        &[
+            "break linetest.s:25",
+            "continue",
+            "info line 30",
+            "continue",
+        ],
+    );
+
+    for text in [
+        "Reading symbols from target:/volamos/program.elf",
+        "Breakpoint 1 at 0x",
+        "line 25.",
+        "Breakpoint 1, ",
+        "linetest.s:25",
+        "Line 30 of ",
+        "exited normally",
+    ] {
+        assert!(
+            output.contains(text),
+            "{text:?} missing in gdb's output:\n{output}"
+        );
+    }
+    assert_eq!(program_output, "Hello from linetest\n");
     assert_eq!(code, Some(0));
 }

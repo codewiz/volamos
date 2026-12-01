@@ -3842,6 +3842,17 @@ impl<C: Cpu + 'static> Runtime<C> {
             .write_u32(self.task + crate::exectask::PR_CURRENT_DIR_OFFSET, bptr);
     }
 
+    /// The host path an Amiga path (`WORK:src/x.c`, or a relative one) names
+    /// under the program's volumes and assigns, if it exists. For handing
+    /// a debugger the path of a source file, which it opens itself.
+    pub fn host_path_for(&self, amiga_path: &str) -> Option<std::path::PathBuf> {
+        self.dos
+            .vfs
+            .as_ref()?
+            .resolve(amiga_path, ResolveMode::MustExist)
+            .ok()
+    }
+
     /// Enables the `--libs-dir` override: `OpenLibrary` checks the
     /// [`LIBS_DIR_OVERRIDE_VOLUME`] volume first, before this runtime's
     /// own native/fake library resolution, for every subsequent

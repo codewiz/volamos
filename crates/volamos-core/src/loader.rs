@@ -679,6 +679,16 @@ impl HunkLineInfo {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Every entry as `(source filename, line number, hunk-relative
+    /// offset)`, ascending by offset. For building debug information
+    /// for a debugger, which wants the whole table where
+    /// [`Self::lookup`] answers one address.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, u32, u32)> {
+        self.entries
+            .iter()
+            .map(|(filename, e)| (filename.as_str(), e.line, e.offset))
+    }
 }
 
 /// Reads a big-endian `u32` from `bytes` at `pos`, or `None` if that
@@ -790,6 +800,11 @@ pub struct SymbolTable {
 }
 
 impl SymbolTable {
+    /// Every symbol as `(name, hunk-relative value)`, ascending by value.
+    pub fn entries(&self) -> &[(String, u32)] {
+        &self.entries
+    }
+
     /// Looks up the symbol whose value is the greatest one `<= offset`
     /// -- the same "greatest offset `<=` target" search as
     /// [`HunkLineInfo::lookup`], and for the same underlying reason: a

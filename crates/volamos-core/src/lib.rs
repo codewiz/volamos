@@ -14,6 +14,7 @@ pub mod battclock;
 pub mod bsdsocket;
 pub mod console;
 pub mod cpu;
+pub mod debugelf;
 pub mod diskimage;
 pub mod dispatch;
 pub mod dosanchor;

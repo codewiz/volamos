@@ -96,12 +96,19 @@ use gdbstub::target::ext::base::singlethread::{
 use gdbstub::target::ext::breakpoints::{
     Breakpoints, BreakpointsOps, SwBreakpoint, SwBreakpointOps,
 };
+use gdbstub::target::ext::exec_file::{ExecFile, ExecFileOps};
+use gdbstub::target::ext::host_io::{
+    HostIo, HostIoClose, HostIoCloseOps, HostIoErrno, HostIoError, HostIoFstat, HostIoFstatOps,
+    HostIoOpen, HostIoOpenFlags, HostIoOpenMode, HostIoOpenOps, HostIoOps, HostIoPread,
+    HostIoPreadOps, HostIoResult, HostIoStat,
+};
 use gdbstub::target::ext::monitor_cmd::{ConsoleOutput, MonitorCmd, MonitorCmdOps, outputln};
 use gdbstub::target::ext::section_offsets::{Offsets, SectionOffsets, SectionOffsetsOps};
 use gdbstub::target::{Target, TargetError, TargetResult};
 
 use volamos_core::backend::M68kCpu;
 use volamos_core::cpu::{AddressRegister, Cpu, DataRegister, FpuState, LimitKind, RunLimits};
+use volamos_core::debugelf;
 use volamos_core::dispatch::{
     DebugLimits, DebugStop, Runtime, RuntimeError, TraceEvent, is_runtime_stub,
 };
@@ -374,6 +381,10 @@ struct Debugger<'a> {
     out: &'a mut dyn Write,
     trace: &'a mut dyn FnMut(&TraceEvent),
     offsets: Option<ProgramOffsets>,
+    /// The program's debug information, served to gdb as a file.
+    symbols: Option<&'a [u8]>,
+    /// Whether gdb has the symbols file open (host I/O's descriptor).
+    symbols_open: bool,
     /// The program's own hunks, for `monitor segments`. Empty when the
     /// program was loaded through `LoadSeg`.
     program: &'a [(HunkKind, Segment)],
@@ -505,6 +516,14 @@ impl Target for Debugger<'_> {
     #[inline(always)]
     fn support_monitor_cmd(&mut self) -> Option<MonitorCmdOps<'_, Self>> {
         Some(self)
+    }
+
+    fn support_exec_file(&mut self) -> Option<ExecFileOps<'_, Self>> {
+        self.symbols.is_some().then_some(self)
+    }
+
+    fn support_host_io(&mut self) -> Option<HostIoOps<'_, Self>> {
+        self.symbols.is_some().then_some(self)
     }
 
     #[inline(always)]
@@ -1029,6 +1048,13 @@ pub fn serve(
         program: program
             .map(|(file, load)| program_segments(file, load))
             .unwrap_or_default(),
+        symbols: program.and_then(|(file, _)| {
+            debugelf::build(file, &|name| {
+                runtime
+                    .host_path_for(name)
+                    .map_or_else(|| name.to_string(), |p| p.to_string_lossy().into_owned())
+            })
+        }),
     };
     match start {
         Start::WithGdb => {
@@ -1130,6 +1156,10 @@ pub fn serve(
 struct Layout {
     offsets: Option<ProgramOffsets>,
     program: Vec<(HunkKind, Segment)>,
+    /// The program's debug information as an ELF, for gdb to fetch: see
+    /// [`volamos_core::debugelf`]. `None` when the program has no line
+    /// information, or was loaded through `LoadSeg`.
+    symbols: Option<Vec<u8>>,
 }
 
 /// Serves one gdb connection, with the guest stopped. `ended` is the
@@ -1151,6 +1181,8 @@ fn session(
         out,
         trace,
         offsets: layout.offsets,
+        symbols: layout.symbols.as_deref(),
+        symbols_open: false,
         program: &layout.program,
         breakpoints: Vec::new(),
         resume: Resume::Continue,
@@ -1571,6 +1603,125 @@ fn accept(listener: &TcpListener) -> Result<TcpStream, String> {
             }
             Err(e) => return Err(failed(e)),
         }
+    }
+}
+
+/// The name of the program's debug information as a file on the
+/// "target", which `qXfer:exec-file:read` reports and host I/O serves.
+/// gdb reads symbols from it as it would from the program file, so the
+/// user gives gdb no file.
+const SYMBOLS_PATH: &[u8] = b"/volamos/program.elf";
+
+/// The one descriptor host I/O hands out: for [`SYMBOLS_PATH`].
+const SYMBOLS_FD: u32 = 7;
+
+impl Debugger<'_> {
+    /// The debug information behind descriptor `fd`.
+    fn symbols_file(&self, fd: u32) -> HostIoResult<&[u8], Self> {
+        self.symbols
+            .filter(|_| fd == SYMBOLS_FD && self.symbols_open)
+            .ok_or(HostIoError::Errno(HostIoErrno::EBADF))
+    }
+}
+
+/// Copies the part of `data` that `offset` and `count` ask for into `buf`.
+fn read_range(data: &[u8], offset: u64, count: usize, buf: &mut [u8]) -> usize {
+    let from = usize::try_from(offset).unwrap_or(usize::MAX);
+    let part = data.get(from..).unwrap_or(&[]);
+    let n = part.len().min(count).min(buf.len());
+    buf[..n].copy_from_slice(&part[..n]);
+    n
+}
+
+impl ExecFile for Debugger<'_> {
+    fn get_exec_file(
+        &self,
+        _pid: Option<gdbstub::common::Pid>,
+        offset: u64,
+        length: usize,
+        buf: &mut [u8],
+    ) -> TargetResult<usize, Self> {
+        Ok(read_range(SYMBOLS_PATH, offset, length, buf))
+    }
+}
+
+impl HostIo for Debugger<'_> {
+    fn support_open(&mut self) -> Option<HostIoOpenOps<'_, Self>> {
+        Some(self)
+    }
+
+    fn support_close(&mut self) -> Option<HostIoCloseOps<'_, Self>> {
+        Some(self)
+    }
+
+    fn support_pread(&mut self) -> Option<HostIoPreadOps<'_, Self>> {
+        Some(self)
+    }
+
+    fn support_fstat(&mut self) -> Option<HostIoFstatOps<'_, Self>> {
+        Some(self)
+    }
+}
+
+impl HostIoOpen for Debugger<'_> {
+    fn open(
+        &mut self,
+        filename: &[u8],
+        flags: HostIoOpenFlags,
+        _mode: HostIoOpenMode,
+    ) -> HostIoResult<u32, Self> {
+        // Only the symbols exist, and only to read: gdb opens nothing
+        // else.
+        let writes = HostIoOpenFlags::O_WRONLY | HostIoOpenFlags::O_RDWR | HostIoOpenFlags::O_CREAT;
+        if filename == SYMBOLS_PATH && flags.intersects(writes) {
+            Err(HostIoError::Errno(HostIoErrno::EROFS))
+        } else if filename == SYMBOLS_PATH {
+            self.symbols_open = true;
+            Ok(SYMBOLS_FD)
+        } else {
+            Err(HostIoError::Errno(HostIoErrno::ENOENT))
+        }
+    }
+}
+
+impl HostIoClose for Debugger<'_> {
+    fn close(&mut self, fd: u32) -> HostIoResult<(), Self> {
+        self.symbols_file(fd)?;
+        self.symbols_open = false;
+        Ok(())
+    }
+}
+
+impl HostIoPread for Debugger<'_> {
+    fn pread(
+        &mut self,
+        fd: u32,
+        count: usize,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> HostIoResult<usize, Self> {
+        Ok(read_range(self.symbols_file(fd)?, offset, count, buf))
+    }
+}
+
+impl HostIoFstat for Debugger<'_> {
+    fn fstat(&mut self, fd: u32) -> HostIoResult<HostIoStat, Self> {
+        let size = self.symbols_file(fd)?.len() as u64;
+        Ok(HostIoStat {
+            st_dev: 0,
+            st_ino: 0,
+            st_mode: HostIoOpenMode::empty(),
+            st_nlink: 1,
+            st_uid: 0,
+            st_gid: 0,
+            st_rdev: 0,
+            st_size: size,
+            st_blksize: 4096,
+            st_blocks: size.div_ceil(512),
+            st_atime: 0,
+            st_mtime: 0,
+            st_ctime: 0,
+        })
     }
 }
 
