@@ -1900,8 +1900,9 @@ Supported:
 
     Breakpoints by line and by function, `step`, `next`, `backtrace` and
     `list` work. SAS/C built with `DEBUG=SYMBOL` or `FULL` adds the
-    functions `static` ones included, their parameters and locals
-    (`info args`, `info locals`, `print`, `up`, `down`, `finish`), and
+    functions (`static` ones included), their parameters and locals
+    (`info args`, `info locals`, `print`, `up`, `down`, `finish`), the
+    global and file-scope `static` variables (`print`, `set var`), and
     their types: the basic types, pointers, arrays, structures and
     typedefs. gdb opens the source on the host: a name such as
     `WORK:src/prog.c` is looked up as the program would, through its
@@ -1909,10 +1910,12 @@ Supported:
     [`-V`](#-v-volume-namehostdir) the volume the program was built on.
     The format is described in [SAS/C Debug Information](SAS-C-Debug-Format.md).
 
-    Not covered: global and `static` variables at file scope, unions,
-    bit-fields, arrays inside structures, a program with more than one code
-    hunk (only the first is used), and a variable that moves between
-    registers in optimised code. Unwinding relies on SAS/C's habit of
+    Not covered: unions, bit-fields, arrays inside structures, a program
+    with more than one code hunk (only the first is used), and a variable
+    that moves between registers in optimised code. A file-scope variable
+    needs the program linked with `ADDSYM`, so that a symbol gives the base
+    of its module's data, and a `static` is placed only if the module also
+    exports a variable of the same kind (data or BSS). Unwinding relies on SAS/C's habit of
     pushing a call's arguments and popping them again, and in a function
     that pushes for several calls and pops once at the end, a caller's
     locals can show the wrong values (`up` from inside the callee). A

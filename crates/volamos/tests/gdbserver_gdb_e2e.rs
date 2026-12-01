@@ -211,6 +211,8 @@ fn gdb_given_no_file_shows_the_parameters_and_locals_of_a_sasc_program() {
     // `triple()` is `static`, so no `HUNK_SYMBOL` names it: only the
     // `SRC6` block does, with its parameter `n` in D7 and local `r` on the
     // stack. `main()`'s `i` and `total` are seen from `triple()`'s caller.
+    // The globals and the `static calls` are in the data hunk, whose base
+    // comes from the exported variables' symbols.
     let (output, program_output, code) = run_session(
         &gdb,
         &format!("{fixtures}/sasc_debug"),
@@ -224,6 +226,10 @@ fn gdb_given_no_file_shows_the_parameters_and_locals_of_a_sasc_program() {
             "bt",
             "up",
             "info locals",
+            "print/x initialized",
+            "print origin",
+            "print &uninitialized",
+            "print &calls",
             "delete",
             "continue",
         ],
@@ -240,6 +246,12 @@ fn gdb_given_no_file_shows_the_parameters_and_locals_of_a_sasc_program() {
         " in main () at ",
         "i = 0",
         "total = 0",
+        // Data, a structure, BSS and a `static` in BSS, at the program's
+        // own addresses.
+        "= 0x2a",
+        "{x = 1, y = 2}",
+        "(int *) 0x",
+        "(int *) 0x",
         "exited normally",
     ];
     let mut rest = output.as_str();

@@ -71,18 +71,20 @@ name = "ab\000\000\000\000\000"
 pp = 0x9fff94
 ```
 
-**Not covered:** file-scope variables (globals and `static`s), unions,
-bit-fields, arrays inside structures, programs with more
-than one code hunk (only the first is used), and variables that move between
+File-scope variables, the globals and the `static`s, work too (`print
+initialized`, `set var calls = 7`), see
+[File-scope variables](#file-scope-variables) below.
+
+**Not covered:** unions, bit-fields, arrays inside structures, programs with
+more than one code hunk (only the first is used), and variables that move between
 registers in optimised code. A variable of a type that is not covered is
 left out, not shown wrongly. The stack frame has one more limit, described
 under [The stack frame](#the-stack-frame).
 
-A prototype that also did globals and statics, as a Python converter with a
-gdb script, is in the draft
-[pull request #494](https://github.com/sidick/volamos/pull/494). The format
-below was reverse engineered while writing it, and the real SAS/C 6.58
-blocks in its tests are the evidence for the layouts.
+The format below was reverse engineered with `dumpobj -d` as the oracle, and
+the real SAS/C 6.58 blocks in the decoder's tests are the evidence for the
+layouts. The first working prototype, a Python converter with a gdb script,
+is in the draft [pull request #494](https://github.com/sidick/volamos/pull/494).
 
 ## The blocks
 
@@ -264,12 +266,16 @@ the symbol's value minus the variable's offset in its module. A `static`
 shares the base of its kind. A module with no exported variable of a kind
 gives no way to place that kind's variables, so they are left out.
 
-gdb is told where the hunk is loaded by the script: volamos loads the hunks
-one after another, so a data hunk is the code hunk's address plus the sizes
-of the hunks before it (the sizes in `HUNK_HEADER`, which count the BSS).
-The script cannot ask gdb where its own data symbols are: in gdb's view of
-a hunk file every section starts at 0 and the data symbols of a SAS/C
-executable come out at the code's address.
+volamos gives gdb the variables at the hunks' **linked** addresses, the
+layout the linker made: the hunks one after another from 0, each of the size
+`HUNK_HEADER` gives it (which counts the BSS). The ELF has a `.data` section
+(no contents) at the first data hunk's linked address and a `.bss` at the
+first BSS hunk's, and gdb moves them by the `qOffsets` the gdbserver reports,
+the same that places the code. gdb moves only the first hunk of each kind, so
+a variable in any other data hunk is left out. (gdb cannot be asked where its
+own data symbols of a hunk file are: it puts every section of one at 0, and
+the data symbols of a SAS/C executable come out at the code's address. Giving
+it a section at the right linked address avoids asking.)
 
 ### The stack frame
 
