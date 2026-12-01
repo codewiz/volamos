@@ -1903,15 +1903,19 @@ Supported:
     functions (`static` ones included), their parameters and locals
     (`info args`, `info locals`, `print`, `up`, `down`, `finish`), the
     global and file-scope `static` variables (`print`, `set var`), and
-    their types: the basic types, pointers, arrays, structures and
-    typedefs. gdb opens the source on the host: a name such as
+    their types: the basic types, `void`, pointers and arrays to any depth,
+    structures, unions, bit-fields, enumerations, pointers to functions
+    and typedefs, which may be members of each other, and the `static`s
+    declared in a function, with the structures, unions, enumerations and
+    typedefs it declares, and the variables of its blocks (`{ ... }`), which
+    gdb shows only while the program is inside them. gdb opens the source on the host: a name such as
     `WORK:src/prog.c` is looked up as the program would, through its
     [volumes and assigns](Volumes-and-Assigns.md), so give
     [`-V`](#-v-volume-namehostdir) the volume the program was built on.
     The format is described in [SAS/C Debug Information](SAS-C-Debug-Format.md).
 
-    Not covered: unions, bit-fields, arrays inside structures, a program
-    with more than one code hunk (only the first is used), and a variable
+    Not covered: the parameters of a function type (gdb sees `int (*)()`), a
+    program with more than one code hunk (only the first is used), and a variable
     that moves between registers in optimised code. A file-scope variable
     needs the program linked with `ADDSYM`, so that a symbol gives the base
     of its module's data, and a `static` is placed only if the module also

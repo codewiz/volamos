@@ -60,24 +60,28 @@ total = 0
 ```
 
 `print`, `info args`, `info locals`, `up`/`down` and `finish` work, with the
-basic types, pointers, arrays, structures with their members, and typedefs
-of these:
+basic types, `void` pointers, pointers and arrays to any depth (`char **argv`,
+`char *a[3]`, `int m[2][3]`), pointers to functions, structures, unions,
+bit-fields and enumerations, with their members, and typedefs of all of
+these. A member may itself be any of them, an array or a union, say:
 
 ```console
-(gdb) info locals
-p = {x = 1, y = 2}
-arr = {4, 5, 6}
-name = "ab\000\000\000\000\000"
-pp = 0x9fff94
+(gdb) print *r
+$1 = {arr = {4, 5, 6, 7}, name = "ab\000\000\000\000\000", m = 7,
+  un = {i = 16909060, c = "\001\002\003\004"}, bf = {a = 5, b = 17, c = -3},
+  col = GREEN, fn = 0x3cd0 <bump>, data = 0x9fff98, words = 0x9fff90}
+(gdb) print *r->words@2
+$2 = {0x4fb8 "ab", 0x4fbc "cd"}
 ```
 
-File-scope variables, the globals and the `static`s, work too (`print
-initialized`, `set var calls = 7`), see
+File-scope variables, the globals and the `static`s, work too, and so do the
+`static`s declared in a function (`print initialized`, `set var calls = 7`,
+`info locals` in a function with a `static seen`): see
 [File-scope variables](#file-scope-variables) below.
 
-**Not covered:** unions, bit-fields, arrays inside structures, programs with
-more than one code hunk (only the first is used), and variables that move between
-registers in optimised code. A variable of a type that is not covered is
+**Not covered:** the parameters of a function type (SAS/C does not record
+them: gdb sees `int (*)()`), programs with more than one code hunk (only the
+first is used), and variables that move between registers in optimised code. A variable of a type that is not covered is
 left out, not shown wrongly. The stack frame has one more limit, described
 under [The stack frame](#the-stack-frame).
 
@@ -143,32 +147,102 @@ parameters and locals.
 
 The function map follows immediately: one **FMAP** per function.
 
-### FMAP, 7 bytes
+### FMAP, 7 bytes (11 for a function with blocks)
 
 | Size | |
 | --- | --- |
-| u8 | last line − first line |
+| u8 | bit `0x80`: the function has blocks; the other seven bits: last line − first line |
 | u32 | offset of the function's FUNC record |
+| u32 | *only if the first byte has `0x80`*: the offset of the function's **last** BLK (see [BLK](#blk-blocks)) |
 | u16 | first line |
+
+The FMAPs follow one another, so a reader that steps through them 7 bytes at a
+time is lost at the first function that has a block, and finds the next
+functions at the wrong places.
 
 ### FUNC, 26 bytes
 
 | Offset | Size | |
 | --- | --- | --- |
-| 0 | u16 | what follows the record: `0x08` parameters, `0x80` locals (more bits for aggregates and others) |
-| 2 | u16 | not yet understood |
+| 0 | u16 | what follows the record, each a chain of records, in this order: `0x08` parameters, `0x10` TAGs, `0x20` typedefs, `0x40` `static`s, `0x80` locals |
+| 2 | u16 | not yet understood (0 in every sample, see below) |
 | 4 | u16 | name (offset into the string table) |
-| 6 | u32 | attr (`0x11200002` for an external function, `0x01200002` for a static one) |
+| 6 | u32 | attr: the low byte is the type the function **returns** (`02` for `int`, `05` for `double`, `07` for `void`); the rest are flags, below |
 | 10 | u32 | the function's code offset in the module |
-| 14 | u16 | not yet understood |
-| 16 | u16 | `afstrt` (dumpobj's name): the bytes of stack the function uses below its return address, the stack locals and the saved registers together (16 for four saved registers, 68 for 68 bytes of locals, 16 for 8 of each) |
-| 18 | u16 | not yet understood |
-| 20 | u16 | `prmsiz`: bytes of parameters on the stack |
+| 14 | u16 | not yet understood (0 in every sample) |
+| 16 | u16 | `afstrt` (dumpobj's name): the bytes of stack the function uses below its return address, the stack locals and the saved registers together (16 for four saved registers, 68 for 68 bytes of locals, 16 for 8 of each). Saved FP registers count 12 bytes each |
+| 18 | u16 | not yet understood (0 in every sample) |
+| 20 | u16 | `prmsiz`: bytes of parameters, 4 for each (`int f(int a, char **v)` has 8) |
 | 22 | u16 | registers saved: bit *n* is D0-D7, A0-A7 as 0-15 |
-| 24 | u16 | floating-point registers saved |
+| 24 | u16 | FP registers saved: bit *n* is FP*n* (`0x00c0` for FP6 and FP7, with `CPU=68030 MATH=68881`) |
 
-The parameters, then the locals, follow as **ID** records, each chain ending
-at the first ID without the "next" flag.
+The flags of the attr (above the return type in the low byte):
+
+| attr | |
+| --- | --- |
+| `0x10000000` | external (`0x11200002`); a `static` function has `0x01200002` |
+| `0x00200000` | always set |
+| `0x00080000` | `__stdargs` (and `...`) |
+| `0x00400000` | `__regargs` (together with `0x00080000`) |
+| `0x00000800` | `__saveds` |
+| `0x00000100` | `__interrupt` |
+| `0x00000010` | `__asm` (parameters in the registers the declaration names) |
+
+None of these was needed to read the variables, but they mean what they say:
+the compiler's `scdebug.library` (the debug generator) builds them from the
+function's declaration. The three fields marked "not yet understood" were
+**zero in every function compiled**, with `__saveds`, `__interrupt`,
+`__asm`, `__regargs`, `...`, FP code, local typedefs and structures, nested
+blocks, `static`s, and a prototype with `void`, and are most likely reserved.
+
+The chains follow as **ID** records (and TAGs and their members), each ending
+at the first record without the "next" flag. Read them in that order: a
+function with a `static`, or with a structure, union, enumeration or typedef of
+its own, has chains between the parameters and the locals, and taking the first
+chain after the parameters for the locals shows the wrong variables. The TAGs
+are followed by their members or enumerators, as in the global list, and the
+typedefs are IDs. A variable that uses one of them refers to it by offset, as
+usual, so what matters is knowing how long each chain is.
+
+The `static`s are IDs like the file-scope ones (see
+[File-scope variables](#file-scope-variables)): their last field is an offset in
+the module's data or BSS, not on the stack. The compiler also adds a `static`
+for each local aggregate that is initialised (`struct pt p = { 1, 2 };`): a
+template, named `?_s_p`, that `p` is copied from. It is not a variable of the
+program, and is left out.
+
+### BLK: blocks
+
+A block (`{ ... }` with variables of its own, declared inside a function) is
+a `BLK`. It is not in the function's chains: the FMAP gives the function's
+**last** block, and each block links back to the one before it at its level,
+so a reader finds the blocks from the last to the first.
+
+| Size | |
+| --- | --- |
+| u8 | flags: `0x10` the block has variables, `0x20` a link to the block before it follows, `0x40` a link to the last block inside it follows |
+| u16 | not yet understood (0) |
+| u16 | the offset of the block's variables: a chain of IDs, as the function's locals |
+| u32 | *if `0x40`*: the offset of the last block inside this one |
+| u32 | *if `0x20`*: the offset of the block before this one, at the same level |
+| u16 | first line |
+| u16 | last line |
+
+The record is 9, 13 or 17 bytes. The link to the block inside comes first and
+the one to the block before second, although `dumpobj` prints them the other
+way (the bytes are the authority: its output also leaves a block out,
+one of the blocks it names as inside another).
+
+The block's range is in **source lines**, not addresses: the code of the
+block is that of the instructions with those lines in the `LINE` table, from
+the first to the one before the next line outside it, which is how volamos
+gives gdb a range for it. Two blocks may declare variables with the same
+name, and the innermost one is the one gdb shows while the pc is in it. The
+range is a good guess and not exact: a `for` loop's condition and increment
+can be compiled after its body, with the loop's line. A block with no code
+of its own (no instruction has any of its lines) has its variables left out,
+as they are never live, and the blocks inside it are shown in the one around
+it.
 
 ### ID, 13 bytes (plus 4 for a structure or typedef, plus CTX records for deeper pointers and arrays)
 
@@ -193,9 +267,12 @@ Basic types (the attr's low byte; `0x08` is added for unsigned):
 | `0x00` | char | `0x02` | int (32 bits) |
 | `0x81` | short | `0x82` | long |
 | `0x04` | float | `0x05` | double |
+| `0x07` | void | | |
 
 `int` and `long` are both 32 bits here but are distinct types. The `OPTS`
-block records `sizeof(int)` for the module.
+block records `sizeof(int)` for the module. `void` appears only behind a
+pointer (`void *`) or as what a function returns; there is no variable of
+type `void`. `long double` is a `double`, and `long long` a `long`.
 
 An ID with the context flag (`0x20`) is followed at once by a chain of `CTX`
 records. The declarator's levels are listed **from the outside in**, and if
@@ -210,42 +287,111 @@ the outermost is a pointer it is the ID's `0x10` flag instead of a CTX:
 | `char (*pa)[3]` | yes | ARRAY 3 |
 | `int m[2][3]` | | ARRAY 2, ARRAY 3 |
 | `int *ip[2][4]` | | ARRAY 2, ARRAY 4, PTR |
+| `int (*fn)(void *)` | yes | FUNC |
+| `void (**ff)(void)` | yes | PTR, FUNC |
 
-A CTX is one byte, `02` for a pointer or `04` for an array, plus `08` if
-another CTX follows it; an array is followed by a u32 length, `0xFFFFFFFF` if
-it has none (`extern int a[];`). `dumpobj -d` shows them as `CTX : PTR` and
-`CTX : ARRAY length3 next`.
+A CTX is one byte, `02` for a pointer, `04` for an array or `01` for a function
+(that returns the type), plus `08` if another CTX follows it; an array is
+followed by a u32 length, `0xFFFFFFFF` if it has none (`extern int a[];`).
+`dumpobj -d` shows them as `CTX : PTR`, `CTX : FUNC` and
+`CTX : ARRAY length3 next`. The parameters of a function are not recorded.
+The attr's low byte is the type that the whole declarator is made of (what a
+function returns, what a pointer points to, the elements of an array).
 
-### TAG and MEM: structures
+### TAG and MEM: structures, unions and enumerations
 
-A structure is a `TAG`, shaped like an ID: u8 flags, u16 (unknown), u16 name
-and u32 attr, then a u32 **size in bytes** where an ID has its location. If
-bit `0x10` of its flags is set its members follow immediately, one `MEM` after
-another until one without the "next" flag:
+A `TAG` is shaped like an ID: u8 flags, u16 (unknown), u16 name and u32 attr,
+then a u32 **size in bytes** where an ID has its location. What it declares
+is in the attr:
+
+| attr | |
+| --- | --- |
+| top byte has `0x10` (`0x10000090`, `0x10200090`) | a structure |
+| the same, with bit `0x01` of the low byte (`0x10000091`) | a **union** |
+| no `0x10` in the top byte, low byte `02` (`0x00000002`) | an **enumeration** |
+
+A structure or a union is followed, if bit `0x10` of its flags is set, by its
+members, one `MEM` after another until one without the "next" flag. The members
+of a union are all at offset 0.
+
+An **enumeration** is followed by its enumerators, as IDs, one for each,
+until one without the "next" flag. The enumerator's value is where an ID has
+its location (`-2` is stored as such). A variable of the type refers to the TAG
+as to a structure (flag `0x04`, the TAG's offset), with the attr `02`.
+
+A `MEM` is like an ID, but its flag bits are **not** the same:
+
+| Flag | ID | MEM |
+| --- | --- | --- |
+| `0x01` | | a structure, union or enumeration: its TAG's offset follows the name |
+| `0x02` | next | |
+| `0x04` | a structure, union or enumeration (offset follows) | pointer |
+| `0x08` | "aggrn" | context: CTX records follow |
+| `0x10` | pointer | next |
+| `0x20` | context: CTX records follow | typedef: the typedef's offset follows the name |
+| `0x40` | typedef (offset follows) | bit-field |
 
 | Offset | Size | |
 | --- | --- | --- |
-| 0 | u8 | flags: `0x01` the member is a structure (a u32 TAG offset follows the name), `0x04` pointer, `0x10` next |
+| 0 | u8 | flags, as above |
 | 1 | u16 | not yet understood |
 | 3 | u16 | name |
-| 5 | u32 | *only if flag `0x01`*: the offset of the member's structure TAG |
+| 5 | u32 | *only with flag `0x01` or `0x20`*: the offset of the member's TAG or typedef |
 | 5 or 9 | u32 | attr: the member's basic type, as in an ID |
-| 9 or 13 | u32 | the member's byte offset in the structure |
+| 9 or 13 | u32 | the member's byte offset in the structure; for a bit-field see below |
+
+The pointer and array levels of a member are written as in an ID, with the
+flag `0x04` for an outermost pointer and CTX records after the MEM, so a
+member can be `char name[8]`, `int *ips[2]`, `char **words` or
+`int (*fn)(void *)`, and a member can have a typedef type.
 
 A pointer to the structure itself (`struct node *next`) is just a MEM with
-flags `0x01 | 0x04` and the offset of its own TAG, so a decoder has to keep
-track of which structures it is already inside.
+the pointer and structure flags and the offset of its own TAG, so a decoder
+has to keep track of which structures it is already inside.
+
+#### Bit-fields
+
+A bit-field MEM has flag `0x40` and is **15 bytes** long: the last u32 is not
+a byte offset but
+
+| Offset | Size | |
+| --- | --- | --- |
+| 0 | u8 | the bit offset of the field |
+| 1 | u8 | its width in bits |
+| 2 | u16 | not yet understood (0) |
+
+and a u16 follows it, the **byte offset** of the position the bit offset is
+counted from. The bits are numbered from the **most significant** bit of the
+byte: the first field of `struct { unsigned a:3; unsigned b:5; int c:8; }` has
+bit offset 0 and, set to 5, is the top three bits of the first byte (`101`),
+and the fields go on in that order (`0xB1 0xFD` for 5, 17 and -3). A field
+may run on past the type it is declared as: in a structure with `unsigned
+a:3; int b:3; unsigned char c:2; char d:2; unsigned short e:4; short f:4`,
+the bit offsets are 0, 3, 6, 8, 10, 14. A field that does not fit in the
+rest of its unit starts at the next boundary of its type, which a bit offset
+cannot say (`char pad; unsigned x:4;` has `x` at byte 2, bit offset 0), so
+each field has the byte offset too.
+
+The **attr** of a bit-field does not say what it was declared as. Its low three
+bits are the size class of the structure's storage unit (0 for one byte, 1 for
+two, 2 for four), `0x08` means unsigned and `0x40` signed, and `0x80` means
+the field reaches past the first byte. A plain `int`, `char` or `short`
+bit-field is **unsigned** in SAS/C (`int a:3` set to -2 reads back as 6), and
+only `signed int` is signed, so a field is signed if and only if `0x40` is set.
+Its declared type is not recorded either, so gdb is given the type of the unit,
+`unsigned int` for a field declared `unsigned long` or `unsigned char`, and
+`ptype` shows that.
 
 A **typedef** is an ID in the TDEFS list (the GIH tells where). Its attr gives
 a basic type, or it points at a structure; `0x08` ("aggrn", which `dumpobj`
 reports as "the IDAGGRN bit") means the structure is the TAG immediately
 after the ID. A variable declared with the typedef has flag `0x40` and the
-typedef's offset.
+typedef's offset. A typedef can be of a pointer or a function pointer, with CTX
+records after it (`typedef void (*handler)(int);`).
 
-Not decoded: the `TAGS` and `PPS` lists themselves (the GIH locates them),
-unions, bit-fields, and a MEM that is an array or has a typedef type (their
-flag bits aren't known). A structure containing one of these is left out, and
-so are the variables of that type.
+Not decoded: the `TAGS` and `PPS` lists themselves (the GIH locates them).
+A variable whose type contains something not decoded is left out, and so is
+a structure that does.
 
 ### File-scope variables
 
@@ -277,6 +423,11 @@ own data symbols of a hunk file are: it puts every section of one at 0, and
 the data symbols of a SAS/C executable come out at the code's address. Giving
 it a section at the right linked address avoids asking.)
 
+The `static`s declared in a function are the same: IDs in the function's own
+chain (see [FUNC](#func-26-bytes)), with module data or BSS offsets and the
+same attr bits. They are placed like the file-scope ones, from the same base,
+and are in scope in their function only (`info locals` shows them).
+
 ### The stack frame
 
 SAS/C code has **no frame pointer**: it does not use `link a5` (checked on
@@ -289,7 +440,7 @@ pointer at entry downwards, is:
 | entry sp + 4 | the first parameter, if it is passed on the stack |
 | entry sp | the return address |
 | entry sp - 4, -8, ... | the stack locals (`offset` in an ID) |
-| below the locals | the registers the function saves, the lowest register at the lowest address (`movem.l regs,-(sp)` or `move.l reg,-(sp)`) |
+| below the locals | the saved FP registers, 12 bytes each (`fmovem.x fp6-fp7,-(sp)`), then the saved registers, the lowest register at the lowest address (`movem.l regs,-(sp)` or `move.l reg,-(sp)`) |
 
 A prologue is a stack check, then room for the locals (`subq`/`suba #n,sp`),
 then the register save. `afstrt` is the size of locals and saved registers

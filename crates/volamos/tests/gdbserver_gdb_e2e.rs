@@ -231,6 +231,27 @@ fn gdb_given_no_file_shows_the_parameters_and_locals_of_a_sasc_program() {
             "print &uninitialized",
             "print &calls",
             "delete",
+            // A block with a variable of its own, in a function with a local
+            // structure and typedef: the block's `inner` is a local while
+            // the line is in it.
+            "break sasc_debug.c:42",
+            "continue",
+            "info locals",
+            "delete",
+            // A structure with an array, a typedef, a union, bit-fields, an
+            // enumeration, a function pointer and pointers, seen from
+            // `look()`, after its prologue has moved the argument.
+            "break look",
+            "continue",
+            "next",
+            "print r->arr",
+            "print/x r->un",
+            "print r->bf",
+            "print r->col",
+            "print r->fn",
+            "print *r->words@2",
+            "print fixed",
+            "delete",
             "continue",
         ],
     );
@@ -241,6 +262,8 @@ fn gdb_given_no_file_shows_the_parameters_and_locals_of_a_sasc_program() {
         "sasc_debug.c:",
         "n = 0",
         "r = 0",
+        // `seen`, a `static` in `triple()`, is one of its locals as gdb sees it.
+        "seen = 0",
         "#0  triple (n=0) at ",
         "#1  0x",
         " in main () at ",
@@ -252,6 +275,18 @@ fn gdb_given_no_file_shows_the_parameters_and_locals_of_a_sasc_program() {
         "{x = 1, y = 2}",
         "(int *) 0x",
         "(int *) 0x",
+        "Breakpoint 2, scoped (a=5)",
+        "inner = 6",
+        "t = 5",
+        "s = {p = 5, q = 6}",
+        "Breakpoint 3, look",
+        "= {4, 5, 6, 7}",
+        "i = 0x1020304",
+        "{a = 5, b = 17, c = -3}",
+        "= GREEN",
+        "<bump>",
+        "\"ab\"",
+        "{a = 5, b = 17, c = -3}",
         "exited normally",
     ];
     let mut rest = output.as_str();

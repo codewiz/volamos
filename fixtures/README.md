@@ -1463,9 +1463,15 @@ names `gdbdemo.c` without a path). Used by
 functions, parameters, locals and file-scope variables (the `SRC6`
 block: see `userdocs/SAS-C-Debug-Format.md`). A `static` function
 `triple()` with a parameter and a local, called three times from a loop in
-`main()`, and a `printf()`; a data global, a BSS global, a structure, and a
-`static` in BSS. Prints `total=9`, exit 0 (the return value checks that the
-globals ended with the values they should). The binary includes SAS/C's startup
+`main()`, and a `printf()`; a data global, a BSS global, a structure, a
+`static` in BSS and one in a function; `scoped()`, with a local typedef and
+structure and a block that declares a variable of its own; and a
+`struct rec` in `main()` with
+an array, a typedef, a union, bit-fields (and an initialised one with a
+negative field), an enumeration, a function pointer, a `void *` and a
+`char **` among its members, read through `look()`. Prints `total=9`, exit 0
+(the return value checks that the globals and the structure ended with the
+values they should). The binary includes SAS/C's startup
 code and library, as a compiler's output does.
 
 Source of truth: `sasc_debug.c`, built with SAS/C itself (under volamos,
