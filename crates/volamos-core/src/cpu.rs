@@ -165,12 +165,35 @@ pub struct RunLimits {
     /// Raised from another thread (`--timeout`'s watchdog) to stop the
     /// run at the next check; `None` when nothing will raise it.
     pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Counts the run's switches between guest and host code: a CPU
+    /// sharing these limits adds one when [`Cpu::run`] starts executing
+    /// instructions and one when it returns to the host (a library
+    /// call, the exit stub, or a limit). So the count is odd while
+    /// guest instructions are running and even while the run is in host
+    /// code, from 0 before the first instruction. A `System()` child's
+    /// CPU runs inside the parent's handler, on the same thread, and
+    /// keeps the parity right by the same two increments.
+    ///
+    /// This is how `--timeout`'s watchdog (issue #471) tells a slow
+    /// guest from a blocked one after raising [`Self::stop`]: a value
+    /// that is even and unchanged for a whole grace period is one host
+    /// call that has been waiting on the host the whole time, which no
+    /// stop flag can end. Any other value means the CPU is executing
+    /// instructions, and will see the flag at its next check, however
+    /// long that takes.
+    pub phase: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl RunLimits {
     /// Whether these limits can ever stop a run.
     pub fn active(&self) -> bool {
         self.max_instructions.is_some() || self.stop.is_some()
+    }
+
+    /// Whether [`Self::phase`]'s `phase` reading means the run is in
+    /// host code rather than executing guest instructions.
+    pub fn phase_is_host(phase: u64) -> bool {
+        phase.is_multiple_of(2)
     }
 }
 

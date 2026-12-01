@@ -11,7 +11,11 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--max-instructions N] [--jit|--no-jit] [--clock-mhz N] [--sanitize]
         [--sanitize-uninit] [--sanitize-lowmem] [--sanitize-wild]
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
-        [--emu68-debug] [--stack-report] [--net] [--workbench] [--shell] <program> [args...]
+        [--emu68-debug] [--stack-report] [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net]
+        [--workbench] [--shell] [--config FILE|--no-config]
+        <program> [args...]
+volamos --completions bash|elvish|fish|powershell|zsh
+volamos --man-page
 ```
 
 `volamos --help` prints this same reference from the binary itself, and
@@ -34,7 +38,8 @@ the next token is `<program>` no matter what it looks like).
 
 Every flag below can also be given a default value in `~/.volamos`/
 `.volamos` instead of retyping it every run — see
-[Configuration Files](Configuration.md).
+[Configuration Files](Configuration.md). `--config` and `--no-config`
+choose which of those files are read.
 
 ## Exit codes
 
@@ -701,10 +706,19 @@ $ echo $?
 97
 ```
 
+A program that sleeps in library calls between a few instructions (a
+`Delay()` loop, with each sleep shorter than the second below) is
+stopped by `--timeout` as the call it is in returns, with the same
+report. So is a program that is running slowly -- under
+`--sanitize`, or on a loaded machine: `--timeout` decides by whether
+the program is executing instructions, not by how fast, and a program
+that is gets the report above with its location, however long its
+next check takes to come round.
+
 A program blocked inside a library call that waits on the host, such
 as reading the console or waiting on a socket, isn't running
-instructions. `--timeout` ends it one second after the deadline,
-without a guest location
+instructions. `--timeout` ends it once that one call has been waiting
+for a second past the deadline, without a guest location
 (`timed out after 5s, while blocked in a library call waiting on the
 host`). The terminal is restored and the temporary `RAM:` is removed
 either way. The config keys are `TIMEOUT` and `MAX_INSTRUCTIONS`.
@@ -1739,6 +1753,218 @@ together. Printed to stderr, like every other instrumentation flag's
 exit report, so it never mixes into the guest program's own stdout
 output.
 
+## `--gdbserver [ADDR:]PORT`
+
+Debugs the program with **gdb**. volamos loads the program, then waits
+for a debugger to connect on TCP port `PORT` before the program's first
+instruction runs. The address it listens on is printed to stderr;
+`--gdbserver 0` picks a free port.
+
+`PORT` alone, or `:PORT`, listens on the loopback interface,
+`127.0.0.1`, which only programs on the same machine can reach. `ADDR:PORT` names another
+interface, as an IP address or a host name (its IPv4 address, if it has
+one): `--gdbserver 0.0.0.0:2345`
+listens on all of them, which is what a container needs for a gdb
+outside it. Anyone who can reach the
+port can read and modify the program's memory, so other interfaces must
+be requested explicitly.
+
+Build the program with `-g`, start it in one terminal:
+
+```console
+$ volamos --gdbserver 2345 hello
+volamos: gdbserver: waiting for gdb on 127.0.0.1:2345
+```
+
+and attach a gdb that reads hunk executables, such as the
+`m68k-amigaos-gdb` of [m68k-amigaos-gcc](https://github.com/AmigaPorts/m68k-amigaos-gcc),
+in another terminal, with the same file for its symbols:
+
+```console
+$ m68k-amigaos-gdb hello
+(gdb) target remote :2345
+0x00003604 in start ()
+(gdb) break triple
+Breakpoint 1 at 0x36e0: file hello.c, line 11.
+(gdb) continue
+Breakpoint 1, triple (n=1) at hello.c:11
+11	    uninitialized += n;
+(gdb) bt
+#0  triple (n=1) at hello.c:11
+#1  0x00003746 in main () at hello.c:20
+(gdb) print initialized
+$1 = 42
+(gdb) finish
+Value returned is $2 = 3
+(gdb) next
+21	        printf("i=%d total=%d\n", i, total);
+```
+
+Supported:
+
+- **Registers and memory.** Read and write D0-D7, A0-A7, SR, PC and, with
+  [`--fpu`](#-fpu-no-fpu), the FPU registers; read and write guest
+  memory. gdb's accesses are not [`--sanitize`](#-sanitize) events, and
+  a byte gdb has written counts as initialized. The sanitizer's stack
+  tracking does not follow a PC or SP changed from gdb: after `return`,
+  `jump` or a function call from gdb (`print f()`), `--sanitize` can
+  report violations the program did not commit.
+- **Breakpoints.** At any address, in the program or in a library loaded
+  from disk. Guest code is not patched: volamos compares the program
+  counter against the breakpoint list as it runs, so a breakpoint
+  works in code shared by several tasks and in code that runs under
+  `Forbid()`.
+- **Stepping.** By instruction (`stepi`) and by source line (`step`,
+  `next`, `finish`). A library function that volamos implements is a
+  single instruction: `stepi` on a `jsr -30(a6)` lands on the library's
+  vector, and the next `stepi` runs the whole function and lands on the
+  instruction after the `jsr`. Stepping never enters volamos's own code.
+  A library loaded from disk is 68k code like the program's, and `stepi`
+  follows a call into it.
+- **Interrupting.** Ctrl-C in gdb stops a running program. A program
+  blocked inside a library call (reading the console, `Wait()`) stops
+  when the call returns.
+- **Finding code.** `monitor segments` lists the address of every hunk
+  of the program and of each library loaded from disk:
+
+    ```console
+    (gdb) monitor segments
+    program:
+      code  0x00003604  1696 bytes
+      data  0x00003ca4  56 bytes
+      bss   0x00003cdc  48 bytes
+    libnix4.library:
+      0     0x00200230  185220 bytes
+      1     0x0022d5bc  30448 bytes
+    ```
+
+    gdb relocates the program's symbols itself, for the first code,
+    data and BSS hunk. It has no information about further hunks of a
+    kind, or about libraries: subtract a library hunk's address from an
+    address in it to get an offset that `m68k-amigaos-objdump -d` or
+    `nm` can resolve.
+- **Errors.** A run that would end with a volamos error (exit code 98 --
+  see [Exit codes](#exit-codes)) stops in gdb instead, as `SIGSEGV`, or
+  as `SIGABRT` for an unimplemented or failed library call, with the
+  registers and memory in the state of the failure, and the program
+  counter at the faulting instruction: for a library call, its vector,
+  with the caller's return address on top of the stack. The error
+  message is printed to stderr when it happens. The program cannot be
+  resumed: continuing ends the run, with the same error and exit code
+  as without a debugger. A `stepi` that jumps to an unmapped address
+  completes first, with the program still running, so that `set $pc`
+  can recover.
+
+The run ends as it would have without a debugger when the program exits.
+gdb is told the program's own exit code; volamos's exit code can differ,
+as it does without a debugger (99 after [`--sanitize`](#-sanitize)
+violations, the last command's return code under [`--shell`](#-shell)).
+After `detach` the program runs to completion undebugged; `kill` ends
+the run immediately, with exit code 98, and so does losing the
+connection to gdb before the program has exited. A run that has already
+exited or failed keeps its own result and exit code, whatever gdb does
+next. Ctrl-C in volamos's own
+terminal while it waits for gdb ends the wait, also with exit code 98.
+Typed while the program is stopped in gdb, it is discarded: the program
+gets no break signal for it when gdb resumes it. Except after a single
+step: gdb runs `step` and `next` as a series of single steps, so a Ctrl-C
+typed between them goes to the program. Typed twice during one
+stop, it terminates volamos, as two in a row do at any time.
+
+With [`--cpu-library`](#-cpu-library-file), the library is opened before
+volamos waits for gdb, which still finds the program stopped at its
+first instruction.
+
+Limitations:
+
+- gdb sees a single thread, with the registers of the current task, and
+  all tasks stop together. In a program that starts tasks
+  (`CreateNewProc()`, or `System()` with `SYS_Asynch`), a step or a
+  continue across a `Wait()` or a `Permit()` can stop in another task,
+  on that task's stack, and a breakpoint in code shared by several
+  tasks stops in any of them.
+- A program started with a synchronous `System()` or with `Execute()` is
+  not debugged: it runs to completion while the debugged program is
+  inside the call.
+- Breakpoints are compared with the full 32-bit program counter. On a
+  68000 or a 68010, which have a 24-bit address bus, a jump through a
+  pointer with flag bits in its top byte does not match a breakpoint on
+  the code it reaches.
+- gdb has no symbols for a library loaded from disk: see
+  `monitor segments` above for its addresses.
+- An overlay executable and a program started with
+  [`--workbench`](#-workbench) or [`--shell`](#-shell) are loaded
+  through the guest's `LoadSeg`, and their addresses are not reported
+  to gdb or by `monitor segments`: breakpoints by symbol name do not
+  work there. With `--workbench` or `--shell`, gdb's first stop is in
+  the startup code or the shell that loads the program, not at the
+  program's first instruction.
+- Watchpoints.
+
+A debugged program runs on the interpreter, about as fast as with
+`--no-jit`: [`--jit`](#-jit-no-jit) has no effect until gdb detaches.
+
+Off by default, and CLI-only: it is not settable from `~/.volamos`/
+`.volamos`. Cannot be combined with
+[`--timeout`](#-timeout-seconds-max-instructions-n), which would count
+the time the program spends stopped in the debugger; a `TIMEOUT` from a
+config file is ignored instead, with a note on stderr.
+`--max-instructions` still applies, and stops in gdb as `SIGXCPU`
+before ending the run.
+
+## `--gdbserver-nowait`
+
+With [`--gdbserver`](#-gdbserver-addrport), starts the program
+immediately instead of waiting for gdb. volamos listens while the
+program runs, with [`--jit`](#-jit-no-jit) if enabled:
+
+```console
+$ volamos --gdbserver 2345 --gdbserver-nowait prog
+volamos: gdbserver: listening on 127.0.0.1:2345
+```
+
+- **Without gdb** the program runs to completion as usual. Polling for
+  a connection has the overhead of
+  [`--timeout`](#-timeout-seconds-max-instructions-n): about 5% under
+  `--no-jit`, negligible with the JIT.
+- **gdb can attach at any time**: `target remote :2345` stops the
+  program, and the session continues as with `--gdbserver` alone. A
+  program blocked inside a library call stops when the call returns,
+  and one inside a synchronous `System()` or `Execute()` when the child
+  program has exited.
+- **gdb can reattach.** After `detach`, or when the connection is lost,
+  the program continues and volamos keeps listening. Only one gdb at a
+  time: a second connection during a session is closed after a second.
+- **Other clients are rejected** without stopping the program: a
+  connection must start with a gdb packet within 2 seconds, or it is
+  closed.
+- **A failed run waits for gdb** instead of exiting. The error is
+  printed, then `volamos: gdbserver: waiting for gdb on ADDR`, and gdb
+  finds the program in the state of the failure:
+
+    ```console
+    $ m68k-amigaos-gdb crash
+    (gdb) target remote :2345
+    0xdeadbeee in ?? ()
+    (gdb) bt
+    #0  0xdeadbeee in ?? ()
+    #1  0x00003714 in call_handler (n=7) at crash.c:11
+    #2  0x00003726 in main () at crash.c:16
+    ```
+
+    gdb reports that stop as `SIGTRAP`, whatever the error was. The run
+    ends with the error and exit code 98 when gdb detaches, kills or
+    continues, or on Ctrl-C in volamos's own terminal. A lost
+    connection does not end it: volamos keeps waiting.
+
+A failed run does not exit on its own in this mode, so do not use it in
+an unattended test run without an external timeout. The exception is
+`--max-instructions`: reaching it ends the run with exit code 97, as
+without a debugger. [`--sanitize`](#-sanitize) violations do not stop
+the program: they are reported at exit.
+
+Off by default, and CLI-only. Cannot be combined with `--timeout`.
+
 ## `--workbench`
 
 Starts `<program>` the way Workbench starts a tool, instead of the way a
@@ -1830,6 +2056,41 @@ from [amiga-tools](https://github.com/sidick/amiga-tools)).
 - Not supported yet: aliases (`Alias` fails with `Can't set`),
   background commands (`Run`) and pipes, which need a second Shell
   process, and more than one Shell (`NewShell`/`NewCLI`).
+
+## `--config FILE`, `--no-config`
+
+By default volamos reads `./.volamos`, the `.volamos` next to
+`<program>` and `~/.volamos` (see [Configuration Files](Configuration.md)).
+
+- `--config FILE` reads `FILE` instead of all three. Unlike those, it
+  must exist: a missing `FILE` is an error (exit code 98). Relative
+  host paths in it resolve against its own directory, like any config
+  file's.
+- `--no-config` reads no config file at all, so only the command line
+  and the built-in defaults apply.
+
+Flags on the command line still win over `FILE`, and the two can't be
+given together. Use either when a run mustn't depend on whose home
+directory or working directory it happens in: a test, a CI job, or a
+bug report that has to reproduce on someone else's machine.
+
+```sh
+volamos --no-config --cpu 68020 crash-repro args
+volamos --config ci/volamos.conf toolchain/PhxAss src/main.s
+```
+
+## `--completions SHELL`, `--man-page`
+
+`--completions SHELL` prints a completion script for `bash`, `elvish`,
+`fish`, `powershell` or `zsh`, and `--man-page` prints the `volamos(1)`
+man page in roff. Both write to standard output, exit, and take no
+`<program>`. See [Installation](Installation.md#shell-completions-and-man-page)
+for where to put them.
+
+In bash, zsh and fish, completion offers volamos's flags only before
+`<program>`. After it, every word is the guest's, so those shells
+complete file names. The elvish and PowerShell scripts still offer
+volamos's flags there.
 
 ## No flags at all
 

@@ -84,6 +84,28 @@ fn timeout_stops_a_call_free_loop_with_exit_97() {
     assert!(start.elapsed() < Duration::from_secs(20));
 }
 
+/// Issue #471: a guest that is running, slowly, is stopped by `--timeout`
+/// with its location, never as "blocked in a library call". `--sanitize
+/// --sanitize-uninit` is the slowest way to run: one-instruction batches
+/// with shadow work around each. The old elapsed-time watchdog killed
+/// such a run whenever `LIMIT_CHECK_BATCH` instructions outlasted its
+/// grace, which this test can't force deterministically (it depends on
+/// the host's speed); what it does pin is that the slow configuration
+/// gets the running-guest report.
+#[test]
+fn timeout_reports_the_location_of_a_slow_sanitized_loop() {
+    let start = Instant::now();
+    let output = run(
+        &["--sanitize", "--sanitize-uninit", "--timeout", "0.3"],
+        "looper",
+    );
+    let stderr = stderr(&output);
+    assert_eq!(output.status.code(), Some(97), "{stderr}");
+    assert!(stderr.contains("timed out after 0.3s ("), "{stderr}");
+    assert!(!stderr.contains("blocked in a library call"), "{stderr}");
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
 #[test]
 fn timeout_ends_a_guest_blocked_reading_the_console() {
     let dir = TempDir::new("blocked");

@@ -268,15 +268,15 @@ impl AddressBus for FlatMemory {
     /// takes at most [`m68k::MAX_FAST_MEM_REGIONS`], so with more
     /// segments than that the largest get the windows (the likeliest to
     /// be hot); the rest are served by the bus methods, which are
-    /// always correct, just slower.
+    /// always correct, just slower. [`FlatMemory::window_segments_mut`]
+    /// has them in that order already: the crate asks once per batch,
+    /// which without the JIT is one instruction.
     fn fast_mem_regions(&mut self) -> [Option<m68k::FastMemRegion>; m68k::MAX_FAST_MEM_REGIONS] {
         let mut out = [None; m68k::MAX_FAST_MEM_REGIONS];
         if self.shadow().is_some() || self.has_store_ports() {
             return out;
         }
-        let mut segments: Vec<_> = self.extra_segments_mut().collect();
-        segments.sort_by_key(|&(_, _, len)| std::cmp::Reverse(len));
-        for (slot, (base, ptr, len)) in out.iter_mut().zip(segments) {
+        for (slot, (base, ptr, len)) in out.iter_mut().zip(self.window_segments_mut()) {
             *slot = Some(m68k::FastMemRegion {
                 ptr,
                 base,
@@ -720,6 +720,19 @@ impl M68kCpu {
         self.allowance = 0;
     }
 
+    /// Records in the shared [`crate::cpu::RunLimits::phase`] that this
+    /// CPU is entering or leaving guest code: once as [`Cpu::run`] starts
+    /// and once as it returns, so the count's parity says which side the
+    /// run is on. Two relaxed atomic adds per library call, and none at
+    /// all without limits.
+    fn switch_phase(&self) {
+        if let Some(limits) = &self.limits {
+            limits
+                .phase
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// [`Cpu::run`]'s batch loop, which [`Cpu::run`] follows with
     /// [`Self::publish`] however it stopped.
     fn run_batches(&mut self, mem: &mut FlatMemory) -> StopReason {
@@ -824,12 +837,18 @@ impl M68kCpu {
 }
 
 /// The longest batch [`Cpu::run`] runs while [`M68kCpu::limits`] is set,
-/// so a raised stop flag is seen within about this many instructions --
-/// well under a millisecond, and still only tens of milliseconds in an
-/// unoptimized build, where `--timeout`'s watchdog must not take a
-/// running guest for one blocked in a host call -- without the check
-/// costing anything a JIT-compiled loop would notice. Without limits a
-/// batch is unbounded, as before.
+/// so a raised stop flag is seen within this many instructions of being
+/// raised (`a_raised_stop_flag_is_seen_within_one_check_batch` pins
+/// that), without the check costing anything a JIT-compiled loop would
+/// notice. Without limits a batch is unbounded, as before.
+///
+/// How long that many instructions take is only the latency of a
+/// `--timeout`, never its diagnosis: the watchdog tells a slow guest
+/// from a blocked one by [`crate::cpu::RunLimits::phase`], not by how
+/// soon the flag is seen (issue #471). The one measurement on record is
+/// about 30 ms in an unoptimized build (#470); a release build has not
+/// been measured, and `--sanitize` runs are much slower, since each
+/// instruction is a batch of its own with shadow work around it.
 const LIMIT_CHECK_BATCH: u32 = 1 << 16;
 
 /// How many bytes of guest address space `cpu_type` can actually reach
@@ -1231,8 +1250,10 @@ impl Cpu for M68kCpu {
     /// always, in `--no-jit` mode's batch-of-1) just resumes the batch
     /// loop rather than returning early.
     fn run(&mut self, mem: &mut Self::Memory) -> StopReason {
+        self.switch_phase();
         let reason = self.run_batches(mem);
         self.publish();
+        self.switch_phase();
         reason
     }
 
@@ -1531,6 +1552,88 @@ mod tests {
         mem.enable_sanitizer();
 
         assert!(AddressBus::fast_mem(&mut mem).is_none());
+    }
+
+    /// The base of the `i`th extra segment of [`memory_with_extra_segments`].
+    fn segment_base(i: u32) -> u32 {
+        0x1000_0000 + i * 0x100_0000
+    }
+
+    /// Chip RAM plus one Zorro III segment of `n * REGION_GRANULE` bytes for
+    /// each of `sizes`, 16 MiB apart so that no two merge.
+    fn memory_with_extra_segments(sizes: &[u32]) -> FlatMemory {
+        use crate::memmap::{MemoryLayout, MemoryRegion, REGION_GRANULE, RegionKind};
+        let mut regions = vec![MemoryRegion::new(RegionKind::Chip, 0, 0x10_0000)];
+        for (i, &n) in (0u32..).zip(sizes) {
+            regions.push(MemoryRegion::new(
+                RegionKind::Zorro3,
+                segment_base(i),
+                n * REGION_GRANULE,
+            ));
+        }
+        let mut mem = FlatMemory::from_layout(&MemoryLayout::new(regions).unwrap());
+        for i in 0..sizes.len() as u32 {
+            AddressSpace::write_u8(&mut mem, segment_base(i), i as u8);
+        }
+        mem
+    }
+
+    /// The windows as `(index of the segment, size)`, checking that each
+    /// pointer is that segment's memory.
+    fn windows(mem: &mut FlatMemory) -> Vec<(u32, u32)> {
+        AddressBus::fast_mem_regions(mem)
+            .iter()
+            .flatten()
+            .map(|r| {
+                let i = (r.base - segment_base(0)) / 0x100_0000;
+                assert_eq!(r.base, segment_base(i));
+                // SAFETY: the pointer is the segment's memory, which `mem` owns.
+                assert_eq!(unsafe { *r.ptr }, i as u8, "pointer of segment {i}");
+                (i, r.len / crate::memmap::REGION_GRANULE)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fast_mem_regions_are_the_extra_segments_largest_first() {
+        let mut mem = memory_with_extra_segments(&[2, 5, 1]);
+        assert_eq!(windows(&mut mem), [(1, 5), (0, 2), (2, 1)]);
+
+        // Equal sizes keep their address order.
+        let mut mem = memory_with_extra_segments(&[3, 5, 3, 5]);
+        assert_eq!(windows(&mut mem), [(1, 5), (3, 5), (0, 3), (2, 3)]);
+
+        // As many segments as windows.
+        let mut mem = memory_with_extra_segments(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            windows(&mut mem),
+            [
+                (7, 8),
+                (6, 7),
+                (5, 6),
+                (4, 5),
+                (3, 4),
+                (2, 3),
+                (1, 2),
+                (0, 1)
+            ]
+        );
+
+        // More segments than windows: the smallest go without.
+        let mut mem = memory_with_extra_segments(&[3, 10, 1, 7, 4, 9, 2, 8, 5, 6]);
+        assert_eq!(
+            windows(&mut mem),
+            [
+                (1, 10),
+                (5, 9),
+                (7, 8),
+                (3, 7),
+                (9, 6),
+                (8, 5),
+                (4, 4),
+                (0, 3)
+            ]
+        );
     }
 
     /// A sanitized memory with both guest-access detectors on, for the
@@ -2692,6 +2795,102 @@ mod tests {
                 StopReason::LimitReached(crate::cpu::LimitKind::Stopped),
                 "{mode}"
             );
+        }
+    }
+
+    /// Issue #471: a stop flag raised while the CPU is in the middle of
+    /// a call-free loop is seen within `LIMIT_CHECK_BATCH` instructions
+    /// of being raised -- the guarantee the `--timeout` watchdog's
+    /// latency rests on, stated in instructions rather than time.
+    ///
+    /// The flag is raised from another thread once the loop has
+    /// published its first batch, so the raise lands inside a run, not
+    /// before it (`a_raised_stop_flag_stops_a_call_free_loop` covers
+    /// that). The count is read *after* the raise: every batch published
+    /// by then was followed by at most one check that missed the flag,
+    /// so the CPU stops within one more batch of that count, whichever
+    /// side of a check the raise landed on. Read before the raise, the
+    /// count could miss a batch published in between and the bound would
+    /// be off by one batch.
+    #[test]
+    fn a_raised_stop_flag_is_seen_within_one_check_batch() {
+        use std::sync::atomic::Ordering;
+        for mode in ["interpreter", "jit", "cycles"] {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let limits = crate::cpu::RunLimits {
+                stop: Some(stop.clone()),
+                ..Default::default()
+            };
+            let used = limits.used.clone();
+            let raiser = {
+                let (stop, used) = (stop.clone(), used.clone());
+                std::thread::spawn(move || {
+                    let started = std::time::Instant::now();
+                    while used.load(Ordering::Relaxed) == 0 {
+                        assert!(
+                            started.elapsed() < std::time::Duration::from_secs(60),
+                            "{mode}: the loop never published a batch"
+                        );
+                        std::thread::yield_now();
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                    used.load(Ordering::Relaxed)
+                })
+            };
+            let (reason, _) = run_limited_loop(mode, limits);
+            let seen_at_raise = raiser.join().expect("the raising thread panicked");
+            assert_eq!(
+                reason,
+                StopReason::LimitReached(crate::cpu::LimitKind::Stopped),
+                "{mode}"
+            );
+            let ran = used.load(Ordering::Relaxed);
+            assert!(
+                ran - seen_at_raise <= u64::from(LIMIT_CHECK_BATCH),
+                "{mode}: the flag raised at {seen_at_raise} instructions was seen at {ran}, \
+                 more than LIMIT_CHECK_BATCH ({LIMIT_CHECK_BATCH}) later"
+            );
+        }
+    }
+
+    /// Issue #471: `RunLimits::phase` is odd while `run` executes guest
+    /// instructions and even once it has returned to the host, through
+    /// every run path, so the `--timeout` watchdog can tell a slow guest
+    /// from a blocked one.
+    #[test]
+    fn run_switches_the_shared_phase_into_guest_code_and_back() {
+        use std::sync::atomic::Ordering;
+        for mode in ["interpreter", "jit", "cycles"] {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let limits = crate::cpu::RunLimits {
+                stop: Some(stop.clone()),
+                ..Default::default()
+            };
+            let phase = limits.phase.clone();
+            assert!(crate::cpu::RunLimits::phase_is_host(0));
+            let (mut cpu, mut mem) = new_cpu_with_memory(TEST_MEM_SIZE);
+            match mode {
+                "jit" => cpu.set_jit(true),
+                "cycles" => cpu.set_clock_mhz(Some(7.09)),
+                _ => {}
+            }
+            // An A-line trap: the run returns to the host at once.
+            load_words(&mut mem, cpu.pc(), &[0xA001]);
+            cpu.set_run_limits(limits);
+            stop.store(false, Ordering::Relaxed);
+            assert!(matches!(cpu.run(&mut mem), StopReason::Trap(_)), "{mode}");
+            // Entered guest code (1) and came back (2).
+            assert_eq!(phase.load(Ordering::Relaxed), 2, "{mode}");
+            assert!(crate::cpu::RunLimits::phase_is_host(2));
+            assert!(!crate::cpu::RunLimits::phase_is_host(1));
+            // A run that ends on a limit is still a round trip.
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(
+                cpu.run(&mut mem),
+                StopReason::LimitReached(crate::cpu::LimitKind::Stopped),
+                "{mode}"
+            );
+            assert_eq!(phase.load(Ordering::Relaxed), 4, "{mode}");
         }
     }
 

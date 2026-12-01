@@ -86,15 +86,20 @@
 //! retype them -- explicit flags on the command line always win, then
 //! the cwd file, then the program-directory file, then the global one
 //! -- see [`config`]'s module doc for the exact grammar and merge
-//! semantics.
+//! semantics. `--config FILE` reads that file instead, and
+//! `--no-config` reads none (issue #457). `--completions SHELL` and
+//! `--man-page` print shell integration generated from the same clap
+//! definition and exit without a `<program>` (see [`completions`]).
 
+mod completions;
 mod config;
+mod gdbserver;
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Parser, ValueHint};
 
 use volamos_core::backend::{CpuType, M68kCpu, TRAP_TABLE_END, address_mask, addressable_bytes};
 use volamos_core::dispatch::{Runtime, StartConfig, TraceEvent, install_line_f_decline_stub};
@@ -294,6 +299,11 @@ struct Options {
     /// `--shell`: run <program> as an AmigaDOS Shell (`L:Shell-Seg`).
     /// CLI-only, like `--workbench`.
     shell: bool,
+    /// `--gdbserver`: where to listen for gdb. CLI-only: see
+    /// [`gdbserver`].
+    gdbserver: Option<std::net::SocketAddr>,
+    /// `--gdbserver-nowait`: start the program without waiting for gdb.
+    gdbserver_nowait: bool,
     volumes: Vec<(String, PathBuf)>,
     assigns: Vec<(String, Vec<String>)>,
     /// `--var`/`VAR`: local variables the initial process starts with,
@@ -1297,6 +1307,32 @@ struct Cli {
     )]
     stack_report: bool,
 
+    /// Wait for gdb on this TCP port before running the program
+    #[arg(
+        long = "gdbserver",
+        value_name = "[ADDR:]PORT",
+        value_parser = gdbserver::parse_listen_address,
+        help_heading = "Instrumentation",
+        long_help = "Serve the GDB remote protocol on TCP [ADDR:]PORT and wait for a debugger \
+                      before the program's first instruction (`target remote :PORT` in \
+                      m68k-amigaos-gdb). ADDR defaults to 127.0.0.1; port 0 picks a free port. \
+                      Detach resumes the run; kill ends it. Runs the interpreter while \
+                      attached. Incompatible with --timeout. Not settable from a config file."
+    )]
+    gdbserver: Option<std::net::SocketAddr>,
+
+    /// With --gdbserver: start the program at once; gdb may attach later
+    #[arg(
+        long = "gdbserver-nowait",
+        action = ArgAction::SetTrue,
+        requires = "gdbserver",
+        help_heading = "Instrumentation",
+        long_help = "With --gdbserver, start the program without waiting for a debugger. gdb \
+                      may attach while it runs, which stops it. A run that fails waits for \
+                      gdb instead of exiting. Not settable from a config file."
+    )]
+    gdbserver_nowait: bool,
+
     /// Enable bsdsocket.library: real host network access for the guest
     #[arg(
         long = "net",
@@ -1308,20 +1344,75 @@ struct Cli {
     )]
     net: bool,
 
+    /// Read this config file instead of ./.volamos, <program-dir>/.volamos and ~/.volamos
+    #[arg(
+        long = "config",
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        conflicts_with = "no_config",
+        help_heading = "Configuration",
+        long_help = "Read FILE as the only config file, instead of the usual ./.volamos, \
+                      <program-dir>/.volamos and ~/.volamos. Unlike those, it must exist. \
+                      Relative paths in it resolve against its own directory, and flags on \
+                      this command line still win over it."
+    )]
+    config: Option<PathBuf>,
+
+    /// Read no config file at all
+    #[arg(
+        long = "no-config",
+        action = ArgAction::SetTrue,
+        help_heading = "Configuration",
+        long_help = "Read no config file at all: neither ./.volamos, <program-dir>/.volamos \
+                      nor ~/.volamos. Only this command line and the built-in defaults apply, \
+                      which makes a run reproducible on another machine."
+    )]
+    no_config: bool,
+
+    /// Print a completion script for SHELL and exit
+    #[arg(
+        long = "completions",
+        value_name = "SHELL",
+        exclusive = true,
+        help_heading = "Shell integration",
+        long_help = "Print a completion script for SHELL (bash, elvish, fish, powershell or \
+                      zsh) to standard output and exit. No <program> is needed."
+    )]
+    completions: Option<clap_complete::Shell>,
+
+    /// Print the volamos(1) man page and exit
+    #[arg(
+        long = "man-page",
+        action = ArgAction::SetTrue,
+        exclusive = true,
+        help_heading = "Shell integration",
+        long_help = "Print the volamos(1) man page, in roff, to standard output and exit. No \
+                      <program> is needed."
+    )]
+    man_page: bool,
+
     /// Print version information and exit
     #[arg(long = "version", action = ArgAction::Version)]
     version: Option<bool>,
 
     /// The AmigaOS hunk executable to run
-    #[arg(value_name = "program")]
-    program: String,
+    ///
+    /// Required, except with `--completions` or `--man-page`: clap skips
+    /// the required check when an `exclusive` flag is given, so this is
+    /// an `Option` that `main` unwraps once those have been handled.
+    #[arg(value_name = "program", required = true, value_hint = ValueHint::FilePath)]
+    program: Option<String>,
 
     /// Arguments passed verbatim to the guest program's own command line
     ///
     /// Everything after `<program>`, including tokens that look like flags
     /// (e.g. `volamos prog -v`), is passed through untouched -- this is
     /// NOT re-parsed by volamos's own flag parser.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_hint = ValueHint::AnyPath
+    )]
     guest_args: Vec<String>,
 }
 
@@ -1354,6 +1445,21 @@ fn value_flag_spellings() -> &'static [String] {
     })
 }
 
+/// The letters of the value-taking short flags in [`Cli`] (`V`, `a`), from
+/// [`value_flag_spellings`]. Computed once per process.
+fn value_short_letters() -> &'static [char] {
+    static LETTERS: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
+    LETTERS.get_or_init(|| {
+        value_flag_spellings()
+            .iter()
+            .filter_map(|s| {
+                let s = s.strip_prefix('-')?;
+                (!s.starts_with('-') && s.chars().count() == 1).then(|| s.chars().next())?
+            })
+            .collect()
+    })
+}
+
 /// For a grouped short-flag token (`-vV`, `-sa`, `-vVFOO:/tmp`): clap
 /// reads the cluster left to right, and the first flag that takes a
 /// value ends it -- the rest of the token is that value (`-VFOO:/tmp`),
@@ -1368,16 +1474,7 @@ fn short_cluster_takes_next_token(arg: &str) -> Option<bool> {
     if rest.starts_with('-') || rest.chars().count() < 2 {
         return None;
     }
-    static VALUE_SHORTS: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
-    let value_shorts = VALUE_SHORTS.get_or_init(|| {
-        value_flag_spellings()
-            .iter()
-            .filter_map(|s| {
-                let s = s.strip_prefix('-')?;
-                (!s.starts_with('-') && s.chars().count() == 1).then(|| s.chars().next())?
-            })
-            .collect()
-    });
+    let value_shorts = value_short_letters();
     let mut chars = rest.chars().peekable();
     while let Some(c) = chars.next() {
         if value_shorts.contains(&c) {
@@ -1574,7 +1671,8 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
             libs_dir: cli.libs_dir,
             cpu_library: cli.cpu_library,
         },
-        cli.program,
+        cli.program
+            .expect("clap requires <program> unless --completions/--man-page ended the run"),
         cli.guest_args,
     )
 }
@@ -2156,6 +2254,8 @@ fn parse_args_raw(args: impl Iterator<Item = String>) -> Result<RawParsedArgs, S
     // consumed it via `args.next()` before calling this).
     let argv = std::iter::once("volamos".to_string()).chain(before);
     match Cli::try_parse_from(argv) {
+        // Like --help: output instead of a run, so nothing to return.
+        Ok(cli) if cli.completions.is_some() || cli.man_page => Err(String::new()),
         Ok(mut cli) => {
             cli.guest_args = guest_args;
             Ok(cli_to_raw(cli))
@@ -2224,6 +2324,8 @@ fn resolve(
         guest_args,
         workbench: false,
         shell: false,
+        gdbserver: None,
+        gdbserver_nowait: false,
         volumes: overrides.volumes,
         assigns: overrides.assigns,
         vars: overrides.vars,
@@ -2523,11 +2625,112 @@ const RUNTIME_ERROR_EXIT_CODE: u8 = 98;
 /// "crashed" and from "corrupted memory".
 const LIMIT_EXIT_CODE: i32 = 97;
 
-/// How long `--timeout`'s watchdog waits, after raising the stop flag,
-/// for the run to notice it before ending the process itself: long
-/// enough for the CPU's next limit check (a few milliseconds), so only a
-/// guest blocked in a host call is ever ended this way.
+/// How often `--timeout`'s watchdog, after raising the stop flag, looks
+/// at whether the run has made progress (issue #471); and so how long a
+/// single library call has to wait on the host, with the flag raised,
+/// before the watchdog ends the process itself: the run ends when two
+/// readings of [`volamos_core::cpu::RunLimits::phase`] this far apart
+/// find it in host code at the same value (see [`BlockedWatch`]).
+///
+/// The grace no longer decides the diagnosis. Before #471 the watchdog
+/// ended the run as "blocked in a library call" whenever the CPU had not
+/// reached a limit check within this long of the flag, which it was
+/// assumed to do in "a few milliseconds": a debug build takes about
+/// 30 ms per `LIMIT_CHECK_BATCH` (#470), and `--sanitize` runs or a
+/// loaded machine can take much longer, so a running guest was being
+/// killed with no location. Now a guest that is executing instructions
+/// is never ended by the watchdog, however slowly it runs: it stops at
+/// its next check and reports where it was. The grace is only the
+/// latency of ending a run that really is blocked.
 const BLOCKED_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The `--timeout` watchdog's view of whether the guest is blocked in a
+/// host call, from readings of [`volamos_core::cpu::RunLimits::phase`]
+/// taken once per [`BLOCKED_GRACE`] after the stop flag is raised.
+///
+/// The phase is odd while a CPU is executing guest instructions, which
+/// will reach a limit check and see the flag on their own, and even
+/// while the run is in host code. Only a reading that is even *and the
+/// same as the previous one* means the same host call has been running
+/// for the whole interval: that is a call waiting on the host (console
+/// input, a socket, a `Wait()` with nothing to signal), which the flag
+/// cannot end, so the watchdog has to. Anything else -- an odd reading,
+/// or an even one that moved -- is progress, and the watchdog waits for
+/// the next reading; except that an odd reading repeated
+/// [`STALLED_READINGS`] times is a CPU that has stopped retiring
+/// instructions, and is ended too.
+///
+/// Host-side work that is not waiting -- a `System()` loading a large
+/// child, a huge `Read()` -- looks the same as waiting from here, and
+/// is ended as "blocked" if one such call outlasts a grace; that was so
+/// before #471 as well, and the message is right in spirit: the time
+/// went to the host, not to guest instructions.
+#[derive(Debug)]
+struct BlockedWatch {
+    /// The previous reading of the phase.
+    last: u64,
+    /// How many readings in a row, the latest included, were `last`.
+    repeated: u32,
+}
+
+/// How many consecutive readings, one per [`BLOCKED_GRACE`], the
+/// `--timeout` watchdog accepts with the run in guest code at the same
+/// phase before it gives up waiting for the CPU to see the stop flag
+/// ([`Verdict::Stalled`]). A CPU that is executing instructions reaches
+/// a limit check within `LIMIT_CHECK_BATCH` of them, which takes tens
+/// of milliseconds even in a sanitized debug build, so this many graces
+/// without one means the CPU is not retiring instructions at all (a
+/// hang in the emulator core, say), and `--timeout` still has to end
+/// the process: fail loudly instead of hanging the host. Generous, so
+/// that no slow-but-running guest is taken for one.
+const STALLED_READINGS: u32 = 30;
+
+/// What one reading of [`volamos_core::cpu::RunLimits::phase`] tells
+/// the `--timeout` watchdog (see [`BlockedWatch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The run has moved since the previous reading, or is in guest code
+    /// and will see the stop flag at its next limit check: keep waiting.
+    Running,
+    /// The run has been in the same host call since the previous
+    /// reading: a library call waiting on the host, which the stop flag
+    /// cannot end.
+    Blocked,
+    /// The run has been in guest code at the same phase for
+    /// [`STALLED_READINGS`] readings: the CPU is not retiring
+    /// instructions.
+    Stalled,
+}
+
+impl BlockedWatch {
+    /// A watch seeded with the reading taken as the stop flag is raised,
+    /// so a run blocked at the deadline is ended one grace later, not
+    /// two.
+    fn new(phase: u64) -> Self {
+        Self {
+            last: phase,
+            repeated: 1,
+        }
+    }
+
+    /// Records the reading `phase` and says what it means.
+    fn read(&mut self, phase: u64) -> Verdict {
+        if phase == self.last {
+            self.repeated += 1;
+        } else {
+            self.last = phase;
+            self.repeated = 1;
+        }
+        let in_host = volamos_core::cpu::RunLimits::phase_is_host(phase);
+        if in_host && self.repeated >= 2 {
+            Verdict::Blocked
+        } else if !in_host && self.repeated >= STALLED_READINGS {
+            Verdict::Stalled
+        } else {
+            Verdict::Running
+        }
+    }
+}
 
 /// The [`volamos_core::cpu::RunLimits`] `opts` asks for, and for a
 /// `--timeout` the watchdog thread that raises their stop flag. The run
@@ -2549,7 +2752,9 @@ fn run_limits(
         max_instructions: opts.max_instructions,
         used: Default::default(),
         stop: stop.clone(),
+        ..Default::default()
     };
+    let phase = limits.phase.clone();
     let watchdog = opts.timeout.zip(stop).map(|(secs, stop)| {
         let (done, finished) = std::sync::mpsc::channel::<()>();
         let program = opts.program.clone();
@@ -2561,12 +2766,33 @@ fn run_limits(
                     return;
                 }
                 stop.store(true, Ordering::Relaxed);
-                if finished.recv_timeout(BLOCKED_GRACE) == Err(RecvTimeoutError::Timeout) {
-                    eprintln!(
-                        "volamos: {program}: timed out after {secs}s, while blocked in a \
-                         library call waiting on the host"
-                    );
-                    volamos_core::exectask::exit_now(LIMIT_EXIT_CODE);
+                // A CPU running guest code sees the flag at its next
+                // limit check and the run ends on its own, dropping
+                // `done`; the watchdog only has to end a run that stays in
+                // one host call for a whole grace (see `BlockedWatch`).
+                let mut watch = BlockedWatch::new(phase.load(Ordering::Relaxed));
+                loop {
+                    if finished.recv_timeout(BLOCKED_GRACE) != Err(RecvTimeoutError::Timeout) {
+                        return;
+                    }
+                    match watch.read(phase.load(Ordering::Relaxed)) {
+                        Verdict::Running => {}
+                        Verdict::Blocked => {
+                            eprintln!(
+                                "volamos: {program}: timed out after {secs}s, while blocked in \
+                                 a library call waiting on the host"
+                            );
+                            volamos_core::exectask::exit_now(LIMIT_EXIT_CODE);
+                        }
+                        Verdict::Stalled => {
+                            eprintln!(
+                                "volamos: {program}: timed out after {secs}s, and the CPU then \
+                                 retired no instructions for {}s",
+                                BLOCKED_GRACE.as_secs() * u64::from(STALLED_READINGS)
+                            );
+                            volamos_core::exectask::exit_now(LIMIT_EXIT_CODE);
+                        }
+                    }
                 }
             })
             .expect("spawn the --timeout watchdog");
@@ -3150,6 +3376,14 @@ fn run(opts: &Options) -> Result<i32, String> {
     check_clock_mhz_jit(opts.clock_mhz, opts.jit, opts.jit_source)?;
     check_clock_mhz_sanitize(opts.clock_mhz, opts.sanitize.enabled)?;
     check_mem_wait_clock_mhz(opts.mem_wait, opts.clock_mhz)?;
+    if opts.gdbserver.is_some() && opts.timeout.is_some() {
+        return Err(
+            "--gdbserver cannot be combined with --timeout: the time a program spends \
+             stopped in the debugger would count against it (--max-instructions still \
+             applies)"
+                .to_string(),
+        );
+    }
 
     let bytes = std::fs::read(&opts.program)
         .map_err(|e| format!("couldn't read '{}': {e}", opts.program))?;
@@ -3342,7 +3576,7 @@ fn run(opts: &Options) -> Result<i32, String> {
     // cut short by it.
     let (limits, watchdog) = run_limits(opts);
     runtime.set_run_limits(limits.clone());
-    let nested_limits = limits;
+    let nested_limits = limits.clone();
     runtime.set_system_runner(move |req| {
         run_nested_program(
             &req.resolved_program_host_path,
@@ -3382,20 +3616,54 @@ fn run(opts: &Options) -> Result<i32, String> {
 
     // Everything that picks where the program starts has run by now, so the
     // prologue that opens the CPU library can jump to the right place.
+    let program_start = volamos_core::cpu::Cpu::pc(runtime.cpu());
     if let Some(name) = &cpu_library_name {
         runtime.prepare_cpu_library(name)?;
     }
-    let run_result = runtime.run(&mut out, Some(&mut trace));
+    let run_result = match opts.gdbserver {
+        Some(listen) => {
+            // The overlay path has no `LoadResult`: gdb then gets no
+            // offsets, and its symbols keep the hunk file's own addresses.
+            let program = loaded.as_ref().map(|load| (&hunk_file, load));
+            let start = if opts.gdbserver_nowait {
+                gdbserver::Start::AtOnce
+            } else {
+                gdbserver::Start::WithGdb
+            };
+            // A gdb that is waited for is to find the program at its own
+            // first instruction: the prologue that opens a CPU library
+            // runs first.
+            let prologue = cpu_library_name
+                .as_ref()
+                .filter(|_| start == gdbserver::Start::WithGdb)
+                .and_then(|_| gdbserver::run_to(&mut runtime, &mut out, &mut trace, program_start));
+            match prologue {
+                Some(ended) => Ok(ended),
+                None => gdbserver::serve(
+                    &mut runtime,
+                    &mut out,
+                    &mut trace,
+                    listen,
+                    start,
+                    &limits,
+                    program,
+                ),
+            }
+        }
+        None => Ok(runtime.run(&mut out, Some(&mut trace))),
+    };
     drop(watchdog);
     let mut limit_reached = false;
     let result = match run_result {
+        // The debugger's own failure, already worded.
+        Err(gdbserver_error) => Err(gdbserver_error),
         // --timeout/--max-instructions (issue #453): reported here, with
         // the guest's location, and exits 97 rather than 98.
-        Err(volamos_core::dispatch::RuntimeError::LimitReached {
+        Ok(Err(volamos_core::dispatch::RuntimeError::LimitReached {
             kind,
             pc,
             instructions,
-        }) => {
+        })) => {
             let what = match kind {
                 volamos_core::cpu::LimitKind::Instructions => {
                     "instruction limit reached".to_string()
@@ -3416,7 +3684,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             limit_reached = true;
             Ok(LIMIT_EXIT_CODE)
         }
-        other => other.map_err(|e| format!("{}: {e}", opts.program)),
+        Ok(other) => other.map_err(|e| format!("{}: {e}", opts.program)),
     };
     let exempted = runtime.exempt_cpu_library_from_sanitizer();
     if exempted > 0 {
@@ -3870,6 +4138,33 @@ impl io::Write for GuestStdout<'_> {
     }
 }
 
+/// `--completions SHELL`: see [`completions`].
+fn print_completions(shell: clap_complete::Shell) -> io::Result<()> {
+    use io::Write;
+    io::stdout().write_all(completions::script(shell).as_bytes())
+}
+
+/// `--man-page`: `volamos(1)` in roff, rendered by clap_mangen from
+/// [`Cli`], so it lists the same flags and long help as `--help`.
+fn print_man_page() -> io::Result<()> {
+    use clap::CommandFactory;
+    clap_mangen::Man::new(Cli::command()).render(&mut io::stdout())
+}
+
+/// The exit status after `--completions`/`--man-page` wrote `what`. A
+/// reader that stops early (`volamos --man-page | head`) closes the pipe,
+/// and that isn't a failure.
+fn generated_output_status(what: &str, written: io::Result<()>) -> ExitCode {
+    match written {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("volamos: couldn't write the {what}: {e}");
+            ExitCode::from(RUNTIME_ERROR_EXIT_CODE)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // Host SIGINT -> guest SIGBREAKF_CTRL_C (Phase 3 stage 5), with
     // SIGTERM/a second SIGINT forcing immediate termination (issue
@@ -3916,6 +4211,17 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
+    if let Some(shell) = cli.completions {
+        return generated_output_status("completion script", print_completions(shell));
+    }
+    if cli.man_page {
+        return generated_output_status("man page", print_man_page());
+    }
+    let config_source = match (cli.config.take(), cli.no_config) {
+        (Some(path), _) => config::ConfigSource::File(path),
+        (None, true) => config::ConfigSource::None,
+        (None, false) => config::ConfigSource::Lookup,
+    };
     if cli.fpsp_emulate_old_spelling {
         eprintln!(
             "volamos: --fpsp-emulate is now called --fpsp (the old name still works) -- \
@@ -3925,6 +4231,9 @@ fn main() -> ExitCode {
     cli.guest_args = guest_args;
     let workbench = cli.workbench;
     let shell = cli.shell;
+    let gdbserver = cli.gdbserver;
+    let timeout_on_command_line = cli.timeout.is_some();
+    let gdbserver_nowait = cli.gdbserver_nowait;
     let (
         cli_overrides,
         sanitize,
@@ -3938,7 +4247,7 @@ fn main() -> ExitCode {
         guest_args,
     ) = cli_to_raw(cli);
 
-    let file_overrides = match config::load_all(&program) {
+    let file_overrides = match config::load_from(&config_source, &program) {
         Ok(overrides) => overrides,
         Err(msg) => {
             eprintln!("volamos: {msg}");
@@ -3991,6 +4300,14 @@ fn main() -> ExitCode {
     opts.workbench = workbench;
     opts.shell = shell;
     opts.guest_args_os = guest_args_os;
+    opts.gdbserver = gdbserver;
+    opts.gdbserver_nowait = gdbserver_nowait;
+    // A TIMEOUT from a config file is meant for ordinary runs, and no
+    // flag takes it back: it must not be what keeps a program from being
+    // debugged. One given with this very command is refused, in `run`.
+    if gdbserver.is_some() && !timeout_on_command_line && opts.timeout.take().is_some() {
+        eprintln!("volamos: gdbserver: ignoring the config file's TIMEOUT");
+    }
 
     // Cleanup happens here, once, after `run` (and every nested
     // System()/Execute() it spawned, all sharing this same
@@ -4021,6 +4338,59 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #471: the readings a slow but running guest produces -- the
+    /// phase odd, and unchanged for as many grace periods as its next
+    /// limit check takes -- never count as blocked. This is the case the
+    /// elapsed-time watchdog misdiagnosed: a `--sanitize` run or a debug
+    /// build whose `LIMIT_CHECK_BATCH` instructions outlast the grace.
+    #[test]
+    fn a_guest_running_instructions_is_never_blocked_however_slow() {
+        // The seed is the first reading; STALLED_READINGS - 2 more are
+        // still "running", the one after that is the stall.
+        let mut watch = BlockedWatch::new(7);
+        for _ in 2..STALLED_READINGS {
+            assert_eq!(watch.read(7), Verdict::Running);
+        }
+        // Past any limit check's reach the CPU has stopped: not
+        // "blocked", but ended all the same (fail loudly, never hang).
+        assert_eq!(watch.read(7), Verdict::Stalled);
+        // Any movement starts the count over.
+        let mut watch = BlockedWatch::new(7);
+        for _ in 2..STALLED_READINGS {
+            assert_eq!(watch.read(7), Verdict::Running);
+        }
+        assert_eq!(watch.read(9), Verdict::Running);
+        assert_eq!(watch.read(9), Verdict::Running);
+    }
+
+    /// A run in the same host call at two consecutive readings is
+    /// blocked; the seeding reading alone is not, however long the run
+    /// has already been in host code before the flag was raised.
+    #[test]
+    fn the_same_host_call_at_two_readings_is_blocked() {
+        let mut watch = BlockedWatch::new(8);
+        assert_eq!(watch.read(8), Verdict::Blocked);
+        // From the very start of a run, before any instruction.
+        let mut watch = BlockedWatch::new(0);
+        assert_eq!(watch.read(0), Verdict::Blocked);
+    }
+
+    /// A guest that calls libraries, or one that was in a host call at
+    /// one reading and back in guest code (or a later host call) at the
+    /// next, is making progress and is left to reach its own check.
+    #[test]
+    fn a_moving_phase_is_progress_whichever_side_it_lands_on() {
+        let mut watch = BlockedWatch::new(2);
+        // A different host call: progress.
+        assert_eq!(watch.read(6), Verdict::Running);
+        // Then guest code, then the same guest batch still running.
+        assert_eq!(watch.read(7), Verdict::Running);
+        assert_eq!(watch.read(7), Verdict::Running);
+        // Then a host call that lasts: blocked at the second reading.
+        assert_eq!(watch.read(8), Verdict::Running);
+        assert_eq!(watch.read(8), Verdict::Blocked);
+    }
 
     #[test]
     fn locale_is_utf8_follows_posix_precedence() {
@@ -5075,6 +5445,9 @@ mod tests {
             "--volumes-dir",
             "--libs-dir",
             "--cpu-library",
+            "--gdbserver",
+            "--config",
+            "--completions",
         ];
         expected.sort_unstable();
         assert_eq!(spellings, expected);

@@ -90,6 +90,79 @@ There's no display, windowing system, or Amiga hardware dependency —
 see the [README](https://github.com/sidick/volamos#platform-support)'s
 "Platform support" section.
 
+## Running hunk binaries directly on Linux
+
+Linux's `binfmt_misc` hands any executed file whose first bytes match a
+registered magic number to an interpreter. Every loadable AmigaOS
+executable starts with `HUNK_HEADER`, the big-endian longword
+`$000003F3`, so registering volamos for that magic lets you run a 68k
+tool as `./PhxAss args` — handy for a cross-build Makefile or a test
+script that calls an Amiga assembler, linker or freshly built test
+binary as if it were native. Object files start with `HUNK_UNIT`
+(`$000003E7`) instead, so they aren't matched.
+
+Register it for the current boot (as root):
+
+```sh
+echo ':volamos:M::\x00\x00\x03\xf3::/usr/local/bin/volamos:F' \
+    > /proc/sys/fs/binfmt_misc/register
+```
+
+To keep the registration across reboots, put the same line (without the
+`echo`) in `/etc/binfmt.d/volamos.conf`; `systemd-binfmt` loads it at
+boot. To remove it, `echo -1 > /proc/sys/fs/binfmt_misc/volamos`.
+
+Then mark the binary executable on the host and run it:
+
+```console
+$ chmod +x echoargs
+$ ./echoargs -v -- "two words"
+-v -- "two words"
+```
+
+Things to know:
+
+- **Everything on the command line goes to the guest.** The kernel runs
+  `volamos <path-to-binary> <args...>`, so `-v` above is an argument
+  for the guest, not volamos's `--verbose`. volamos's own settings have
+  to come from config files; the
+  [program-directory `.volamos`](Configuration.md#the-program-directory-volamos)
+  suits this well, since a toolchain directory can carry its own
+  `VOLUME`, `CPU` and `STACK` settings and work from anywhere. Flags
+  with no config key, such as `--workbench` or `--gdbserver`, need
+  volamos to be run explicitly.
+- **The `F` flag** makes the kernel open the interpreter once, when the
+  line is registered, rather than looking up `/usr/local/bin/volamos`
+  each time a binary runs. With it, a binary runs inside a chroot or
+  a container that doesn't contain volamos at all. Without it, such a
+  run fails with a confusing `not found` for the binary itself, because
+  the interpreter path is missing.
+- **Containers share the host kernel's registration.** Registered on
+  the Docker host with `F`, a hunk binary runs in any container,
+  privileged or not, without volamos in the image. On Docker Desktop
+  the "host" is Docker's Linux VM: register it from a privileged
+  container that has the static Linux `volamos` binary (for example
+  the one in the [container image](Installation.md#container-image))
+  bind-mounted at the interpreter path. The registration lasts until
+  the VM restarts:
+
+    ```sh
+    docker run --rm --privileged \
+        -v "$PWD/volamos:/usr/local/bin/volamos:ro" debian:stable-slim sh -c '
+      mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+      printf "%s" ":volamos:M::\x00\x00\x03\xf3::/usr/local/bin/volamos:F" \
+          > /proc/sys/fs/binfmt_misc/register'
+    ```
+
+macOS has no equivalent of `binfmt_misc`. A small wrapper script per
+tool, on your `PATH`, does the same job:
+
+```sh
+#!/bin/sh
+# ~/bin/PhxAss
+exec volamos "$HOME/amiga/phxass/PhxAss" "$@"
+```
+
 ## Diagnosing an unfamiliar binary
 
 Before mapping any volumes, run with `-s`/`--snoop` to see exactly
@@ -137,6 +210,68 @@ something to leave on.
 
 See [CLI Reference](CLI-Reference.md#-sanitize) for what each detector
 catches and the one class it can't see.
+
+## Debugging a program with gdb
+
+When a report is not enough and you want to stop the program and look,
+`--gdbserver` runs it under gdb. Build with `-g`, start volamos in one
+terminal, and it waits before the program's first instruction:
+
+```console
+$ m68k-amigaos-gcc -g -mcrt=nix20 hello.c -o hello
+$ volamos --gdbserver 2345 hello
+volamos: gdbserver: waiting for gdb on 127.0.0.1:2345
+```
+
+In another, give `m68k-amigaos-gdb` the same file for its symbols and
+connect:
+
+```console
+$ m68k-amigaos-gdb hello
+(gdb) target remote :2345
+0x00003604 in start ()
+(gdb) break triple
+Breakpoint 1 at 0x36e0: file hello.c, line 11.
+(gdb) continue
+Breakpoint 1, triple (n=1) at hello.c:11
+11	    uninitialized += n;
+(gdb) bt
+#0  triple (n=1) at hello.c:11
+#1  0x00003746 in main () at hello.c:20
+(gdb) finish
+0x00003746 in main () at hello.c:20
+20	        total += triple(i);
+Value returned is $1 = 3
+(gdb) next
+21	        printf("i=%d total=%d\n", i, total);
+(gdb) next
+19	    for (int i = 1; i <= 3; i++) {
+(gdb) print total
+$2 = 3
+```
+
+The second `next` stepped over `printf` and everything under it,
+`dos.library`'s `Write()` included, and the line it printed is in
+volamos's terminal.
+
+A program that crashes stops in gdb where volamos would have given up,
+with its registers and stack still there. This one jumped through a bad
+function pointer, and the backtrace says from where:
+
+```console
+(gdb) continue
+Program received signal SIGSEGV, Segmentation fault.
+0xdeadbeee in ?? ()
+(gdb) bt
+#0  0xdeadbeee in ?? ()
+#1  0x00003714 in call_handler (n=7) at crash.c:11
+#2  0x00003726 in main () at crash.c:16
+```
+
+Breakpoints are not written into the program, so they also work in a
+library loaded from disk and in code that runs under `Forbid()`;
+`monitor segments` says where a library's code is. See
+[CLI Reference](CLI-Reference.md#-gdbserver-addrport) for the rest.
 
 ## Giving a program more room to run
 

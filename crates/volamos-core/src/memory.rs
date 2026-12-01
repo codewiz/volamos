@@ -816,6 +816,11 @@ pub struct FlatMemory {
     /// RAM regions not contiguous with [`Self::bytes`], sorted by base,
     /// non-overlapping. Empty for the single-segment case.
     extra: Vec<Segment>,
+    /// Indices into [`Self::extra`] of the segments that get the JIT's
+    /// direct-memory windows: the largest first, at most
+    /// [`m68k::MAX_FAST_MEM_REGIONS`]. Chosen once whenever `extra`
+    /// changes, since the CPU asks for the windows on every batch.
+    windows: Vec<usize>,
     /// Count of guest-CPU bus reads and writes, for the CLI's
     /// `--clock-mhz` report (see [`FlatMemory::access_counts`]).
     reads: u64,
@@ -890,6 +895,7 @@ impl FlatMemory {
             bytes: vec![0u8; size],
             addr_mask: u32::MAX,
             extra: Vec::new(),
+            windows: Vec::new(),
             reads: 0,
             writes: 0,
             shadow: None,
@@ -921,6 +927,11 @@ impl FlatMemory {
         self.addr_mask = mask;
     }
 
+    /// The mask set with [`Self::set_address_mask`].
+    pub fn address_mask(&self) -> u32 {
+        self.addr_mask
+    }
+
     /// Builds RAM from a [`crate::memmap::MemoryLayout`]: the run of
     /// regions that touches address 0 contiguously becomes the primary
     /// segment, every other region its own extra segment.
@@ -934,6 +945,7 @@ impl FlatMemory {
                 bytes: vec![0u8; r.size as usize],
             })
             .collect();
+        mem.choose_windows();
         mem
     }
 
@@ -964,7 +976,17 @@ impl FlatMemory {
             bytes: vec![0u8; size as usize],
         });
         self.extra.sort_by_key(|s| s.base);
+        self.choose_windows();
         true
+    }
+
+    /// Sets [`Self::windows`] from the current extra segments; equal
+    /// sizes keep their address order.
+    fn choose_windows(&mut self) {
+        let mut windows: Vec<usize> = (0..self.extra.len()).collect();
+        windows.sort_by_key(|&i| std::cmp::Reverse(self.extra[i].bytes.len()));
+        windows.truncate(m68k::MAX_FAST_MEM_REGIONS);
+        self.windows = windows;
     }
 
     /// The `[base, end)` ranges of RAM, primary first, then extras in
@@ -980,14 +1002,21 @@ impl FlatMemory {
         v
     }
 
-    /// The extra segments as `(base, host pointer, len)`, for the JIT's
-    /// additional direct-memory windows. The pointers stay valid as long
-    /// as `self` is not mutated structurally (the vectors never resize
-    /// after construction).
-    pub(crate) fn extra_segments_mut(&mut self) -> impl Iterator<Item = (u32, *mut u8, u32)> + '_ {
-        self.extra
-            .iter_mut()
-            .map(|s| (s.base, s.bytes.as_mut_ptr(), s.bytes.len() as u32))
+    /// The extra segments that get the JIT's additional direct-memory
+    /// windows ([`Self::windows`]) as `(base, host pointer, len)`. The
+    /// pointers stay valid while the segment exists: a segment's buffer
+    /// is never resized, and moving the `Segment` in `extra` (when
+    /// [`Self::map_segment`] adds one) does not move its buffer.
+    pub(crate) fn window_segments_mut(&mut self) -> impl Iterator<Item = (u32, *mut u8, u32)> + '_ {
+        debug_assert!(
+            self.windows.iter().all(|&i| i < self.extra.len()),
+            "windows chosen before the last change to extra"
+        );
+        let extra = &mut self.extra;
+        self.windows.iter().map(move |&i| {
+            let s = &mut extra[i];
+            (s.base, s.bytes.as_mut_ptr(), s.bytes.len() as u32)
+        })
     }
 
     /// The bytes backing `[addr, addr + len)` if that span lies wholly

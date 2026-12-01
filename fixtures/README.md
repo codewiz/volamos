@@ -1438,3 +1438,20 @@ sequence between them. Source of truth: `gen_termtest.py` (no vasm).
 Exits 0 if each `Write` returned its own length, 10 otherwise. Used by
 `crates/volamos/tests/term_e2e.rs` with `--term-escapes` and
 `--term-charset`.
+
+## Debugger fixture: `gdbdemo`
+
+A C program with debug information, for gdb to debug under
+`--gdbserver` (issue #444): a function to break in and return from, a
+data and a BSS variable to print, a `dos.library` call (`PutStr`) made
+straight from `main()` to step over, and a `printf()`. Prints
+`starting` and `total=18 uninitialized=6`, exit 0.
+
+Source of truth: `gdbdemo.c`. Unlike the other fixtures it has no
+generator: its point is the DWARF debug information and the three
+hunks (code, data, BSS) that a compiler and linker produce, so it is
+built with m68k-amigaos-gcc 16.2 by `fixtures/build_gdbdemo.sh` (`-g -O0
+-m68000 -mcrt=nix20`, run in `fixtures/` so that the debug information
+names `gdbdemo.c` without a path). Used by
+`crates/volamos/tests/gdbserver_gdb_e2e.rs`, which needs an
+`m68k-amigaos-gdb` and is ignored by default for that.
