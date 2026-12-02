@@ -77,6 +77,8 @@ fn inhibit_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     ));
     let on = ctx.cpu.data_register(DataRegister(2)) != 0;
     let result = outcome(ctx.dos, &name, ctx.dos.dev_inhibit(&name, on));
+    // The label may have changed: it is a name the volume answers to.
+    ctx.dos.dev_sync_vfs();
     finish(ctx, result);
     Ok(())
 }
@@ -94,6 +96,8 @@ fn format_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     ));
     let dostype = ctx.cpu.data_register(DataRegister(3));
     let result = outcome(ctx.dos, &name, ctx.dos.dev_format(&name, &label, dostype));
+    // The label may have changed: it is a name the volume answers to.
+    ctx.dos.dev_sync_vfs();
     finish(ctx, result);
     Ok(())
 }
@@ -110,6 +114,8 @@ fn relabel_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
         ctx.cpu.data_register(DataRegister(2)),
     ));
     let result = outcome(ctx.dos, &name, ctx.dos.dev_relabel(&name, &new));
+    // The label may have changed: it is a name the volume answers to.
+    ctx.dos.dev_sync_vfs();
     finish(ctx, result);
     Ok(())
 }

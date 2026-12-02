@@ -81,10 +81,14 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   the volume is not a DOS disk (error 225); `Format("DH0:", "Name", dostype)`
   needs it inhibited (error 202 if not) and a writable image (214), writes an
   empty `DOS\0` to `DOS\7` filesystem with a quick format, and gives it the
-  volume name; `Relabel` renames it. The device name (`DH0:`) is what the guest
-  reaches the volume by, and the label is the name the disk carries: after
-  `Relabel("DH0:", "Work")` the volume is still `DH0:`, not `Work:`. A label is
-  1 to 30 bytes with no `:` or `/` (error 210 otherwise). Locks taken before a
+  volume name; `Relabel` renames it. The device name (`DH0:`) is the name the
+  volume is mounted under and the label is the name the disk carries; the guest
+  can use either, as on an Amiga, so after `Relabel("DH0:", "Work")` the volume
+  is `DH0:` and `Work:`. (A host volume or an assign of the same name comes
+  first, and a path the guest is given back, like `NameFromLock`'s, uses the
+  device name. Two disks with the same label are reached by the first one
+  mounted; use the mount names to tell them apart.) A label is 1 to 30 bytes
+  with no `:` or `/` (error 210 otherwise). Locks taken before a
   `Format` are on the old filesystem and fail afterwards. On a host volume these
   calls fail with error 209, and on a name nothing answers to with 218.
 - Links work. A hard link is the object it names, so `Lock`, `Open` and the
