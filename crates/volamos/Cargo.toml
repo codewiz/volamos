@@ -21,7 +21,7 @@ clap_mangen = "0.3"
 
 # Makes a gzip-compressed disk image for tests/disk_e2e.rs.
 [dev-dependencies]
-amiga-ffs = "0.4"
+amiga-ffs = "0.5"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # Opens the pseudo-terminal for tests/setmode_raw_e2e.rs (a unix-only test).
