@@ -51,9 +51,12 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   can supply the commands. An assign onto an assign onto a volume works, and
   `NameFromLock` reports the volume's own path (`DH0:C/foo`). The target has to
   name the volume (`DH0:C`, not a path relative to the current directory), and
-  only an assign with a single target is followed: a multi-assign
-  (`Assign C: DH0:C SYS:C ADD`) is searched on the host directories only, as
-  before, and its directories on the image are not.
+  only an assign with a single target is followed for a path. A
+  multi-assign (`Assign C: DH0:C SYS:C ADD`) is searched on the host
+  directories only by `Lock`, `Open` and the like, but a bare command name
+  given to `System()` or `Execute()` is looked for in each of the `C:`
+  directories in turn, on the image or the host, and the first one holding it
+  is run.
 - A partition of the same disk is also open through `scsi.device` as a whole;
   writing blocks that way while it is mounted isn't coordinated with the volume,
   so don't both mount a disk `,rw` and write to it raw.

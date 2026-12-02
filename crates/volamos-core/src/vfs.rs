@@ -686,6 +686,11 @@ impl Vfs {
         self.lookup_assign(name).map(|targets| targets.len())
     }
 
+    /// Every target of the assign `name:`, in search order.
+    pub(crate) fn assign_target_list(&self, name: &str) -> Option<Vec<String>> {
+        self.lookup_assign(name)
+    }
+
     /// The first target of the assign `name:`, if there is one (the
     /// single target of a regular assign).
     pub(crate) fn assign_target(&self, name: &str) -> Option<String> {
