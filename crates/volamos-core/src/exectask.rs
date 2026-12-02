@@ -306,6 +306,10 @@ pub const TC_SIGRECVD: u32 = 26;
 /// `tc_SigExcept`: `ULONG`, offset 30. Maintained by
 /// [`set_except_handler`]; never actually delivered -- see module docs.
 pub const TC_SIGEXCEPT: u32 = 30;
+/// `tc_TrapAlloc`: `UWORD`, offset 34, bit N for `TRAP #N`. Maintained by
+/// [`alloc_trap_handler`]/[`free_trap_handler`]; a `TRAP` instruction is
+/// not delivered to `tc_TrapCode`.
+pub const TC_TRAPALLOC: u32 = 34;
 /// `tc_SPReg`: `APTR`, offset 54 -- the task's saved stack pointer. Only
 /// read by this module, by [`add_task_handler`]: `AddTask` builds the new
 /// task's initial stack "starting at the SPREG location specified in the
@@ -1934,6 +1938,47 @@ fn free_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let alloc = ctx.mem.read_u32(task + TC_SIGALLOC);
     ctx.mem
         .write_u32(task + TC_SIGALLOC, alloc & !(1 << signal_num));
+    Ok(())
+}
+
+/// `AllocTrap` (LVO -342): `D0` = trap number `0..16`, or any negative
+/// value for the lowest free one, as AROS's `rom/exec/alloctrap.c`.
+/// `D0` = the trap number, or `-1` if it (or every trap) is taken.
+fn alloc_trap_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let requested = ctx.cpu.data_register(DataRegister(0)) as i32;
+    let task = ctx.current_task;
+    let alloc = ctx.mem.read_u16(task + TC_TRAPALLOC);
+
+    let found = if requested < 0 {
+        (0..16).find(|&bit| alloc & (1 << bit) == 0)
+    } else if requested < 16 {
+        let bit = requested as u32;
+        (alloc & (1 << bit) == 0).then_some(bit)
+    } else {
+        None
+    };
+
+    match found {
+        Some(bit) => {
+            ctx.mem.write_u16(task + TC_TRAPALLOC, alloc | (1 << bit));
+            ctx.cpu.set_data_register(DataRegister(0), bit);
+        }
+        None => ctx.cpu.set_data_register(DataRegister(0), u32::MAX), // -1
+    }
+    Ok(())
+}
+
+/// `FreeTrap` (LVO -348): `D0` = a trap number from [`alloc_trap_handler`].
+/// Any other value is a no-op.
+fn free_trap_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let trap_num = ctx.cpu.data_register(DataRegister(0)) as i32;
+    if !(0..16).contains(&trap_num) {
+        return Ok(());
+    }
+    let task = ctx.current_task;
+    let alloc = ctx.mem.read_u16(task + TC_TRAPALLOC);
+    ctx.mem
+        .write_u16(task + TC_TRAPALLOC, alloc & !(1 << trap_num));
     Ok(())
 }
 
@@ -3632,6 +3677,8 @@ pub fn register_exectask_handlers<C: Cpu + 'static>(
     reg_exec!("Signal", signal_handler::<C>);
     reg_exec!("AllocSignal", alloc_signal_handler::<C>);
     reg_exec!("FreeSignal", free_signal_handler::<C>);
+    reg_exec!("AllocTrap", alloc_trap_handler::<C>);
+    reg_exec!("FreeTrap", free_trap_handler::<C>);
     reg_exec!("StackSwap", stack_swap_handler::<C>);
     reg_exec!("AddTask", add_task_handler::<C>);
     reg_exec!("RemTask", rem_task_handler::<C>);
@@ -5034,6 +5081,60 @@ mod tests {
             code, 31,
             "AllocSignal(-1) should hand out the highest free bit first"
         );
+    }
+
+    #[test]
+    fn alloc_trap_any_hands_out_the_lowest_free_trap() {
+        let _guard = lock_host_break();
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            words.push(move_imm_to_d(0)); // D0 = -1 (any)
+            words.push(0xFFFF);
+            words.push(0xFFFF);
+            words.extend_from_slice(&jsr_disp16_a6(-342)); // AllocTrap(-1)
+        }
+        words.push(RTS);
+
+        let mut rt = exec_program(&words);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, 1, "the second AllocTrap(-1) should get TRAP #1");
+    }
+
+    #[test]
+    fn alloc_trap_of_a_taken_trap_fails() {
+        let _guard = lock_host_break();
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            words.push(move_imm_to_d(0)); // D0 = 3
+            words.push(0);
+            words.push(3);
+            words.extend_from_slice(&jsr_disp16_a6(-342)); // AllocTrap(3)
+        }
+        words.push(RTS);
+
+        let mut rt = exec_program(&words);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, -1, "TRAP #3 is taken by the first AllocTrap(3)");
+    }
+
+    #[test]
+    fn free_trap_makes_the_trap_available_again() {
+        let _guard = lock_host_break();
+        let mut words = Vec::new();
+        for lvo in [-342, -348, -342] {
+            words.push(move_imm_to_d(0)); // D0 = 5
+            words.push(0);
+            words.push(5);
+            words.extend_from_slice(&jsr_disp16_a6(lvo)); // AllocTrap/FreeTrap(5)
+        }
+        words.push(RTS);
+
+        let mut rt = exec_program(&words);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, 5, "AllocTrap(5) after FreeTrap(5) should succeed");
     }
 
     #[test]

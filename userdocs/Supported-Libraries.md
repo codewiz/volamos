@@ -302,6 +302,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   port blocks and switches to another task (a deadlock, with nothing
   else runnable and no pending timer request, fails loudly instead of
   hanging), so tasks started with `CreateNewProc` can pass messages.
+- Traps: `AllocTrap`/`FreeTrap` keep the task's `tc_TrapAlloc`; a
+  `TRAP` instruction is not delivered to `tc_TrapCode`.
 - Tasks and signals: `FindTask`/`SetSignal`/`SetExcept`/`Wait`/
   `Signal`/`AllocSignal`/`FreeSignal`/`Forbid`/`Permit`/`SetTaskPri`,
   including host `SIGINT`/`SIGTERM` delivered to the guest as
