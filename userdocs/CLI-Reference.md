@@ -1970,6 +1970,32 @@ Supported:
     [`-V`](#-v-volume-namehostdir) the volume the program was built on.
     The format is described in [SAS/C Debug Information](SAS-C-Debug-Format.md).
 
+    **The link map.** The linker's map file says where every module's data and
+    BSS are, so a module's `static`s are placed whether or not it exports
+    anything. Ask for the map when linking, and keep it next to the program:
+    volamos reads `prog.map` for `prog` (or `prog` with its extension changed
+    to `.map`).
+
+    - With `sc`, add `MAP` to the command line:
+      `sc prog.c DEBUG=FULL LINK ADDSYM MAP`. `sc` writes `MAP prog.map,h`
+      into the link file it builds and `slink` writes `prog.map`. Under
+      `smake`, put `MAP` in the `sc` command of the smakefile (or in its
+      `CFLAGS`).
+    - With `slink` directly, add a line to the link file (the `WITH` file):
+      `MAP prog.map H`. Only the hunk section, `H`, is read; the other
+      sections (`S` symbols, `X` cross-reference) can be added or left out.
+
+    The map is used only if it is the map of this very program: the size of
+    each hunk in it must be the executable's, and a module's row must have the
+    module's code size, so one left from an earlier link is ignored and
+    `--gdbserver` falls back to the symbols. It says which on stderr, after the
+    line with the address (`volamos: gdbserver: using the link map prog.map`, or
+    `ignoring prog.map: ...`). Link the program again, and the map again,
+    together. A module the map does not list, lists twice (two long file names
+    that are cut off alike in the map's columns) or lists with another size is
+    placed from its symbols as before, and so is a kind (data or BSS) of a
+    module that the map gives no row for.
+
     **More than one code hunk** (several `SECTION`s, or a link that does not
     merge its code) works: gdb is given the first hunk's symbols as the program's
     file and each of the others as a library, loaded where volamos loaded
@@ -1986,7 +2012,9 @@ Supported:
     that moves between registers in optimised code. A file-scope variable
     needs the program linked with `ADDSYM`, so that a symbol gives the base
     of its module's data, and a `static` is placed only if the module also
-    exports a variable of the same kind (data or BSS). Unwinding relies on SAS/C's habit of
+    exports a variable of the same kind (data or BSS): a `static int count;`
+    in a module that exports nothing is not shown, unless the link also wrote
+    a **map file** (below). Unwinding relies on SAS/C's habit of
     pushing a call's arguments and popping them again, and in a function
     that pushes for several calls and pops once at the end, a caller's
     locals can show the wrong values (`up` from inside the callee). A

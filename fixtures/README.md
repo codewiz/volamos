@@ -1466,6 +1466,20 @@ name (their line numbers are the ones in it), for gdb to show. It exits 0.
 `crates/volamos/tests/gdbserver_e2e.rs` and `gdbserver_gdb_e2e.rs` use it to
 check that `--gdbserver` gives gdb the symbols of both hunks.
 
+## SAS/C link-map fixture: `sasc_statics`
+
+`sasc_statics.c` and `sasc_statics2.c` built with the real SAS/C 6.58 (`sc
+DEBUG=FULL NOLINK` for each, then `slink` with `ADDSYM` and `MAP
+sasc_statics.map H`), and the map `slink` wrote. Module 1 exports a BSS
+variable (`e1`) and has a `static` in BSS (`z1`) and one in data (`d1`);
+module 2 has two `static`s (`z2` in BSS, `d2` in data) and exports nothing, so
+no symbol says where its data and BSS are. `--gdbserver` places them from the
+map beside the program (`userdocs/SAS-C-Debug-Format.md`). Exits 0. Source of
+truth: the two `.c` files, built with SAS/C itself, under volamos, with `WORK:`
+assigned to `fixtures/` so the debug information names `WORK:sasc_statics.c`;
+there is no generator. Used by `debugelf`'s tests and, with an
+`m68k-amigaos-gdb`, by `crates/volamos/tests/gdbserver_gdb_e2e.rs`.
+
 ## SAS/C debug fixture: `sasc_debug`
 
 `sasc_debug.c` built and linked with the real SAS/C 6.58 (`sc DEBUG=FULL`,

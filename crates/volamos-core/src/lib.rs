@@ -69,6 +69,7 @@ pub mod iconfile;
 pub mod iconobj;
 pub mod intuition;
 pub mod keymap;
+pub mod linkmap;
 pub mod loader;
 pub mod locale;
 pub mod lvos;

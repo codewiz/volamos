@@ -1,0 +1,32 @@
+sasc_statics            02-Dec-26 16:11:36  Hunk Section                Page 1-1
+
+ num hunk         size filename         punit    type         base  alv     size
+   0 text          5d4 LIB:c.o          c        code            0    0      2a0
+                       sasc_statics.o   sasc_sta code          2a0    0       28
+                       sasc_statics2.o  sasc_sta code          2c8    0       18
+                       LIB:sc.lib       _constru code          2e0    0       38
+                       LIB:sc.lib       _fpinit. code          318    0       3c
+                       LIB:sc.lib       _cxovf.c code          354    0       a0
+                       LIB:sc.lib       xcovf.o  code          3f4    0       10
+                       LIB:sc.lib       _exit.c  code          404    0       10
+                       LIB:sc.lib       _main.c  code          414    0      188
+                       LIB:sc.lib       exit.c   code          59c    0       28
+                       LIB:sc.lib       UNKNOWN  code          5c4    0       10
+   1 __MERGED       60 sasc_statics.o   sasc_sta data            0    0        4
+                       sasc_statics2.o  sasc_sta data            4    0        4
+                       T:.0001          _ctdt.o  data            8    0       10
+                       LIB:sc.lib       _constru data           18    0        4
+                       LIB:sc.lib       stack.c  data           1c    0        4
+                       LIB:sc.lib       _cxovf.c data           20    0       3c
+                       LIB:sc.lib       exitfunc data           5c    0        4
+                       LIB:c.o          c        bss            60    0       34
+                       sasc_statics.o   sasc_sta bss            94    0        8
+                       sasc_statics2.o  sasc_sta bss            9c    0        4
+                       LIB:sc.lib       base.c   bss            a0    0        4
+                       LIB:sc.lib       stkptr.c bss            a4    0        4
+                       LIB:sc.lib       prgname. bss            a8    0        4
+                       LIB:sc.lib       _onexit. bss            ac    0        4
+                       LIB:sc.lib       curdir.c bss            b0    0        4
+                       LIB:sc.lib       wbmsg.c  bss            b4    0        4
+                       LIB:sc.lib       _constru bss            b8    0        4
+                       LIB:sc.lib       _main.c  bss            bc    0        c

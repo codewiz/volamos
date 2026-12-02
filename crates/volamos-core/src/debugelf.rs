@@ -47,6 +47,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::linkmap::LinkMap;
 use crate::loader::{HunkFile, HunkKind};
 use crate::sasc::{self, Block, Encoding, Kind, Location, Module, Type, Var, base_type};
 
@@ -63,7 +64,7 @@ const EM_68K: u16 = 4;
 /// line information. `source_path` maps a source name as the debug hunk
 /// records it (`WORK:src/x.c`) to the path gdb should open.
 pub fn build(file: &HunkFile, source_path: &dyn Fn(&str) -> String) -> Option<Vec<u8>> {
-    build_hunk(file, 0, source_path, true)
+    build_hunk(file, 0, source_path, true, None)
 }
 
 /// A file of debug information for gdb, and where it belongs.
@@ -87,11 +88,19 @@ pub const PROGRAM_PATH: &str = "/volamos/program.elf";
 /// [`build`] makes it, and one for each of the others, `/volamos/hunkN.elf`,
 /// at addresses of its own, which gdb is given as a library to load where the
 /// hunk is (it moves only the first hunk of a kind by `qOffsets`). Only the
-/// first has the variables.
-pub fn build_all(file: &HunkFile, source_path: &dyn Fn(&str) -> String) -> Vec<SymbolFile> {
+/// first has the variables. With the program's `link_map`, a module's variables
+/// are placed from where the map says its data and BSS are, which no symbol of
+/// the module's own is needed for.
+pub fn build_all(
+    file: &HunkFile,
+    source_path: &dyn Fn(&str) -> String,
+    link_map: Option<&LinkMap>,
+) -> Vec<SymbolFile> {
+    // Only the map of this very program: see `LinkMap::fits`.
+    let link_map = link_map.filter(|m| m.fits(file));
     (0..file.hunks.len())
         .filter_map(|index| {
-            let elf = build_hunk(file, index, source_path, index == 0)?;
+            let elf = build_hunk(file, index, source_path, index == 0, link_map)?;
             let path = if index == 0 {
                 PROGRAM_PATH.to_string()
             } else {
@@ -114,6 +123,7 @@ fn build_hunk(
     index: usize,
     source_path: &dyn Fn(&str) -> String,
     primary: bool,
+    link_map: Option<&LinkMap>,
 ) -> Option<Vec<u8>> {
     let hunk = file.hunks.get(index).filter(|h| h.kind == HunkKind::Code)?;
     let code_size = hunk.data.len() as u32;
@@ -176,7 +186,7 @@ fn build_hunk(
     }
 
     let (globals, data_sections) = if primary {
-        locate_globals(file, &modules)
+        locate_globals(file, &modules, link_map)
     } else {
         (Vec::new(), Vec::new())
     };
@@ -415,7 +425,11 @@ struct DataSection {
 /// their linked addresses (the sizes of the hunks before them): gdb moves
 /// each kind by the `qOffsets` the gdbserver reports, which are for the first
 /// hunk of each kind only.
-fn locate_globals(file: &HunkFile, modules: &[Module]) -> (Vec<Placed>, Vec<DataSection>) {
+fn locate_globals(
+    file: &HunkFile,
+    modules: &[Module],
+    link_map: Option<&LinkMap>,
+) -> (Vec<Placed>, Vec<DataSection>) {
     let mut linked_at = Vec::new();
     let mut at = 0u32;
     for h in &file.hunks {
@@ -444,6 +458,17 @@ fn locate_globals(file: &HunkFile, modules: &[Module]) -> (Vec<Placed>, Vec<Data
                 .and_then(|&(index, value)| Some((index, value.checked_sub(g.offset)?)));
             if let Some(base) = found {
                 bases.entry(g.bss).or_default().insert(base);
+            }
+        }
+        // The link map says where the module's data and BSS are, whether or
+        // not it exports a variable of the kind: the map's number is the
+        // linker's own, so for a kind it gives, it is used in place of the
+        // symbols'. A kind it doesn't give keeps the symbols'.
+        if let Some(mapped) = link_map.and_then(|map| map.module_bases(m.base, m.code_size)) {
+            for (bss, found) in [(false, mapped.data), (true, mapped.bss)] {
+                if let Some(base) = found {
+                    bases.insert(bss, HashSet::from([base]));
+                }
             }
         }
         // The module's variables, then the `static`s of its functions: all
@@ -2590,7 +2615,7 @@ mod tests {
             .filter(|b| sasc::is_src6(b))
             .filter_map(|b| sasc::parse(b))
             .collect();
-        let mut out: Vec<(String, u32, bool)> = locate_globals(file, &modules)
+        let mut out: Vec<(String, u32, bool)> = locate_globals(file, &modules, None)
             .0
             .into_iter()
             .map(|g| (g.name, g.address, g.external))
@@ -2651,6 +2676,7 @@ mod tests {
         let (variables, sections) = locate_globals(
             &file,
             &[sasc::parse(&crate::sasc_testdata::bytes(src6::GLOB)).unwrap()],
+            None,
         );
         assert_eq!(variables.len(), 7);
         assert_eq!(sections.len(), 1);
@@ -3123,7 +3149,7 @@ mod tests {
                 vec![],
             ),
         ]);
-        let files = build_all(&file, &identity);
+        let files = build_all(&file, &identity, None);
         let got: Vec<(&str, usize)> = files.iter().map(|f| (f.path.as_str(), f.hunk)).collect();
         assert_eq!(
             got,
@@ -3152,7 +3178,7 @@ mod tests {
                 vec![symbol_block(&[("helper", 0)])],
             ),
         ]);
-        let files = build_all(&file, &identity);
+        let files = build_all(&file, &identity, None);
         let all = sections(&files[1].elf);
         assert_eq!(
             decode_lines(section(&all, ".debug_line")),
@@ -3199,7 +3225,7 @@ mod tests {
         );
         data.reserved_size = 224;
         let file = hunks_file(vec![first, second, data]);
-        let files = build_all(&file, &identity);
+        let files = build_all(&file, &identity, None);
         assert_eq!(files.len(), 2);
         let variables = |f: &SymbolFile| -> Vec<String> {
             let all = sections(&f.elf);
@@ -3249,12 +3275,123 @@ mod tests {
                 vec![],
             ),
         ]);
-        let files = build_all(&file, &identity);
+        let files = build_all(&file, &identity, None);
         let got: Vec<(&str, usize)> = files.iter().map(|f| (f.path.as_str(), f.hunk)).collect();
         assert_eq!(
             got,
             [("/volamos/hunk1.elf", 1)],
             "no program file: qOffsets text is for hunk 1"
         );
+    }
+
+    const STATICS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/sasc_statics");
+
+    /// Where `locate_globals` puts the variables of the `sasc_statics`
+    /// fixture, with the map beside it or without.
+    fn statics_placed(map: Option<&str>) -> Vec<(String, u32)> {
+        let file = crate::loader::parse(&std::fs::read(STATICS).unwrap()).unwrap();
+        let modules: Vec<Module> = file.hunks[0]
+            .debug_blocks
+            .iter()
+            .filter(|b| sasc::is_src6(b))
+            .filter_map(|b| sasc::parse(b))
+            .collect();
+        let map = map.and_then(LinkMap::parse);
+        let map = map.filter(|m| m.fits(&file));
+        let mut out: Vec<(String, u32)> = locate_globals(&file, &modules, map.as_ref())
+            .0
+            .into_iter()
+            .map(|g| (g.name, g.address))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn statics_map() -> String {
+        std::fs::read_to_string(format!("{STATICS}.map")).unwrap()
+    }
+
+    #[test]
+    fn without_a_map_a_module_with_no_exported_variable_of_a_kind_has_none_placed() {
+        // `sasc_statics.c` exports `e1` (BSS), so its BSS is placed, `z1` with
+        // it; its `static` data `d1`, and everything of `sasc_statics2.c`,
+        // which has nothing exported, are not.
+        assert_eq!(
+            statics_placed(None),
+            [("e1".to_string(), 1640), ("z1".to_string(), 1644)]
+        );
+    }
+
+    #[test]
+    fn a_link_map_places_the_statics_of_a_module_that_exports_nothing() {
+        // The data hunk is linked at 1492. The map has `sasc_statics.o`'s data
+        // at 0 and BSS at 0x94 (148), `sasc_statics2.o`'s at 4 and 0x9c (156).
+        let row = |n: &str, a| (n.to_string(), a);
+        assert_eq!(
+            statics_placed(Some(&statics_map())),
+            [
+                row("d1", 1492),
+                row("d2", 1492 + 4),
+                row("e1", 1492 + 148),
+                row("z1", 1492 + 148 + 4),
+                row("z2", 1492 + 156),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kind_the_map_does_not_give_keeps_its_symbols_base() {
+        // The map has no BSS row for `sasc_statics.o`: its BSS is placed from
+        // `e1`'s symbol as without a map, and the rest is from the map.
+        let map: String = statics_map()
+            .lines()
+            .filter(|l| !(l.contains("sasc_statics.o") && l.contains(" bss ")))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let row = |n: &str, a| (n.to_string(), a);
+        assert_eq!(
+            statics_placed(Some(&map)),
+            [
+                row("d1", 1492),
+                row("d2", 1492 + 4),
+                row("e1", 1492 + 148),
+                row("z1", 1492 + 148 + 4),
+                row("z2", 1492 + 156),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_module_the_map_lists_with_another_code_size_is_left_to_its_symbols() {
+        // `sasc_statics.o`'s code is 0x28 bytes in this link. A map that says
+        // 0x30 is of another link of it: its row is not the module, which
+        // goes back to the symbols (here `e1` and `z1`), while the module
+        // the map is right about is still placed from it.
+        let map = statics_map().replace(
+            "code          2a0    0       28",
+            "code          2a0    0       30",
+        );
+        assert_ne!(map, statics_map());
+        let row = |n: &str, a| (n.to_string(), a);
+        assert_eq!(
+            statics_placed(Some(&map)),
+            [
+                row("d2", 1492 + 4),
+                row("e1", 1492 + 148),
+                row("z1", 1492 + 148 + 4),
+                row("z2", 1492 + 156),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_map_of_another_link_of_the_program_is_not_used() {
+        // The data hunk's size in the map is not the executable's: the map
+        // is from an earlier link, and its offsets would be wrong.
+        let stale = statics_map().replace("__MERGED       60", "__MERGED       64");
+        assert_ne!(stale, statics_map());
+        assert_eq!(statics_placed(Some(&stale)), statics_placed(None));
+        // A map that isn't one at all is the same as none.
+        assert_eq!(statics_placed(Some("hello\n")), statics_placed(None));
     }
 }

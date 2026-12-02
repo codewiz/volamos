@@ -1032,6 +1032,18 @@ pub enum Start {
     AtOnce,
 }
 
+/// The program as it was loaded, for the symbols gdb is given.
+pub struct LoadedProgram<'a> {
+    pub file: &'a HunkFile,
+    pub load: &'a LoadResult,
+    /// The link map written beside the program, if it has one: where each
+    /// module's data and BSS are, for variables no symbol places.
+    pub link_map: Option<&'a volamos_core::linkmap::LinkMap>,
+    /// A line for the user about the map, said once gdb can be told where to
+    /// connect: that it is used, or why it is not.
+    pub link_map_note: Option<String>,
+}
+
 /// Runs the guest program under gdb's control, listening on `listen` (port
 /// `0` picks a free one). `limits` are the run's limits, which stay in
 /// effect.
@@ -1053,8 +1065,11 @@ pub fn serve(
     listen: SocketAddr,
     start: Start,
     limits: &RunLimits,
-    program: Option<(&HunkFile, &LoadResult)>,
+    program: Option<LoadedProgram<'_>>,
 ) -> Result<Result<i32, RuntimeError>, String> {
+    let link_map = program.as_ref().and_then(|p| p.link_map);
+    let link_map_note = program.as_ref().and_then(|p| p.link_map_note.clone());
+    let program = program.map(|p| (p.file, p.load));
     let listener = TcpListener::bind(listen)
         .map_err(|e| format!("--gdbserver: couldn't listen on {listen}: {e}"))?;
     let addr = listener
@@ -1067,11 +1082,15 @@ pub fn serve(
             .unwrap_or_default(),
         symbols: program
             .map(|(file, load)| {
-                debugelf::build_all(file, &|name| {
-                    runtime
-                        .host_path_for(name)
-                        .map_or_else(|| name.to_string(), |p| p.to_string_lossy().into_owned())
-                })
+                debugelf::build_all(
+                    file,
+                    &|name| {
+                        runtime
+                            .host_path_for(name)
+                            .map_or_else(|| name.to_string(), |p| p.to_string_lossy().into_owned())
+                    },
+                    link_map,
+                )
                 .into_iter()
                 // A hunk with no load address was not loaded, and has no
                 // symbols to give gdb.
@@ -1094,6 +1113,9 @@ pub fn serve(
     match start {
         Start::WithGdb => {
             eprintln!("volamos: gdbserver: waiting for gdb on {addr}");
+            if let Some(note) = &link_map_note {
+                eprintln!("{note}");
+            }
             // A connection that is not gdb's (a port scan, a health
             // check) is closed, and the wait continues. A host Ctrl-C
             // ends it during the check of a connection too.
@@ -1120,6 +1142,9 @@ pub fn serve(
             // to lose: `--timeout` is refused with `--gdbserver`.
             debug_assert!(limits.stop.is_none());
             eprintln!("volamos: gdbserver: listening on {addr}");
+            if let Some(note) = &link_map_note {
+                eprintln!("{note}");
+            }
             let listener = Listener::start(listener)?;
             // The error of a failed run that is waiting for gdb.
             let mut failure = None;

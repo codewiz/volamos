@@ -348,3 +348,54 @@ fn gdb_given_no_file_finds_the_lines_of_every_code_hunk() {
     }
     assert_eq!(code, Some(0));
 }
+
+#[test]
+#[ignore = "needs m68k-amigaos-gdb: on the PATH, or named by VOLAMOS_TEST_GDB"]
+fn gdb_reads_the_statics_of_a_module_that_exports_nothing_from_a_link_map() {
+    let gdb = gdb().expect("no m68k-amigaos-gdb on the PATH and no VOLAMOS_TEST_GDB");
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    let commands = [
+        // In `bump2()` of `sasc_statics2.c` (at its `return`, after `z2++`), whose `static`s z2 and d2 no
+        // symbol names (it exports nothing), and `main()`'s module's z1 and
+        // d1: its `static` data `d1` has no exported data variable beside it.
+        "break sasc_statics2.c:8",
+        "continue",
+        "print z2",
+        "print d2",
+        "print 'sasc_statics.c'::z1",
+        "print 'sasc_statics.c'::d1",
+        "delete",
+        "continue",
+    ];
+    // `sasc_statics.map`, written by `slink ... MAP sasc_statics.map H`, is
+    // beside the executable: the statics are where the map puts them.
+    let (output, _, code) = run_session(
+        &gdb,
+        &format!("{fixtures}/sasc_statics"),
+        false,
+        &["-V", &format!("WORK:{fixtures}")],
+        &commands,
+    );
+    for text in ["= 1\n", "= 7\n", "= 3\n", "= 3\n", "exited normally"] {
+        assert!(output.contains(text), "{text:?} missing in:\n{output}");
+    }
+    assert_eq!(code, Some(0));
+
+    // The same program with no map beside it: gdb has no `z2` to read.
+    let alone = std::env::temp_dir().join(format!("volamos-statics-{}", std::process::id()));
+    std::fs::create_dir_all(&alone).unwrap();
+    let copy = alone.join("sasc_statics");
+    std::fs::copy(format!("{fixtures}/sasc_statics"), &copy).unwrap();
+    let (output, _, _) = run_session(
+        &gdb,
+        copy.to_str().unwrap(),
+        false,
+        &["-V", &format!("WORK:{fixtures}")],
+        &commands,
+    );
+    std::fs::remove_dir_all(&alone).unwrap();
+    assert!(
+        output.contains("No symbol \"z2\" in current context"),
+        "{output}"
+    );
+}

@@ -410,7 +410,34 @@ hunk holds `_init` at 0 (the module's data) and `_g` at 152 (its BSS). The
 base is recovered from the `HUNK_SYMBOL` of an exported variable (`_name`):
 the symbol's value minus the variable's offset in its module. A `static`
 shares the base of its kind. A module with no exported variable of a kind
-gives no way to place that kind's variables, so they are left out.
+gives no way to place that kind's variables, so they are left out, unless the
+link also wrote a map file.
+
+**The link map** (`slink ... MAP prog.map H`, or `sc ... LINK ADDSYM MAP`,
+which writes `MAP prog.map,h` into the link file) has a *hunk section* that
+lists every module's code, data and BSS with the offset of each in its hunk.
+The module is found by where its code is (the `SRC6` block's base offset), and
+its file and compilation unit give its data and BSS rows; the offset there is
+the base, whether or not the module exports anything. Checked by running
+programs that print the addresses of their own `static`s: a module's offset in
+the map plus a variable's offset in its module is where the variable is, for
+`static`s in data and in BSS, in a module that exports nothing and in several
+modules of one program. The default model's data hunk holds the BSS after the
+data and the map lists both under the one hunk; a link with a hunk of its own
+for the BSS lists it as such. Each hunk's size in the map must be the
+executable's (the map's size for a merged data hunk is without its BSS, as the
+file has it); otherwise it is a map of another link and is not used.
+
+```text
+ num hunk         size filename         punit    type         base  alv     size
+   0 text          5d4 LIB:c.o          c        code            0    0      2a0
+                       sasc_statics.o   sasc_sta code          2a0    0       28
+   1 __MERGED       60 sasc_statics.o   sasc_sta data            0    0        4
+                       sasc_statics2.o  sasc_sta data            4    0        4
+                       LIB:c.o          c        bss            60    0       34
+                       sasc_statics.o   sasc_sta bss            94    0        8
+                       sasc_statics2.o  sasc_sta bss            9c    0        4
+```
 
 volamos gives gdb the variables at the hunks' **linked** addresses, the
 layout the linker made: the hunks one after another from 0, each of the size

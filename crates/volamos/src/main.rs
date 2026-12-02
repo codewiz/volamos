@@ -3436,6 +3436,23 @@ fn run_nested_program(
     result
 }
 
+/// The map file `slink` wrote for `program` (`MAP prog.map H`, or `sc ... MAP`):
+/// `prog.map` beside it, or `prog` with its extension replaced by `.map`. It
+/// tells `--gdbserver` where each module's data and BSS are, for the
+/// variables that no exported symbol places. `None` without one, or when the
+/// file is not a link map.
+fn read_link_map(program: &Path) -> Option<(PathBuf, volamos_core::linkmap::LinkMap)> {
+    let mut appended = program.as_os_str().to_owned();
+    appended.push(".map");
+    [PathBuf::from(appended), program.with_extension("map")]
+        .into_iter()
+        .find_map(|path| {
+            let bytes = std::fs::read(&path).ok()?;
+            let map = volamos_core::linkmap::LinkMap::parse(&String::from_utf8_lossy(&bytes))?;
+            Some((path, map))
+        })
+}
+
 /// Builds a [`Runtime`] and installs its `Vfs`/`PROGDIR:` from `opts`
 /// (shared by both of [`run`]'s loading strategies, see that function's
 /// doc). `mem`/`config` are already fully built by the caller -- this
@@ -3792,7 +3809,25 @@ fn run(opts: &Options) -> Result<i32, String> {
         Some(listen) => {
             // The overlay path has no `LoadResult`: gdb then gets no
             // offsets, and its symbols keep the hunk file's own addresses.
-            let program = loaded.as_ref().map(|load| (&hunk_file, load));
+            let link_map = read_link_map(Path::new(&opts.program));
+            let usable = link_map.as_ref().filter(|(_, map)| map.fits(&hunk_file));
+            let link_map_note = link_map.as_ref().map(|(path, _)| {
+                if usable.is_some() {
+                    format!("volamos: gdbserver: using the link map {}", path.display())
+                } else {
+                    format!(
+                        "volamos: gdbserver: ignoring {}: its hunks are not this \
+                         program's, so it is the map of another link",
+                        path.display()
+                    )
+                }
+            });
+            let program = loaded.as_ref().map(|load| gdbserver::LoadedProgram {
+                file: &hunk_file,
+                load,
+                link_map: usable.map(|(_, map)| map),
+                link_map_note,
+            });
             let start = if opts.gdbserver_nowait {
                 gdbserver::Start::AtOnce
             } else {
