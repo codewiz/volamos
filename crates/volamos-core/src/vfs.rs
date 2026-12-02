@@ -680,6 +680,12 @@ impl Vfs {
         }
     }
 
+    /// How many targets the assign `name:` has: `Some(1)` for a regular
+    /// assign, more for a multi-assign, `None` if there is no such assign.
+    pub(crate) fn assign_target_count(&self, name: &str) -> Option<usize> {
+        self.lookup_assign(name).map(|targets| targets.len())
+    }
+
     /// The first target of the assign `name:`, if there is one (the
     /// single target of a regular assign).
     pub(crate) fn assign_target(&self, name: &str) -> Option<String> {

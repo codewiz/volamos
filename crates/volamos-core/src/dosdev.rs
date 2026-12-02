@@ -347,15 +347,83 @@ impl DosState {
                 let cwd = self.dev.cwd?;
                 return Some((cwd.vol, 0, rest.to_string()));
             }
-            let idx = self
+            let Some(idx) = self
                 .dev
                 .volumes
                 .iter()
-                .position(|v| v.name.eq_ignore_ascii_case(vol))?;
+                .position(|v| v.name.eq_ignore_ascii_case(vol))
+            else {
+                // An assign onto a volume held in a disk image (`C:` for
+                // `DH0:C`) goes where its target does.
+                let through = self.dev_through_assign(vol, rest)?;
+                return self.dev_target(&through);
+            };
             return Some((idx, 0, rest.to_string()));
         }
         let cwd = self.dev.cwd?;
         Some((cwd.vol, cwd.handle, name.to_string()))
+    }
+
+    /// `name:rest` where `name` is an assign (not a host volume) whose first
+    /// target leads, through any further assigns, onto a volume held in a
+    /// disk image: the same path spelled on that volume (`C:foo` with `C:`
+    /// assigned to `DH0:C` is `DH0:C/foo`). `None` otherwise, which is every
+    /// assign onto a host directory. Only an assign with a single target is
+    /// followed: a multi-assign is left to the host search, as before.
+    fn dev_through_assign(&self, name: &str, rest: &str) -> Option<String> {
+        const MAX_DEPTH: usize = 8;
+        if self.dev.volumes.is_empty() {
+            return None;
+        }
+        let vfs = self.vfs.as_ref()?;
+        let (mut name, mut rest) = (name.to_string(), rest.to_string());
+        for _ in 0..MAX_DEPTH {
+            if vfs.find_volume(&name).is_some() {
+                return None;
+            }
+            // A multi-assign searches several directories in order, and one
+            // that has a directory on a disk image as well as host ones is
+            // left to the host search: only an assign with a single target
+            // is followed onto a volume.
+            if vfs.assign_target_count(&name)? != 1 {
+                return None;
+            }
+            let target = vfs.assign_target(&name)?;
+            let joined = if rest.is_empty() || target.ends_with([':', '/']) {
+                format!("{target}{rest}")
+            } else {
+                format!("{target}/{rest}")
+            };
+            let (next, next_rest) = joined.split_once(':')?;
+            if self
+                .dev
+                .volumes
+                .iter()
+                .any(|v| v.name.eq_ignore_ascii_case(next))
+            {
+                return Some(joined);
+            }
+            (name, rest) = (next.to_string(), next_rest.to_string());
+        }
+        None
+    }
+
+    /// `name` spelled as a path on the device volume it is on (`DH0:sub/x`),
+    /// through an assign or relative to the current directory; `None` if it
+    /// is not on one.
+    pub(crate) fn dev_canonical_name(&self, name: &str) -> Option<String> {
+        let (vol, base, rest) = self.dev_target(name)?;
+        let dir = if base == 0 {
+            format!("{}:", self.dev.volumes[vol].name)
+        } else {
+            self.dev_amiga_path(vol, base)
+        };
+        let sep = if dir.ends_with([':', '/']) || rest.is_empty() {
+            ""
+        } else {
+            "/"
+        };
+        Some(format!("{dir}{sep}{rest}"))
     }
 
     fn dev_amiga_path(&self, vol: usize, handle: u32) -> String {
@@ -1884,6 +1952,58 @@ mod tests {
         assert_eq!(dos_ro.dev_relabel("DH0:", "Work"), Some(Err(214)));
         assert_eq!(dos_ro.dev_inhibit("DH0:", true), Some(Ok(())));
         assert_eq!(dos_ro.dev_format("DH0:", "X", 0x444F_5301), Some(Err(214)));
+    }
+
+    #[test]
+    fn an_assign_onto_a_device_volume_goes_where_its_target_does() {
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        let vfs = dos.vfs.as_mut().unwrap();
+        vfs.set_assign("C", vec!["DH0:sub".to_string()]);
+        vfs.set_assign("TOOLS", vec!["c:".to_string()]); // an assign onto an assign
+        vfs.set_assign("HOSTCOPY", vec!["SYS:".to_string()]); // an ordinary host assign
+
+        for name in ["C:nested.txt", "c:nested.txt", "TOOLS:nested.txt"] {
+            let lock = dos.lock(&mut heap, &mut mem, name, SHARED_LOCK);
+            let lock = lock.unwrap_or_else(|e| panic!("{name}: error {e}"));
+            assert_eq!(
+                dos.name_from_lock(addr_from_bptr(lock)).unwrap(),
+                "DH0:sub/nested.txt",
+                "{name}"
+            );
+        }
+        assert_eq!(
+            dos.dev_canonical_name("C:nested.txt").as_deref(),
+            Some("DH0:sub/nested.txt")
+        );
+        assert_eq!(dos.dev_canonical_name("C:").as_deref(), Some("DH0:sub"));
+
+        // A file is opened through it, and a host assign is left alone.
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "C:nested.txt", MODE_OLDFILE)
+                .unwrap(),
+        );
+        assert_eq!(dos.read(fh, 64).unwrap(), b"nested content");
+        // A multi-assign keeps searching the host directories, as before,
+        // even when its first target is on the image.
+        let vfs = dos.vfs.as_mut().unwrap();
+        vfs.set_assign("MULTI", vec!["DH0:sub".to_string(), "SYS:".to_string()]);
+        assert!(dos.dev_canonical_name("MULTI:nested.txt").is_none());
+        assert!(dos.dev_canonical_name("HOSTCOPY:x").is_none());
+        assert!(dos.dev_canonical_name("NOSUCH:x").is_none());
+    }
+
+    #[test]
+    fn an_assign_loop_or_a_dead_end_is_not_a_device_name() {
+        let (dos, ..) = {
+            let (mut dos, heap, mem, vol) = mounted(false);
+            let vfs = dos.vfs.as_mut().unwrap();
+            vfs.set_assign("A", vec!["B:".to_string()]);
+            vfs.set_assign("B", vec!["A:".to_string()]);
+            vfs.set_assign("GONE", vec!["NOWHERE:".to_string()]);
+            (dos, heap, mem, vol)
+        };
+        assert!(dos.dev_canonical_name("A:x").is_none(), "a loop ends");
+        assert!(dos.dev_canonical_name("GONE:x").is_none());
     }
 
     #[test]

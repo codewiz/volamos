@@ -293,3 +293,22 @@ fn system_of_a_program_that_is_not_on_the_image_fails_cleanly() {
     assert_eq!(output.status.code(), Some(99), "{output:?}");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("after system"));
 }
+
+#[test]
+fn system_finds_a_program_through_an_assign_onto_a_mounted_image() {
+    let dir = TempDir::new("assign");
+    let image = make_adf_with_echoargs(&dir, "progs.adf");
+    // systest runs "TEST:echoargs": TEST: is an assign onto DH0:, which is
+    // the image, so the program comes off the disk through the assign.
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .args(["-D", &format!("{},mount=DH0", image.display())])
+        .args(["-a", "TEST:DH0:"])
+        .arg(SYSTEST)
+        .output()
+        .expect("failed to run the volamos binary");
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("sys arg \n"), "{stdout:?}");
+}

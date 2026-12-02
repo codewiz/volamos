@@ -687,6 +687,12 @@ fn build_overlay_root_seglist(
     Ok((seglist, state))
 }
 
+/// Whether an error from reading a command means "not there" -- nothing by
+/// that name, or a directory -- as opposed to a real failure.
+fn is_missing(code: i32) -> bool {
+    code == ERROR_OBJECT_NOT_FOUND || code == crate::dosfile::ERROR_OBJECT_WRONG_TYPE
+}
+
 /// The program a `System()`/`Execute()` runs: a file on the host, or one read
 /// off a volume held in a disk image, which has no host path (issue #461).
 #[derive(Debug, Clone)]
@@ -1175,38 +1181,24 @@ impl DosState {
     /// "slink WITH ...".
     fn resolve_command(&mut self, program: &str) -> Result<ProgramSource, i32> {
         // A program on a volume held in a disk image (issue #461): by its
-        // volume's name, or by a bare name while the current directory is
-        // on one. A bare name that isn't there goes on to C: below, as
-        // from a host current directory.
-        if let Some(read) = self.dev_read_file(program) {
-            match read {
-                Ok(bytes) => {
-                    let name = match program.contains(':') {
-                        // `:prog` is the root of the current volume.
-                        true if program.starts_with(':') => {
-                            let cwd = self.dev_cwd_path().unwrap_or_default();
-                            let volume = cwd.split_once(':').map_or(cwd.as_str(), |(v, _)| v);
-                            format!("{volume}{program}")
-                        }
-                        true => program.to_string(),
-                        false => {
-                            let dir = self.dev_cwd_path().unwrap_or_default();
-                            let sep = if dir.ends_with(':') || dir.ends_with('/') {
-                                ""
-                            } else {
-                                "/"
-                            };
-                            format!("{dir}{sep}{program}")
-                        }
-                    };
-                    return Ok(ProgramSource::Device { name, bytes });
-                }
+        // volume's name or an assign onto it, or by a bare name while the
+        // current directory is on one. A bare name that isn't there goes on
+        // to C:, as from a host current directory.
+        if let Some(found) = self.read_device_command(program) {
+            match found {
+                Ok(source) => return Ok(source),
                 Err(code) if program.contains(':') => return Err(code),
-                // A bare name that isn't in the device directory goes on
-                // to C:, but a real error reading it does not.
-                Err(code)
-                    if code == ERROR_OBJECT_NOT_FOUND
-                        || code == crate::dosfile::ERROR_OBJECT_WRONG_TYPE => {}
+                Err(code) if is_missing(code) => {}
+                Err(code) => return Err(code),
+            }
+        }
+        // C: may itself be an assign onto such a volume.
+        if !program.contains(':')
+            && let Some(found) = self.read_device_command(&format!("C:{program}"))
+        {
+            match found {
+                Ok(source) => return Ok(source),
+                Err(code) if is_missing(code) => {}
                 Err(code) => return Err(code),
             }
         }
@@ -1219,6 +1211,20 @@ impl DosState {
                 .map(ProgramSource::Host)
                 .map_err(|_| map_vfs_error(&e)),
         }
+    }
+
+    /// `name` read as a program off a volume held in a disk image, named by
+    /// the path it has on that volume; `None` if `name` is not on one.
+    fn read_device_command(&mut self, name: &str) -> Option<Result<ProgramSource, i32>> {
+        let read = self.dev_read_file(name)?;
+        Some(read.map(|bytes| {
+            ProgramSource::Device {
+                name: self
+                    .dev_canonical_name(name)
+                    .unwrap_or_else(|| name.to_string()),
+                bytes,
+            }
+        }))
     }
 
     /// Shared `System()`/`Execute()` resolution + invocation: splits
@@ -2294,6 +2300,29 @@ mod tests {
             seen[0].1.is_some(),
             "the child starts in the device directory"
         );
+    }
+
+    #[test]
+    fn a_command_is_found_through_c_when_c_is_assigned_onto_a_device_volume() {
+        let (mut dos, seen) = device_system();
+        dos.vfs
+            .as_mut()
+            .unwrap()
+            .set_assign("C", vec!["DH0:sub".to_string()]);
+        // A bare name is looked for in the current directory (on the host,
+        // where there is nothing), then in C:.
+        assert_eq!(dos.system("nested.txt x", true), 7);
+        assert_eq!(dos.system("C:nested.txt", true), 7);
+        let seen = seen.borrow();
+        for (program, _) in seen.iter() {
+            let ProgramSource::Device { name, bytes } = program else {
+                panic!("expected a device program, got {program:?}");
+            };
+            assert_eq!(name, "DH0:sub/nested.txt", "the path it has on the volume");
+            assert_eq!(bytes, b"nested content");
+            assert_eq!(program.device_dir().as_deref(), Some("DH0:sub/"));
+        }
+        assert_eq!(seen.len(), 2);
     }
 
     #[test]

@@ -44,7 +44,16 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   bare name that isn't there goes on to `C:` as usual) read it off the image.
   The command starts in its caller's directory, and `PROGDIR:` is the
   directory it was run from. An overlay executable on a volume doesn't work
-  yet, and `C:` can't be an assign onto one.
+  yet.
+- An assign can point onto a volume, with `-a C:DH0:C` or a guest's `Assign`:
+  `C:foo` is then `DH0:C/foo` for every call that reaches the volume, and a
+  bare command name is looked for in `C:` there, so a mounted Workbench disk
+  can supply the commands. An assign onto an assign onto a volume works, and
+  `NameFromLock` reports the volume's own path (`DH0:C/foo`). The target has to
+  name the volume (`DH0:C`, not a path relative to the current directory), and
+  only an assign with a single target is followed: a multi-assign
+  (`Assign C: DH0:C SYS:C ADD`) is searched on the host directories only, as
+  before, and its directories on the image are not.
 - A partition of the same disk is also open through `scsi.device` as a whole;
   writing blocks that way while it is mounted isn't coordinated with the volume,
   so don't both mount a disk `,rw` and write to it raw.
