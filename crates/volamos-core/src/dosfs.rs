@@ -44,7 +44,10 @@ fn is_file_system_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
         match &ctx.dos.vfs {
             Some(vfs) => {
                 let name = crate::guestmem::guest_name(&path);
-                vfs.resolve(&name, ResolveMode::ParentMustExist).is_ok()
+                // A volume mounted from a disk image is a file system too,
+                // though it has no host path for the Vfs to resolve.
+                ctx.dos.names_device_volume(&name)
+                    || vfs.resolve(&name, ResolveMode::ParentMustExist).is_ok()
             }
             None => false,
         }
@@ -155,6 +158,15 @@ mod tests {
     }
 
     fn run_is_file_system(path: &[u8], vfs: Option<Vfs>) -> i32 {
+        run_is_file_system_with(path, vfs, |_| {})
+    }
+
+    /// [`run_is_file_system`], with `prepare` run on the runtime first.
+    fn run_is_file_system_with(
+        path: &[u8],
+        vfs: Option<Vfs>,
+        prepare: impl FnOnce(&mut Runtime<M68kCpu>),
+    ) -> i32 {
         let mut words = Vec::new();
         let path_idx = push_move_imm_to_d(&mut words, 1, 0);
         push_jsr(&mut words, 6, -708);
@@ -180,9 +192,36 @@ mod tests {
         if let Some(v) = vfs {
             rt.set_vfs(v);
         }
+        prepare(&mut rt);
 
         let mut out = Vec::new();
         rt.run(&mut out, None).expect("run should succeed")
+    }
+
+    #[test]
+    fn a_volume_mounted_from_a_disk_image_is_a_file_system() {
+        let tmp = TempDir::new("dev-isfs");
+        let mount = |rt: &mut Runtime<M68kCpu>| {
+            let disk = crate::diskimage::MemBlockDevice::from_bytes(
+                crate::ffsvol::tests::build_test_volume(),
+                false,
+            );
+            let vol = crate::ffsvol::FfsVolume::open(
+                std::rc::Rc::new(std::cell::RefCell::new(disk)),
+                false,
+                None,
+            )
+            .unwrap();
+            rt.dos
+                .mount_device_volume("DH0", std::rc::Rc::new(std::cell::RefCell::new(vol)))
+                .unwrap();
+        };
+        for path in [&b"DH0:"[..], b"dh0:sub/nested.txt"] {
+            let code = run_is_file_system_with(path, Some(vfs_over(tmp.path())), mount);
+            assert_eq!(code, -1, "{}", String::from_utf8_lossy(path));
+        }
+        let code = run_is_file_system_with(b"NOPE:", Some(vfs_over(tmp.path())), mount);
+        assert_eq!(code, 0, "a name nothing answers to is still not one");
     }
 
     #[test]

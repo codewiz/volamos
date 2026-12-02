@@ -47,6 +47,7 @@ pub mod dosseg;
 pub mod dossetfiledate;
 pub mod dosstr;
 pub mod dosvar;
+pub mod dosvolctl;
 pub mod emu68debug;
 pub mod execchunk;
 pub mod execfmt;

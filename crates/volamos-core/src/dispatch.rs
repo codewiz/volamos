@@ -3212,6 +3212,7 @@ impl<C: Cpu + 'static> Runtime<C> {
 
         // dos.library IsFileSystem -- see crate::dosfs's module docs.
         crate::dosfs::register_dosfs_handlers(&mut table, &mut mem);
+        crate::dosvolctl::register_dosvolctl_handlers(&mut table, &mut mem);
 
         // dos.library SetProtection -- see crate::dosprotect's module
         // docs.

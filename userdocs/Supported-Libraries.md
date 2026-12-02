@@ -27,8 +27,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `CurrentDir`, `NameFromLock`, `Info`, `LoadSeg`, `CreateDir`, `DeleteFile`,
   `Rename`, `SetProtection`, `SetComment` and `SetFileDate` from the image's OFS
   or FFS, and `MatchFirst`/`MatchNext`, `ExAll`, `ExamineFH`, `ParentOfFH` and
-  `DupLockFromFH` scan and describe it. Links and notification are not routed
-  there yet.
+  `DupLockFromFH` scan and describe it. `Inhibit`, `Format` and `Relabel` act
+  on the whole volume (and fail with 209 on a host one). Links and notification
+  are not routed there yet.
 - Consoles: `Open("*")`, `CONSOLE:`, and `CON:`/`RAW:` (with or without a
   window specification, e.g. libnix's `CON://///AUTO/CLOSE/WAIT`) all
   return the process's own `Output()` handle, which is the host's

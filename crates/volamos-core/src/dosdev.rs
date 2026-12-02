@@ -976,6 +976,78 @@ impl DosState {
         self.dev_target(name).is_some()
     }
 
+    /// The index of the device volume `name` (`DH0:`) names, for the calls
+    /// that act on a whole volume. Anything after the colon is ignored: they
+    /// act on the device a path is on, as a handler found by `DeviceProc`
+    /// does. A name with no colon names no device here.
+    fn dev_volume_index(&self, name: &str) -> Option<usize> {
+        let (volume, _) = name.split_once(':')?;
+        self.dev
+            .volumes
+            .iter()
+            .position(|v| v.name.eq_ignore_ascii_case(volume))
+    }
+
+    /// A whole-volume packet action: `Ok(())` or the `IoErr()` code.
+    fn dev_volume_action(
+        &self,
+        vol: usize,
+        action: u32,
+        args: [u32; 7],
+        s: &mut Scratch,
+    ) -> Result<(), i32> {
+        let (res1, res2) = self.dev_call(vol, action, args, s);
+        if res1 == DOSTRUE {
+            Ok(())
+        } else {
+            Err(res2 as i32)
+        }
+    }
+
+    /// `Inhibit(name, on)`; `None` if `name` isn't a device volume's
+    /// (`DH0:`). While inhibited the volume answers every call but another
+    /// `Inhibit`, `Format` and `Info` with `ERROR_NOT_A_DOS_DISK`.
+    pub(crate) fn dev_inhibit(&self, name: &str, on: bool) -> Option<Result<(), i32>> {
+        let vol = self.dev_volume_index(name)?;
+        let mut s = Scratch::new(0);
+        Some(self.dev_volume_action(
+            vol,
+            action::INHIBIT,
+            [u32::from(on), 0, 0, 0, 0, 0, 0],
+            &mut s,
+        ))
+    }
+
+    /// `Format(name, label, dostype)`: an empty filesystem of `dostype`
+    /// with the volume name `label`; `None` if `name` isn't a device
+    /// volume's. The volume has to be inhibited, as the autodoc says.
+    pub(crate) fn dev_format(
+        &self,
+        name: &str,
+        label: &str,
+        dostype: u32,
+    ) -> Option<Result<(), i32>> {
+        let vol = self.dev_volume_index(name)?;
+        let mut s = Scratch::new(0);
+        let bptr = match s.put_name(&latin1_bytes(label)) {
+            Ok(b) => b,
+            Err(code) => return Some(Err(code)),
+        };
+        Some(self.dev_volume_action(vol, action::FORMAT, [bptr, dostype, 0, 0, 0, 0, 0], &mut s))
+    }
+
+    /// `Relabel(name, new)`: the volume's name; `None` if `name` isn't a
+    /// device volume's.
+    pub(crate) fn dev_relabel(&self, name: &str, new: &str) -> Option<Result<(), i32>> {
+        let vol = self.dev_volume_index(name)?;
+        let mut s = Scratch::new(0);
+        let bptr = match s.put_name(&latin1_bytes(new)) {
+            Ok(b) => b,
+            Err(code) => return Some(Err(code)),
+        };
+        Some(self.dev_volume_action(vol, action::RENAME_DISK, [bptr, 0, 0, 0, 0, 0, 0], &mut s))
+    }
+
     /// Whether `addr` is a lock on a device volume.
     pub(crate) fn is_device_lock(&self, addr: u32) -> bool {
         self.dev.locks.contains_key(&addr)
@@ -1728,6 +1800,90 @@ mod tests {
         );
         // A host lock is not a device directory.
         assert!(!dos.dev_set_progdir(0xBEEF0));
+    }
+
+    #[test]
+    fn a_device_volume_is_inhibited_formatted_and_uninhibited() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        assert!(
+            dos.dev_inhibit("NOPE:", true).is_none(),
+            "not a device volume"
+        );
+        assert!(
+            dos.dev_inhibit("DH0", true).is_none(),
+            "the colon is part of the name"
+        );
+        // Anything after the colon is ignored: it acts on the device.
+        assert_eq!(dos.dev_inhibit("DH0:sub", false), Some(Ok(())));
+
+        // Format has to be inhibited, as the autodoc says.
+        assert_eq!(dos.dev_format("DH0:", "Fresh", 0x444F_5301), Some(Err(202)));
+
+        assert_eq!(dos.dev_inhibit("dh0:", true), Some(Ok(())));
+        assert_eq!(
+            dos.lock(&mut heap, &mut mem, "DH0:readme.txt", SHARED_LOCK),
+            Err(225),
+            "an inhibited volume is not a DOS disk"
+        );
+        assert_eq!(
+            dos.dev_format("DH0:", "Fresh", 0x4142_4344),
+            Some(Err(225)),
+            "a type that isn't DOS\\0 to DOS\\7"
+        );
+        assert_eq!(dos.dev_format("DH0:", "Fresh", 0x444F_5301), Some(Ok(())));
+        assert_eq!(dos.dev_inhibit("DH0:", false), Some(Ok(())));
+
+        // The old files are gone, and the volume is called what it was given.
+        assert!(
+            dos.lock(&mut heap, &mut mem, "DH0:readme.txt", SHARED_LOCK)
+                .is_err()
+        );
+        let root = dos.lock(&mut heap, &mut mem, "DH0:", SHARED_LOCK).unwrap();
+        dos.examine(&mut mem, addr_from_bptr(root), FIB).unwrap();
+        assert_eq!(cstr(&mem, FIB + 8), "Fresh");
+        assert!(
+            dos.ex_next(&mut mem, addr_from_bptr(root), FIB).is_err(),
+            "empty"
+        );
+    }
+
+    #[test]
+    fn a_lock_from_before_a_format_fails_cleanly_and_can_still_be_released() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let old = addr_from_bptr(
+            dos.lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+                .unwrap(),
+        );
+        assert_eq!(dos.dev_inhibit("DH0:", true), Some(Ok(())));
+        assert_eq!(dos.dev_format("DH0:", "Fresh", 0x444F_5301), Some(Ok(())));
+        assert_eq!(dos.dev_inhibit("DH0:", false), Some(Ok(())));
+
+        // The lock was on a directory of the old filesystem: it answers with
+        // an error, and a new lock is not mistaken for it.
+        assert!(dos.examine(&mut mem, old, FIB).is_err());
+        let fresh = addr_from_bptr(dos.lock(&mut heap, &mut mem, "DH0:", SHARED_LOCK).unwrap());
+        assert!(dos.examine(&mut mem, fresh, FIB).is_ok());
+        assert!(
+            dos.examine(&mut mem, old, FIB).is_err(),
+            "still the old one"
+        );
+        dos.unlock(&mut heap, old);
+        assert!(dos.dev.locks.contains_key(&fresh) && !dos.dev.locks.contains_key(&old));
+    }
+
+    #[test]
+    fn relabel_renames_the_volume_and_a_read_only_one_refuses() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        assert_eq!(dos.dev_relabel("DH0:", "Work"), Some(Ok(())));
+        let root = dos.lock(&mut heap, &mut mem, "DH0:", SHARED_LOCK).unwrap();
+        dos.examine(&mut mem, addr_from_bptr(root), FIB).unwrap();
+        assert_eq!(cstr(&mem, FIB + 8), "Work");
+        assert!(dos.dev_relabel("NOPE:", "x").is_none());
+
+        let (dos_ro, ..) = mounted(false);
+        assert_eq!(dos_ro.dev_relabel("DH0:", "Work"), Some(Err(214)));
+        assert_eq!(dos_ro.dev_inhibit("DH0:", true), Some(Ok(())));
+        assert_eq!(dos_ro.dev_format("DH0:", "X", 0x444F_5301), Some(Err(214)));
     }
 
     #[test]
