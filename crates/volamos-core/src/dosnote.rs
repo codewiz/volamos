@@ -34,6 +34,9 @@ fn set_comment_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         if comment.len() > crate::dosfile::MAX_COMMENT_LEN {
             return Err(crate::dosfile::ERROR_COMMENT_TOO_BIG);
         }
+        if let Some(done) = ctx.dos.dev_set_comment(&name, &comment) {
+            return done;
+        }
         let vfs = ctx
             .dos
             .vfs

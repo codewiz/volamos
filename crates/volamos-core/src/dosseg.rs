@@ -745,6 +745,19 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         name: &str,
     ) -> Result<u32, i32> {
+        if let Some(read) = self.dev_read_file(name) {
+            // A program on a volume held in a disk image (issue #461). An
+            // overlay root needs a host file its manager seeks in, which
+            // such a volume has none of.
+            let hunk_file = loader::parse(&read?).map_err(|_| ERROR_FILE_NOT_OBJECT)?;
+            if hunk_file.overlay.is_some() {
+                return Err(ERROR_FILE_NOT_OBJECT);
+            }
+            let seglist = build_seglist(&hunk_file, heap, mem).map_err(|_| ERROR_NO_FREE_STORE)?;
+            self.seglists
+                .insert(seglist.first_bptr, seglist.alloc_addrs);
+            return Ok(seglist.first_bptr);
+        }
         let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
         let host_path = vfs
             .resolve(name, ResolveMode::MustExist)

@@ -2753,6 +2753,17 @@ impl Default for StartConfig {
     }
 }
 
+/// What a runtime has mounted, as a nested one is given it: the
+/// `scsi.device` units and the volumes held on disks.
+#[derive(Clone, Default)]
+pub struct SharedMounts {
+    pub disks: Vec<crate::scsidev::SharedDisk>,
+    pub volumes: Vec<crate::dosdev::DeviceVolume>,
+    /// The volume (an index into `volumes`) and service lock of the current
+    /// directory, when it is on one: a child starts there.
+    pub cwd: Option<(usize, u32)>,
+}
+
 /// Ties a [`Cpu`] backend, its guest memory, and a [`LibraryTable`]
 /// together to run a loaded program to completion.
 ///
@@ -4708,7 +4719,43 @@ impl<C: Cpu + 'static> Runtime<C> {
             spec.removable,
             geometry,
         );
+        if let Some(name) = &spec.mount {
+            let dev = self
+                .disks
+                .device_of(unit)
+                .expect("the unit was added just above");
+            let vol =
+                crate::ffsvol::FfsVolume::open(dev, !spec.read_only, spec.partition.as_deref())
+                    .map_err(|e| {
+                        format!("{}: can't mount it as {name}: {e}", spec.path.display())
+                    })?;
+            self.dos
+                .mount_device_volume(name, std::rc::Rc::new(std::cell::RefCell::new(vol)))?;
+        }
         Ok((unit, warnings))
+    }
+
+    /// The `scsi.device` units and the device volumes, to hand to a nested
+    /// runtime ([`Self::attach_shared_mounts`]).
+    pub fn shared_mounts(&self) -> SharedMounts {
+        SharedMounts {
+            disks: self.shared_disks(),
+            volumes: self.dos.device_volumes(),
+            cwd: self.dos.dev_cwd(),
+        }
+    }
+
+    /// Gives this runtime what another has mounted: the same disks, and the
+    /// same filesystem service for each device volume.
+    pub fn attach_shared_mounts(&mut self, mounts: &SharedMounts) -> Result<(), String> {
+        self.attach_shared_disks(&mounts.disks)?;
+        for v in &mounts.volumes {
+            self.dos.mount_device_volume(&v.name, v.vol.clone())?;
+        }
+        if let Some((vol, handle)) = mounts.cwd {
+            self.dos.dev_adopt_cwd(vol, handle);
+        }
+        Ok(())
     }
 
     /// Mutable access to the guest heap, so handlers/tests can allocate

@@ -16,6 +16,42 @@ a name outside that standard set) falls back to installing no
 filesystem at all: path-based calls fail cleanly with an `IoErr()`,
 while everything else (`Input`/`Output`/`PutStr`/...) still works.
 
+## Disk-image volumes
+
+`-D IMAGE,mount=NAME` makes the filesystem of a disk image a volume, `NAME:`,
+beside the host-directory ones (see [`-D`](CLI-Reference.md#-d-disk-imagerwunitnremovablemountnamepartname)).
+It is the image's own OFS or FFS (all of `DOS\0` to `DOS\7`, long names
+included) that the guest sees, read from and written to the blocks of the file,
+so a floppy or a hard-disk image you have on hand can be listed, read and (with
+`,rw`) written to as it would be on an Amiga.
+
+- Names work as they do for any volume: `NAME:dir/file`, and relative names
+  after `CurrentDir()` onto a lock there. The volume name is matched without
+  regard to case. A leading `/` is the parent, as it is everywhere.
+- A directory is listed in the order its hash table holds it, which is what a
+  real filesystem does, not alphabetically as a host directory is.
+- An object a lock or an open file holds can't be deleted or renamed (error
+  202); a file with its delete or write protection bit set is refused (222, 223).
+  Shared and exclusive locks aren't told apart, as on a host volume.
+- `LoadSeg` reads a program off the volume. `System()` and `Execute()` of one,
+  and an overlay executable, don't work yet.
+- A partition of the same disk is also open through `scsi.device` as a whole;
+  writing blocks that way while it is mounted isn't coordinated with the volume,
+  so don't both mount a disk `,rw` and write to it raw.
+- `Rename` from one volume to another is error 215, as it is for any two.
+- **Wildcards don't work on it yet**: `MatchFirst`/`MatchNext` (so `List`,
+  `Dir` and `Delete ALL` on a mounted volume) and `ExAll` aren't routed there,
+  nor are `ExamineFH`, `ParentOfFH` and `DupLockFromFH`. A guest that walks a
+  directory with `Examine`/`ExNext` itself works.
+- A `System()`/`Execute()` child shares the mounted volume and starts in its
+  parent's directory on it, but handles it leaves open stay open for the rest
+  of the run (and so keep the object from being deleted or renamed).
+- Not here yet: links, notification, `Format` and `Inhibit` of the
+  volume from `dos.library` (the filesystem service has the last two; no
+  `dos.library` call reaches them), a volume on a `DosList` of its own (so
+  `Info` with no arguments doesn't list it), and several partitions of one disk
+  at once.
+
 ## Amiga path syntax
 
 An Amiga path is `[Vol:]component[/component...]`:

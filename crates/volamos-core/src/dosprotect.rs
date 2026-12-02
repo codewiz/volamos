@@ -67,6 +67,9 @@ fn apply_write_protect(perms: &mut fs::Permissions, protect: bool) {
 /// `SetProtection`'s work on `name` (resolved like the library call's),
 /// shared with the `ACTION_SET_PROTECT` packet ([`crate::dospkt`]).
 pub(crate) fn set_protection(dos: &DosState, name: &str, mask: u32) -> Result<(), i32> {
+    if let Some(done) = dos.dev_set_protection(name, mask) {
+        return done;
+    }
     let vfs = dos
         .vfs
         .as_ref()

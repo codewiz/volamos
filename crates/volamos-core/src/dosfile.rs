@@ -389,6 +389,14 @@ pub(crate) enum HostHandle {
     /// doc) -- real programs commonly try `NIL:` as a fallback
     /// destination when a real console/window isn't available.
     Null,
+    /// A file on a volume held on a disk image: the volume's index in
+    /// [`crate::dosdev::DeviceState`], the filesystem service's own handle
+    /// for it, and the Amiga path it was opened by.
+    Device {
+        vol: usize,
+        handle: u32,
+        path: String,
+    },
 }
 
 /// Host-side dos.library state for one running guest program. See the
@@ -459,6 +467,9 @@ pub struct DosState {
     /// keyed by the same guest `FileLock` address as `locks`. Populated
     /// by `Examine` on a directory lock, consumed by `ExNext`.
     pub(crate) exnext: HashMap<u32, crate::doslock::ExNextState>,
+    /// Volumes held on disk images, and the locks on them (see
+    /// [`crate::dosdev`]).
+    pub(crate) dev: crate::dosdev::DeviceState,
     /// Guest address `CurrentDir` last switched to, or `None` if the
     /// process is still on its initial (no-lock) current directory. Kept
     /// verbatim even after that lock is released: real `CurrentDir`
@@ -665,6 +676,7 @@ impl DosState {
             fs_port: None,
             locks: HashMap::new(),
             exnext: HashMap::new(),
+            dev: Default::default(),
             current_dir_lock: None,
             released_lock_paths: HashMap::new(),
             initial_cwd: None,
@@ -842,6 +854,9 @@ impl DosState {
             return Ok(bptr_from_addr(addr));
         }
 
+        if let Some(opened) = self.dev_open(heap, mem, name, access_mode) {
+            return opened;
+        }
         let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
 
         let resolve_mode = match access_mode {
@@ -1142,6 +1157,9 @@ impl DosState {
         if self.input_handle == Some(addr) || self.output_handle == Some(addr) {
             return true;
         }
+        if self.dev_close(heap, addr) {
+            return true;
+        }
         if let Some(handle) = self.handles.remove(&addr) {
             if let HostHandle::Pipe { channel, end } = handle {
                 self.close_pipe(&channel, end);
@@ -1216,11 +1234,15 @@ impl DosState {
     /// including empty at EOF -- matching real `Read`'s "actual count"
     /// contract) or an `IoErr()` code.
     pub fn read(&mut self, addr: u32, len: usize) -> Result<Vec<u8>, i32> {
+        if let Some(done) = self.dev_read(addr, len) {
+            return done;
+        }
         if matches!(self.handles.get(&addr), Some(HostHandle::Pipe { .. })) {
             return self.pipe_read_nonblocking(addr, len);
         }
         match self.handles.get_mut(&addr) {
             Some(HostHandle::Pipe { .. }) => unreachable!("handled above"),
+            Some(HostHandle::Device { .. }) => unreachable!("handled above"),
             Some(HostHandle::HostFile(f, _, _)) => {
                 let mut buf = vec![0u8; len];
                 let n = f.read(&mut buf).map_err(|e| map_io_error(&e))?;
@@ -1261,11 +1283,15 @@ impl DosState {
     /// [`HandlerContext::out`] rather than here). Returns the number of
     /// bytes actually written, or an `IoErr()` code.
     pub fn write(&mut self, addr: u32, data: &[u8]) -> Result<usize, i32> {
+        if let Some(done) = self.dev_write(addr, data) {
+            return done;
+        }
         if matches!(self.handles.get(&addr), Some(HostHandle::Pipe { .. })) {
             return self.pipe_write_nonblocking(0, addr, data);
         }
         match self.handles.get_mut(&addr) {
             Some(HostHandle::Pipe { .. }) => unreachable!("handled above"),
+            Some(HostHandle::Device { .. }) => unreachable!("handled above"),
             Some(HostHandle::HostFile(f, _, host_path)) => f
                 .write(data)
                 .map_err(|e| write_error(self.vfs.as_ref(), host_path, &e)),
@@ -1303,6 +1329,9 @@ impl DosState {
     /// turns into `D0 = -1` -- is the correct, modern contract, not a
     /// bug to replicate.)
     pub fn seek(&mut self, addr: u32, position: i32, offset_mode: i32) -> Result<i32, i32> {
+        if let Some(done) = self.dev_seek(addr, position, offset_mode) {
+            return done;
+        }
         match self.handles.get_mut(&addr) {
             Some(HostHandle::HostFile(f, _, _)) => {
                 let old = f.stream_position().map_err(|_| ERROR_SEEK_ERROR)? as i64;
@@ -1341,6 +1370,9 @@ impl DosState {
     /// handle, [`ERROR_INVALID_LOCK`] for an unknown one, or a mapped
     /// [`std::io::Error`] if the host `set_len` call itself fails).
     pub fn set_file_size(&mut self, addr: u32, offset: i32, offset_mode: i32) -> Result<i32, i32> {
+        if let Some(done) = self.dev_set_file_size(addr, offset, offset_mode) {
+            return done;
+        }
         match self.handles.get_mut(&addr) {
             Some(HostHandle::HostFile(f, _, host_path)) => {
                 let old_pos = f.stream_position().map_err(|_| ERROR_SEEK_ERROR)? as i64;
@@ -1429,6 +1461,7 @@ impl DosState {
     pub fn name_from_fh(&self, addr: u32) -> Result<String, i32> {
         match self.handles.get(&addr) {
             Some(HostHandle::HostFile(_, amiga_path, _)) => Ok(amiga_path.clone()),
+            Some(HostHandle::Device { path, .. }) => Ok(path.clone()),
             Some(HostHandle::Stdin)
             | Some(HostHandle::Stdout)
             | Some(HostHandle::Null)

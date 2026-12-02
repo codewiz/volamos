@@ -30,6 +30,7 @@ libc = "0.2"
 # The partition table of a disk image (issue #461): `RDSK`, `PART` and
 # `FSHD`/`LSEG` blocks, and the filesystem drivers an RDB carries. Pure
 # format logic over a block-reading trait, no dependencies of its own.
+amiga-ffs = "0.4"
 amiga-rdb = "0.4"
 # `.adz`/`.hdz` (and any gzip-compressed) disk images, which are read into
 # memory whole. The pure-Rust backend, so there is no C library to build.

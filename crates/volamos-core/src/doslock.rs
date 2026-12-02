@@ -245,7 +245,7 @@ impl DosState {
     /// Allocates a fresh `struct FileLock` on the guest heap for
     /// `(host_path, amiga_path)` at `access`, registers it in
     /// `self.locks`, and returns its `BPTR`.
-    fn new_lock(
+    pub(crate) fn new_lock(
         &mut self,
         heap: &mut GuestHeap,
         mem: &mut dyn AddressSpace,
@@ -302,6 +302,9 @@ impl DosState {
         name: &str,
         access_mode: i32,
     ) -> Result<u32, i32> {
+        if let Some(locked) = self.dev_lock(heap, mem, name, access_mode) {
+            return locked;
+        }
         let vfs = self
             .vfs
             .as_ref()
@@ -354,6 +357,9 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         name: &str,
     ) -> Result<u32, i32> {
+        if let Some(made) = self.dev_create_dir(heap, mem, name) {
+            return made;
+        }
         let vfs = self
             .vfs
             .as_ref()
@@ -387,6 +393,9 @@ impl DosState {
     /// primary object is already gone by that point), so a deleted
     /// object doesn't leave an orphaned metadata file behind.
     pub fn delete_file(&mut self, name: &str) -> Result<(), i32> {
+        if let Some(done) = self.dev_delete(name) {
+            return done;
+        }
         let vfs = self
             .vfs
             .as_ref()
@@ -440,6 +449,9 @@ impl DosState {
     /// protection bits/comment or leave an orphaned metadata file under
     /// the old name.
     pub fn rename(&mut self, old_name: &str, new_name: &str) -> Result<(), i32> {
+        if let Some(done) = self.dev_rename(old_name, new_name) {
+            return done;
+        }
         let vfs = self
             .vfs
             .as_ref()
@@ -501,6 +513,9 @@ impl DosState {
         if addr1 == addr2 {
             return LOCK_SAME;
         }
+        if let Some(answer) = self.dev_same_lock(addr1, addr2) {
+            return answer;
+        }
         let (Some(e1), Some(e2)) = (self.locks.get(&addr1), self.locks.get(&addr2)) else {
             return LOCK_DIFFERENT;
         };
@@ -534,6 +549,9 @@ impl DosState {
         if addr == 0 {
             return;
         }
+        if self.dev_unlock(heap, addr) {
+            return;
+        }
         self.exnext.remove(&addr);
         if let Some(entry) = self.locks.remove(&addr) {
             let _ = heap.free(addr);
@@ -553,6 +571,9 @@ impl DosState {
     ) -> Result<u32, i32> {
         if addr == 0 {
             return Ok(0);
+        }
+        if let Some(dup) = self.dev_dup_lock(heap, mem, addr) {
+            return dup;
         }
         let entry = self.locks.get(&addr).ok_or(ERROR_INVALID_LOCK)?.clone();
         self.new_lock(heap, mem, entry.host_path, entry.amiga_path, SHARED_LOCK)
@@ -885,6 +906,9 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         addr: u32,
     ) -> Result<u32, i32> {
+        if let Some(parent) = self.dev_parent_dir(heap, mem, addr) {
+            return parent;
+        }
         let vfs = self
             .vfs
             .as_ref()
@@ -964,6 +988,23 @@ impl DosState {
     /// case for how a subsequent relative lookup against such a cwd
     /// resolves back to that same file.
     pub fn current_dir(&mut self, addr: u32) -> Result<u32, i32> {
+        if let Some(entered) = self.dev_current_dir(addr) {
+            return entered;
+        }
+        // Going to a host directory (or back to the start) leaves a device
+        // one, but only once that has worked: a refused `CurrentDir` leaves
+        // the process where it was.
+        let device_cwd = self.dev.cwd.take();
+        let result = self.current_dir_host(addr);
+        match (&result, device_cwd) {
+            (Ok(_), Some(cwd)) => self.dev_release_lock(cwd),
+            (Err(_), cwd) => self.dev.cwd = cwd,
+            _ => {}
+        }
+        result
+    }
+
+    fn current_dir_host(&mut self, addr: u32) -> Result<u32, i32> {
         if self.vfs.is_none() {
             return Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND);
         }
@@ -1008,6 +1049,9 @@ impl DosState {
         addr: u32,
         fib_addr: u32,
     ) -> Result<(), i32> {
+        if let Some(done) = self.dev_examine(mem, addr, fib_addr, false) {
+            return done;
+        }
         let entry = self.locks.get(&addr).ok_or(ERROR_INVALID_LOCK)?;
         let host_path = entry.host_path.clone();
         let display_name = own_display_name(&entry.amiga_path);
@@ -1045,6 +1089,9 @@ impl DosState {
         addr: u32,
         fib_addr: u32,
     ) -> Result<(), i32> {
+        if let Some(done) = self.dev_examine(mem, addr, fib_addr, true) {
+            return done;
+        }
         let entry = self.locks.get(&addr).ok_or(ERROR_INVALID_LOCK)?;
         if !entry.host_path.is_dir() {
             return Err(ERROR_OBJECT_WRONG_TYPE);

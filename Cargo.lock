@@ -15,6 +15,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "amiga-ffs"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fc1d1ea66f80d3a991047832c6e49f66f9e2b2b1fdeb4412345f95b4f73fbd3"
+
+[[package]]
 name = "amiga-rdb"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -686,6 +692,7 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 name = "volamos"
 version = "0.24.0"
 dependencies = [
+ "amiga-ffs",
  "clap",
  "clap_complete",
  "clap_mangen",
@@ -699,6 +706,7 @@ dependencies = [
 name = "volamos-core"
 version = "0.24.0"
 dependencies = [
+ "amiga-ffs",
  "amiga-rdb",
  "flate2",
  "libc",

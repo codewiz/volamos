@@ -39,6 +39,9 @@ pub(crate) fn set_file_date(
     name: &str,
     date_ptr: u32,
 ) -> Result<(), i32> {
+    if let Some(done) = dos.dev_set_date(mem, name, date_ptr) {
+        return done;
+    }
     let days = mem.read_u32(date_ptr.wrapping_add(DS_DAYS_OFFSET)) as i32;
     let minute = mem.read_u32(date_ptr.wrapping_add(DS_MINUTE_OFFSET)) as i32;
     let tick = mem.read_u32(date_ptr.wrapping_add(DS_TICK_OFFSET)) as i32;

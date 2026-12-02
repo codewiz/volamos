@@ -383,6 +383,11 @@ impl ScsiDevice {
             .map(|unit| unit.number)
     }
 
+    /// The disk behind unit `number`, shared with whatever else uses it.
+    pub fn device_of(&self, number: u32) -> Option<SharedBlockDevice> {
+        self.units.get(&number).map(|unit| Rc::clone(&unit.dev))
+    }
+
     pub fn has_unit(&self, number: u32) -> bool {
         self.units.contains_key(&number)
     }

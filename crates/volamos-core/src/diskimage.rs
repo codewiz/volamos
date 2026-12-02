@@ -361,7 +361,8 @@ impl BlockDevice for MemBlockDevice {
     }
 }
 
-/// A parsed `-D`/`--disk` argument: `IMAGE[,rw][,ro][,removable][,unit=N]`.
+/// A parsed `-D`/`--disk` argument:
+/// `IMAGE[,rw][,ro][,removable][,unit=N][,mount=NAME][,part=NAME]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskImageSpec {
     pub path: PathBuf,
@@ -371,6 +372,11 @@ pub struct DiskImageSpec {
     pub unit: Option<u32>,
     /// `,removable`: the unit's media can be ejected and inserted.
     pub removable: bool,
+    /// `,mount=NAME`: also make the disk's filesystem a DOS volume, `NAME:`.
+    pub mount: Option<String>,
+    /// `,part=NAME`: which partition of the disk's RDB `mount=` mounts, by its
+    /// drive name; the first filesystem partition when not given.
+    pub partition: Option<String>,
 }
 
 /// The highest unit number accepted: `scsi.device` encodes target in the
@@ -392,15 +398,31 @@ impl DiskImageSpec {
         let mut read_only = true;
         let mut unit = None;
         let mut removable = false;
+        let mut mount = None;
+        let mut partition = None;
         for option in fields {
             match option {
                 "rw" => read_only = false,
                 "ro" => read_only = true,
                 "removable" => removable = true,
+                _ if option.starts_with("mount=") || option.starts_with("part=") => {
+                    let (key, value) = option.split_once('=').expect("checked above");
+                    if value.is_empty() || value.contains([':', '/']) {
+                        return Err(format!(
+                            "bad {key}= name {value:?} in {spec:?} (no colon or slash, not empty)"
+                        ));
+                    }
+                    if key == "mount" {
+                        mount = Some(value.to_string());
+                    } else {
+                        partition = Some(value.to_string());
+                    }
+                }
                 _ => {
                     let number = option.strip_prefix("unit=").ok_or_else(|| {
                         format!(
-                            "unknown disk option {option:?} (expected rw, ro, removable or unit=N)"
+                            "unknown disk option {option:?} (expected rw, ro, removable, unit=N, \
+                             mount=NAME or part=NAME)"
                         )
                     })?;
                     let number: u32 = number
@@ -416,11 +438,18 @@ impl DiskImageSpec {
                 }
             }
         }
+        if partition.is_some() && mount.is_none() {
+            return Err(format!(
+                "part= needs mount=NAME to say what to mount: {spec:?}"
+            ));
+        }
         Ok(Self {
             path: PathBuf::from(path),
             read_only,
             unit,
             removable,
+            mount,
+            partition,
         })
     }
 }

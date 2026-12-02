@@ -1,0 +1,194 @@
+//! End-to-end tests of `-D IMAGE,mount=NAME` (issue #461): a disk image's
+//! filesystem as a DOS volume, driven through the `dirtest` and `filetest`
+//! fixtures, which list `TEST:dir` and write then read back `TEST:out.txt`.
+//!
+//! `$HOME` and the working directory point at a temp directory, so no real
+//! `~/.volamos` or `./.volamos` takes part.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use amiga_ffs::populate::Populator;
+use amiga_ffs::{BlockSink, BlockSource, FormatOptions, Metadata, Variant, Volume};
+
+const DIRTEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/dirtest");
+const FILETEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/filetest");
+
+/// volamos's own exit code for a run that failed before the guest ran.
+const RUNTIME_ERROR: i32 = 98;
+
+const BLOCKS: u64 = 1760;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "volamos-devvol-e2e-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Mem(Vec<u8>);
+
+impl BlockSource for Mem {
+    type Error = std::convert::Infallible;
+    fn block_size(&self) -> usize {
+        512
+    }
+    fn read_block(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
+        let off = lba as usize * 512;
+        buf.copy_from_slice(&self.0[off..off + 512]);
+        Ok(())
+    }
+    fn block_count(&self) -> Option<u64> {
+        Some(self.0.len() as u64 / 512)
+    }
+}
+
+impl BlockSink for Mem {
+    type Error = std::convert::Infallible;
+    fn block_size(&self) -> usize {
+        512
+    }
+    fn write_block(&mut self, lba: u64, buf: &[u8]) -> Result<(), Self::Error> {
+        let off = lba as usize * 512;
+        self.0[off..off + 512].copy_from_slice(buf);
+        Ok(())
+    }
+    fn block_count(&self) -> Option<u64> {
+        Some(self.0.len() as u64 / 512)
+    }
+}
+
+/// An 880 KiB FFS floppy image, `Vol`, holding `dir/alpha.txt` and
+/// `dir/beta.txt`.
+fn make_adf(dir: &TempDir, name: &str) -> PathBuf {
+    let opts = FormatOptions::new(Variant::Ffs, BLOCKS, b"Vol");
+    let mut pop = Populator::new(Mem(vec![0; BLOCKS as usize * 512]), &opts).unwrap();
+    let root = pop.root_lba();
+    let sub = pop.create_dir(root, b"dir", &Metadata::new()).unwrap();
+    pop.create_file(sub, b"alpha.txt", &Metadata::new(), b"first")
+        .unwrap();
+    pop.create_file(sub, b"beta.txt", &Metadata::new(), b"second")
+        .unwrap();
+    let path = dir.path().join(name);
+    fs::write(&path, pop.finish().unwrap().0).unwrap();
+    path
+}
+
+fn run(dir: &TempDir, program: &str, disk: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .args(["-D", disk])
+        .arg(program)
+        .output()
+        .expect("failed to run the volamos binary")
+}
+
+/// The names the guest printed, sorted: a filesystem lists a directory in
+/// the order of its hash table, as a real one does, not alphabetically.
+fn listed(output: &Output) -> Vec<String> {
+    let mut names: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_guest_lists_a_directory_of_a_mounted_image() {
+    let dir = TempDir::new("list");
+    let image = make_adf(&dir, "vol.adf");
+    let output = run(&dir, DIRTEST, &format!("{},mount=TEST", image.display()));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(listed(&output), ["alpha.txt", "beta.txt"]);
+}
+
+#[test]
+fn the_volume_name_is_matched_without_regard_to_case() {
+    let dir = TempDir::new("case");
+    let image = make_adf(&dir, "vol.adf");
+    let output = run(&dir, DIRTEST, &format!("{},mount=test", image.display()));
+    assert_eq!(listed(&output), ["alpha.txt", "beta.txt"]);
+}
+
+#[test]
+fn a_file_the_guest_writes_is_in_the_image_afterwards() {
+    let dir = TempDir::new("write");
+    let image = make_adf(&dir, "vol.adf");
+    let output = run(
+        &dir,
+        FILETEST,
+        &format!("{},rw,mount=TEST", image.display()),
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!output.stdout.is_empty() && output.stdout != b"ERR\n");
+
+    let mut vol = Volume::open(Mem(fs::read(&image).unwrap()), None).unwrap();
+    let root = vol.root_lba();
+    let entry = vol
+        .lookup(root, b"out.txt")
+        .unwrap()
+        .expect("the file is on the disk");
+    let chain = vol.file_chain(entry.lba).unwrap();
+    let mut data = vec![0u8; chain.byte_size as usize];
+    vol.read_range(&chain, 0, &mut data).unwrap();
+    assert_eq!(
+        data, output.stdout,
+        "the guest read back what is on the disk"
+    );
+}
+
+#[test]
+fn an_image_not_opened_rw_is_not_written() {
+    let dir = TempDir::new("ro");
+    let image = make_adf(&dir, "vol.adf");
+    let before = fs::read(&image).unwrap();
+    let output = run(&dir, FILETEST, &format!("{},mount=TEST", image.display()));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"ERR\n");
+    assert_eq!(fs::read(&image).unwrap(), before);
+}
+
+#[test]
+fn an_image_with_no_filesystem_cannot_be_mounted() {
+    let dir = TempDir::new("blank");
+    let image = dir.path().join("blank.hdf");
+    fs::write(&image, vec![0u8; 512 * 64]).unwrap();
+    let output = run(&dir, DIRTEST, &format!("{},mount=TEST", image.display()));
+    assert_eq!(output.status.code(), Some(RUNTIME_ERROR), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("can't mount it as TEST"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn part_without_mount_is_refused() {
+    let dir = TempDir::new("part");
+    let image = make_adf(&dir, "vol.adf");
+    let output = run(&dir, DIRTEST, &format!("{},part=DH0", image.display()));
+    assert_ne!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("part= needs mount="));
+}

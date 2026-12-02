@@ -21,6 +21,12 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
 
 - File I/O: `Open`/`Read`/`Write`/`Seek`/`Close`/`SetFileSize`,
   `Input`/`Output`, `IoErr`/`SetIoErr`.
+- A [volume held in a disk image](Volumes-and-Assigns.md#disk-image-volumes)
+  (`-D IMAGE,mount=NAME`) answers `Lock`/`UnLock`/`DupLock`/`ParentDir`/
+  `SameLock`, `Examine`/`ExNext`, `Open`/`Read`/`Write`/`Seek`/`Close`,
+  `CurrentDir`, `NameFromLock`, `Info`, `LoadSeg`, `CreateDir`, `DeleteFile`,
+  `Rename`, `SetProtection`, `SetComment` and `SetFileDate` from the image's OFS
+  or FFS. `ExAll`, links and notification are not routed there yet.
 - Consoles: `Open("*")`, `CONSOLE:`, and `CON:`/`RAW:` (with or without a
   window specification, e.g. libnix's `CON://///AUTO/CLOSE/WAIT`) all
   return the process's own `Output()` handle, which is the host's
@@ -601,7 +607,7 @@ back before the emulated counter reaches its target.
 
 ## scsi.device
 
-Always present, with no units until a [`-D`/`--disk`](CLI-Reference.md#-d-disk-imagerwunitnremovable)
+Always present, with no units until a [`-D`/`--disk`](CLI-Reference.md#-d-disk-imagerwunitnremovablemountnamepartname)
 image gives it some. `OpenDevice("scsi.device", UNIT, ...)` of a unit with
 no image fails as it does on a controller with nothing attached
 (`TDERR_BadUnitNum`, or `HFERR_NoBoard` for a unit of 100 or more). Every

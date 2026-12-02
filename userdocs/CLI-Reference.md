@@ -157,7 +157,7 @@ A name that isn't a volume or assign is an error (exit `98`), and one
 with a path in it (`WORK:sub`) a usage error (exit `2`). The `.volamos`
 key is `READ_ONLY`.
 
-## `-D`, `--disk IMAGE[,rw][,unit=N][,removable]`
+## `-D`, `--disk IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME]`
 
 Exposes a raw disk image to the guest as a `scsi.device` unit. `IMAGE`
 is an ADF, HDF or hard-disk image file, or the same compressed with gzip
@@ -198,16 +198,24 @@ volamos -D disk.hdf,rw some-disk-tool 0
   blocks, say) is reported on stderr as `volamos: warning: ...` and the disk
   is attached anyway, with the geometry made up for an image with no table:
   repairing it is what the guest's partitioning tool is for.
+- **`,mount=NAME`** also makes the disk's OFS or FFS filesystem a DOS volume,
+  `NAME:`, so the guest can `Lock`, `Open`, `Examine` and `LoadSeg` its files
+  without going through the device. A disk with a Rigid Disk Block mounts its
+  first filesystem partition, or the one `,part=NAME` names (by its drive name,
+  `DH0` and so on); one without, an ADF or a bare HDF, mounts whole. It is
+  read-only unless the image is `,rw`, and a disk that can't be mounted (no
+  filesystem, or one that is damaged) is an error, exit `98`, that names the
+  file. See [Disk-image volumes](Volumes-and-Assigns.md#disk-image-volumes).
 - The `.volamos` key is `DISK`, with the same value; a relative path is
   taken from the config file's directory.
 
 A command the guest starts with `Execute()` or `System()` sees the same
-units, disks and media as its parent, so `tdeject` run that way ejects the
+units, disks, media and mounted volumes as its parent, so `tdeject` run that way ejects the
 disk the parent is using.
 
 An image shorter than one 512-byte block is an error, and a size that
-isn't a whole number of blocks loses its tail. The image is a raw disk,
-not a filesystem: nothing here mounts it as a DOS volume yet.
+isn't a whole number of blocks loses its tail. Without `,mount=` the image
+is a raw disk to the guest, not a filesystem.
 
 ## `--var NAME=VALUE`
 

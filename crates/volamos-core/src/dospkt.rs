@@ -925,6 +925,16 @@ fn reply_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 fn info_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let lock = ctx.cpu.data_register(DataRegister(1));
     let info = ctx.cpu.data_register(DataRegister(2));
+    let lock_addr = crate::guestmem::addr_from_bptr(lock);
+    if let Some(done) = ctx.dos.dev_info(ctx.heap, ctx.mem, lock_addr, info) {
+        let ok = done.is_ok();
+        if let Err(code) = done {
+            ctx.dos.set_io_err(code);
+        }
+        ctx.cpu
+            .set_data_register(DataRegister(0), if ok { DOSTRUE } else { 0 });
+        return Ok(());
+    }
     let dir = lock_host_dir(ctx.dos, lock);
     fill_info_data(ctx.dos, ctx.heap, ctx.mem, info, dir.as_deref(), None);
     ctx.cpu.set_data_register(DataRegister(0), DOSTRUE);
