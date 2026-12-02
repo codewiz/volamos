@@ -87,7 +87,17 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   1 to 30 bytes with no `:` or `/` (error 210 otherwise). Locks taken before a
   `Format` are on the old filesystem and fail afterwards. On a host volume these
   calls fail with error 209, and on a name nothing answers to with 218.
-- Not here yet: links, `eac_MatchFunc` and notification.
+- Links work. A hard link is the object it names, so `Lock`, `Open` and the
+  rest see the target, and a listing shows it as a link under its own name. A
+  soft link is followed from its own directory, from the volume root
+  (`:path`), or if it spells out the volume's own name or label
+  (`DH0:Tools/x`, whichever case); one that names another volume or an assign
+  is "object not found" (an assign onto the volume counts as another name, so
+  `TOOLS:x` in a link on `DH0:` isn't followed), and a chain of more than 16 soft links is error 217.
+  `MakeLink` creates both kinds on a writable image (a hard link needs both
+  ends on the one volume, error 212 otherwise), `ReadLink` gives the stored
+  path, and `DeleteFile` and `Rename` act on the link itself.
+- Not here yet: `eac_MatchFunc` and notification.
 
 ## Names with accents
 

@@ -773,6 +773,9 @@ impl DosState {
     /// open lock, or a mapped [`std::io::Error`] if the host
     /// `hard_link` call itself fails.
     pub fn make_link_hard(&mut self, name: &str, dest_lock_addr: u32) -> Result<(), i32> {
+        if let Some(done) = self.dev_make_link_hard(name, dest_lock_addr) {
+            return done;
+        }
         let vfs = self
             .vfs
             .as_ref()
@@ -820,6 +823,9 @@ impl DosState {
     /// fails with -- see [`make_symlink`]'s doc for the Unix-vs-other-
     /// platforms story.
     pub fn make_link_soft(&mut self, name: &str, dest_amiga_path: &str) -> Result<(), i32> {
+        if let Some(done) = self.dev_make_link_soft(name, dest_amiga_path) {
+            return done;
+        }
         let vfs = self
             .vfs
             .as_ref()
@@ -860,6 +866,9 @@ impl DosState {
     /// but isn't a symlink, or a mapped [`std::io::Error`] for anything
     /// else (including the object simply not existing).
     pub fn read_link(&self, lock_addr: u32, rel_path: &str) -> Result<Vec<u8>, i32> {
+        if let Some(done) = self.dev_read_link(lock_addr, rel_path) {
+            return done;
+        }
         let entry = self.locks.get(&lock_addr).ok_or(ERROR_INVALID_LOCK)?;
         // `rel_path` is guest text: join it only as plain names under the
         // lock's directory. `Path::join` with an absolute path discards

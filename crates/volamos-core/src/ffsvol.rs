@@ -163,6 +163,16 @@ pub(crate) mod action {
     pub const RENAME_DISK: u32 = 9;
     pub const IS_FILESYSTEM: u32 = 1027;
     pub const FLUSH: u32 = 27;
+    /// `ACTION_MAKE_LINK`: Arg1 the directory lock, Arg2 the new name (a
+    /// BSTR), Arg3 what it links to -- a lock for a hard link, the address
+    /// of a NUL-terminated path for a soft one -- and Arg4 `LINK_HARD` (0)
+    /// or `LINK_SOFT` (1).
+    pub const MAKE_LINK: u32 = 1021;
+    /// `ACTION_READ_LINK`: Arg1 the directory lock, Arg2 the address of the
+    /// NUL-terminated path of a soft link, Arg3 the buffer, Arg4 its size.
+    /// Res1 is the length of the path stored, `-1` for an error, `-2` for a
+    /// buffer too small.
+    pub const READ_LINK: u32 = 1024;
 }
 
 /// `dp_Res1`'s boolean convention.
@@ -189,12 +199,17 @@ pub(crate) mod err {
     pub const WRITE_PROTECTED_FILE: u32 = 223;
     pub const NOT_A_DOS_DISK: u32 = 225;
     pub const NO_MORE_ENTRIES: u32 = 232;
+    pub const TOO_MANY_LEVELS: u32 = 217;
+    pub const LINE_TOO_LONG: u32 = 120;
     /// §7's "115-class refusal for buffers" -- an unreadable buffer, FIB,
     /// `InfoData` or `DateStamp` pointer. Not in §6's mandatory table
     /// (which is about filesystem semantics, not hostile pointers), but
     /// named explicitly by §7's own wording.
     pub const BAD_NUMBER: u32 = 115;
 }
+
+/// How many soft links one lookup follows before giving up.
+const MAX_LINK_DEPTH: u32 = 16;
 
 const FIB_SIZE: u32 = 260;
 const INFO_DATA_SIZE: u32 = 36;
@@ -379,6 +394,9 @@ enum Backing {
 /// doc comment.
 pub struct FfsVolume {
     backing: Backing,
+    /// The name the volume is mounted under, which a soft link may spell
+    /// out (`DH0:Tools/foo` on `DH0:`); its label is accepted too.
+    mount_name: String,
     handles: HashMap<u32, Handle>,
     /// The entries of a directory as `ACTION_EXAMINE_OBJECT` found them,
     /// keyed by the lock examined (`0` for the root), which `EXAMINE_NEXT`
@@ -443,6 +461,18 @@ impl<'a> AnyVolume<'a> {
         match self {
             Self::Ro(v) => v.entry_at(lba),
             Self::Mutator(v) => v.entry_at(lba),
+        }
+    }
+    fn resolve_link(&mut self, entry: &Entry) -> Result<Entry, FfsError<io::Error>> {
+        match self {
+            Self::Ro(v) => v.resolve_link(entry),
+            Self::Mutator(v) => v.resolve_link(entry),
+        }
+    }
+    fn read_softlink(&mut self, lba: u64) -> Result<Vec<u8>, FfsError<io::Error>> {
+        match self {
+            Self::Ro(v) => v.read_softlink(lba),
+            Self::Mutator(v) => v.read_softlink(lba),
         }
     }
     fn file_chain(&mut self, header_lba: u64) -> Result<FileChain, FfsError<io::Error>> {
@@ -575,6 +605,7 @@ impl FfsVolume {
             backing,
             handles: HashMap::new(),
             dir_snapshots: HashMap::new(),
+            mount_name: String::new(),
             next_handle: 1,
             writable,
             dev,
@@ -691,7 +722,22 @@ impl FfsVolume {
     /// it names, which may be the root. AmigaDOS path syntax: a leading `:`
     /// is the volume root; an empty component other than a trailing one is
     /// a hop to the parent (`/` is the parent, `a//b` is `b` beside `a`).
+    ///
+    /// Links are followed, the last component included: a hard link is the
+    /// object it names, and a soft link is its stored path, read again from
+    /// the link's directory (relative), the volume's root (`:path`) or, if it
+    /// is spelled with this volume's own name or label, the root. A path on
+    /// another volume or an assign can't be followed from here and is "object
+    /// not found"; a chain of more than [`MAX_LINK_DEPTH`] soft links is
+    /// "too many levels" (so a loop ends).
     fn walk(&mut self, start: u64, path: &[u8]) -> Result<u64, u32> {
+        self.walk_at(start, path, 0)
+    }
+
+    fn walk_at(&mut self, start: u64, path: &[u8], depth: u32) -> Result<u64, u32> {
+        if depth > MAX_LINK_DEPTH {
+            return Err(err::TOO_MANY_LEVELS);
+        }
         let (mut here, path) = match path.strip_prefix(b":") {
             Some(rest) => (self.volume().root_lba(), rest),
             None => (start, path),
@@ -705,10 +751,35 @@ impl FfsVolume {
                 here = self.parent_of(here)?;
                 continue;
             }
-            match self.volume().lookup(here, seg) {
-                Ok(Some(e)) => here = e.lba,
+            let entry = match self.volume().lookup(here, seg) {
+                Ok(Some(e)) => e,
                 Ok(None) => return Err(err::OBJECT_NOT_FOUND),
                 Err(e) => return Err(map_read_error(&e)),
+            };
+            match entry.kind {
+                EntryKind::SoftLink => {
+                    let target = self
+                        .volume()
+                        .read_softlink(entry.lba)
+                        .map_err(|e| map_read_error(&e))?;
+                    let mut full = target;
+                    let rest = segments[i + 1..].join(&b'/');
+                    if !rest.is_empty() {
+                        if !matches!(full.last(), None | Some(b'/' | b':')) {
+                            full.push(b'/');
+                        }
+                        full.extend_from_slice(&rest);
+                    }
+                    return self.walk_soft(here, &full, depth + 1);
+                }
+                EntryKind::LinkFile | EntryKind::LinkDir => {
+                    here = self
+                        .volume()
+                        .resolve_link(&entry)
+                        .map_err(|e| map_read_error(&e))?
+                        .lba;
+                }
+                _ => here = entry.lba,
             }
             // Only the last component may be a file.
             if i + 1 < segments.len()
@@ -719,6 +790,60 @@ impl FfsVolume {
             }
         }
         Ok(here)
+    }
+
+    /// `leaf` in `parent`, with a link replaced by the file or directory it
+    /// names: the entry, and the directory and name it is really kept under
+    /// (a handle writes by those). `None` for no such entry; an error for a
+    /// link that leads nowhere.
+    #[allow(clippy::type_complexity)]
+    fn lookup_followed(
+        &mut self,
+        parent: u64,
+        leaf: Vec<u8>,
+    ) -> Result<(u64, Vec<u8>, Option<Entry>), u32> {
+        let entry = match self.volume().lookup(parent, &leaf) {
+            Ok(Some(e)) => e,
+            Ok(None) => return Ok((parent, leaf, None)),
+            Err(e) => return Err(map_read_error(&e)),
+        };
+        let real = match entry.kind {
+            EntryKind::SoftLink => {
+                let target = self
+                    .volume()
+                    .read_softlink(entry.lba)
+                    .map_err(|e| map_read_error(&e))?;
+                let lba = self.walk_soft(parent, &target, 1)?;
+                if lba == self.volume().root_lba() {
+                    return Err(err::OBJECT_WRONG_TYPE);
+                }
+                self.volume()
+                    .entry_at(lba)
+                    .map_err(|e| map_read_error(&e))?
+            }
+            EntryKind::LinkFile | EntryKind::LinkDir => self
+                .volume()
+                .resolve_link(&entry)
+                .map_err(|e| map_read_error(&e))?,
+            _ => entry,
+        };
+        Ok((real.parent as u64, real.name.clone(), Some(real)))
+    }
+
+    /// A soft link's stored path, followed from `dir`, the directory the
+    /// link is in.
+    fn walk_soft(&mut self, dir: u64, path: &[u8], depth: u32) -> Result<u64, u32> {
+        let Some(colon) = path.iter().position(|&c| c == b':') else {
+            return self.walk_at(dir, path, depth);
+        };
+        let volume = &path[..colon];
+        let own = volume.is_empty()
+            || volume.eq_ignore_ascii_case(self.mount_name.as_bytes())
+            || volume.eq_ignore_ascii_case(&self.volume().root().name);
+        if !own {
+            return Err(err::OBJECT_NOT_FOUND);
+        }
+        self.walk_at(dir, &path[colon..], depth)
     }
 
     /// Whether a lock or an open file holds the object at `lba`: it is then
@@ -894,6 +1019,9 @@ fn map_mutate_error<E>(e: &MutateError<E>) -> u32 {
         DuplicateName { .. } => err::OBJECT_EXISTS,
         DirectoryNotEmpty { .. } => err::DIRECTORY_NOT_EMPTY,
         LinkedTo { .. } | IntoOwnSubtree { .. } => err::OBJECT_IN_USE,
+        LinkTargetKind { .. } => err::OBJECT_WRONG_TYPE,
+        SoftlinkPathTooLong { .. } => err::LINE_TOO_LONG,
+        SoftlinkPathInvalidByte { .. } => err::INVALID_COMPONENT_NAME,
         FileTooLarge { .. } => err::DISK_FULL,
         _ => err::OBJECT_NOT_FOUND,
     }
@@ -927,6 +1055,21 @@ fn map_format_error<E>(e: &FormatError<E>) -> u32 {
 // ---------------------------------------------------------------------------
 // Guest memory helpers (§7)
 // ---------------------------------------------------------------------------
+
+/// A NUL-terminated string at the byte address `addr`, at most 16 KiB (more
+/// than any soft link holds, so the filesystem's own length limit answers a
+/// long path).
+fn read_cstr(mem: &dyn GuestMemory, addr: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for i in 0..16384u32 {
+        let b = *mem.read_bytes(addr.wrapping_add(i), 1)?.first()?;
+        if b == 0 {
+            return Some(out);
+        }
+        out.push(b);
+    }
+    None
+}
 
 /// Decode a BSTR (BCPL string: length byte, then that many Latin-1
 /// bytes) reached through a BPTR (`addr = bptr << 2`). `None` if even
@@ -1085,6 +1228,8 @@ impl FfsVolume {
             action::SET_COMMENT => self.set_comment(args, mem),
             action::SET_DATE => self.set_date(args, mem),
             action::RENAME_DISK => self.rename_disk(args, mem),
+            action::MAKE_LINK => self.make_link(args, mem),
+            action::READ_LINK => self.read_link(args, mem),
             action::FLUSH => self.flush(),
             _ => (DOSFALSE, err::ACTION_NOT_KNOWN),
         }
@@ -1092,6 +1237,12 @@ impl FfsVolume {
 }
 
 impl FfsVolume {
+    /// Records the name the volume is reached by, so a soft link that names
+    /// its own volume (`DH0:Tools`) is followed.
+    pub(crate) fn set_mount_name(&mut self, name: &str) {
+        self.mount_name = name.to_string();
+    }
+
     fn locate_object(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
         let dir_lba = match self.resolve_lock(args[0]) {
             Some(l) => l,
@@ -1359,13 +1510,13 @@ impl FfsVolume {
             Ok(p) => p,
             Err(res) => return res,
         };
-        match self.volume().lookup(parent_lba, &leaf) {
-            Ok(Some(entry)) if entry.kind == EntryKind::File => {
+        match self.lookup_followed(parent_lba, leaf) {
+            Ok((parent_lba, leaf, Some(entry))) if entry.kind == EntryKind::File => {
                 self.open_file(parent_lba, leaf, entry.lba)
             }
-            Ok(Some(_)) => (DOSFALSE, err::OBJECT_WRONG_TYPE),
-            Ok(None) => (DOSFALSE, err::OBJECT_NOT_FOUND),
-            Err(e) => (DOSFALSE, map_read_error(&e)),
+            Ok((_, _, Some(_))) => (DOSFALSE, err::OBJECT_WRONG_TYPE),
+            Ok((_, _, None)) => (DOSFALSE, err::OBJECT_NOT_FOUND),
+            Err(code) => (DOSFALSE, code),
         }
     }
 
@@ -1377,9 +1528,9 @@ impl FfsVolume {
             Ok(p) => p,
             Err(res) => return res,
         };
-        let existing = match self.volume().lookup(parent_lba, &leaf) {
-            Ok(e) => e,
-            Err(e) => return (DOSFALSE, map_read_error(&e)),
+        let (parent_lba, leaf, existing) = match self.lookup_followed(parent_lba, leaf) {
+            Ok(found) => found,
+            Err(code) => return (DOSFALSE, code),
         };
         match existing {
             Some(entry) if entry.kind != EntryKind::File => (DOSFALSE, err::OBJECT_WRONG_TYPE),
@@ -1414,9 +1565,9 @@ impl FfsVolume {
             Ok(p) => p,
             Err(res) => return res,
         };
-        let existing = match self.volume().lookup(parent_lba, &leaf) {
-            Ok(e) => e,
-            Err(e) => return (DOSFALSE, map_read_error(&e)),
+        let (parent_lba, leaf, existing) = match self.lookup_followed(parent_lba, leaf) {
+            Ok(found) => found,
+            Err(code) => return (DOSFALSE, code),
         };
         match existing {
             Some(entry) if entry.kind != EntryKind::File => (DOSFALSE, err::OBJECT_WRONG_TYPE),
@@ -1616,6 +1767,83 @@ impl FfsVolume {
             Ok(lba) => (self.alloc_handle(Handle::Lock(lba)), 0),
             Err(e) => (0, map_mutate_error(&e)),
         }
+    }
+
+    /// `ACTION_MAKE_LINK`. A hard link needs the target on this volume (a
+    /// lock of its own); a soft link stores the path as given.
+    fn make_link(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
+        if !self.writable {
+            return (DOSFALSE, err::WRITE_PROTECTED);
+        }
+        let dir_lba = match self.resolve_lock(args[0]) {
+            Some(l) => l,
+            None => return (DOSFALSE, err::OBJECT_NOT_FOUND),
+        };
+        let name = match read_bstr(mem, args[1]) {
+            Some(n) if !n.is_empty() => n,
+            _ => return (DOSFALSE, err::INVALID_COMPONENT_NAME),
+        };
+        let (parent_lba, leaf) = match self.split_parent(dir_lba, &name) {
+            Ok(p) => p,
+            Err(code) => return (DOSFALSE, code),
+        };
+        let result = if args[3] == 0 {
+            let Some(target) = self.resolve_lock(args[2]) else {
+                return (DOSFALSE, err::OBJECT_NOT_FOUND);
+            };
+            let mutator = self.mutator_mut().expect("writable checked above");
+            mutator.create_hardlink(parent_lba, &leaf, &Metadata::new(), target)
+        } else {
+            let Some(path) = read_cstr(mem, args[2]) else {
+                return (DOSFALSE, err::BAD_NUMBER);
+            };
+            let mutator = self.mutator_mut().expect("writable checked above");
+            mutator.create_softlink(parent_lba, &leaf, &Metadata::new(), &path)
+        };
+        match result {
+            Ok(_) => (DOSTRUE, 0),
+            Err(e) => (DOSFALSE, map_mutate_error(&e)),
+        }
+    }
+
+    /// `ACTION_READ_LINK`: the path a soft link stores, as it is, into the
+    /// guest's buffer (NUL-terminated).
+    fn read_link(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
+        const FAILED: u32 = 0xFFFF_FFFF;
+        const TOO_SMALL: u32 = 0xFFFF_FFFE;
+        let dir_lba = match self.resolve_lock(args[0]) {
+            Some(l) => l,
+            None => return (FAILED, err::OBJECT_NOT_FOUND),
+        };
+        let Some(path) = read_cstr(mem, args[1]) else {
+            return (FAILED, err::BAD_NUMBER);
+        };
+        let (parent, leaf) = match self.split_parent(dir_lba, &path) {
+            Ok(p) => p,
+            Err(code) => return (FAILED, code),
+        };
+        let entry = match self.volume().lookup(parent, &leaf) {
+            Ok(Some(e)) => e,
+            Ok(None) => return (FAILED, err::OBJECT_NOT_FOUND),
+            Err(e) => return (FAILED, map_read_error(&e)),
+        };
+        if entry.kind != EntryKind::SoftLink {
+            return (FAILED, err::OBJECT_WRONG_TYPE);
+        }
+        let target = match self.volume().read_softlink(entry.lba) {
+            Ok(t) => t,
+            Err(e) => return (FAILED, map_read_error(&e)),
+        };
+        let size = args[3] as usize;
+        if target.len() + 1 > size {
+            return (TOO_SMALL, err::LINE_TOO_LONG);
+        }
+        let mut out = target.clone();
+        out.push(0);
+        if !mem.write_bytes(args[2], &out) {
+            return (FAILED, err::BAD_NUMBER);
+        }
+        (target.len() as u32, 0)
     }
 
     fn delete_object(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
@@ -3030,5 +3258,241 @@ pub(crate) mod tests {
             vol.execute(action::FINDUPDATE, args3(0, 0, name), &mut mem),
             (DOSFALSE, err::WRITE_PROTECTED)
         );
+    }
+
+    // -- links ---------------------------------------------------------
+
+    fn put_cstr(mem: &mut FakeMem, addr: u32, s: &[u8]) -> u32 {
+        mem.0[addr as usize..addr as usize + s.len()].copy_from_slice(s);
+        mem.0[addr as usize + s.len()] = 0;
+        addr
+    }
+
+    /// `MakeLink`: a soft link `name` -> `target`, from the root.
+    fn soft_link(vol: &mut FfsVolume, mem: &mut FakeMem, name: &[u8], target: &[u8]) -> (u32, u32) {
+        let n = put_bstr(mem, 0x2000, name);
+        let t = put_cstr(mem, 0x2100, target);
+        vol.execute(action::MAKE_LINK, [0, n, t, 1, 0, 0, 0], mem)
+    }
+
+    /// The contents of the file `path` names, by `FINDINPUT` and `READ`.
+    fn contents(vol: &mut FfsVolume, mem: &mut FakeMem, path: &[u8]) -> Result<Vec<u8>, u32> {
+        let n = put_bstr(mem, 0x2200, path);
+        let (res1, handle) = vol.execute(action::FINDINPUT, args3(0, 0, n), mem);
+        if res1 != DOSTRUE {
+            return Err(handle);
+        }
+        let (len, res2) = vol.execute(action::READ, args3(handle, 0x9000, 256), mem);
+        assert_eq!(res2, 0);
+        vol.execute(action::END, args1(handle), mem);
+        Ok(mem.0[0x9000..0x9000 + len as usize].to_vec())
+    }
+
+    #[test]
+    fn a_soft_link_is_followed_from_its_own_directory() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        // `sub/nested.txt` seen through a link made beside it.
+        let n = put_bstr(&mut mem, 0x2000, b"sub/via");
+        let t = put_cstr(&mut mem, 0x2100, b"nested.txt");
+        assert_eq!(
+            vol.execute(action::MAKE_LINK, [0, n, t, 1, 0, 0, 0], &mut mem),
+            (DOSTRUE, 0)
+        );
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"sub/via").unwrap(),
+            b"nested content"
+        );
+    }
+
+    #[test]
+    fn a_soft_link_to_the_root_or_to_this_volume_by_name_is_followed() {
+        let mut vol = open_rw();
+        vol.set_mount_name("DH0");
+        let mut mem = ram();
+        for (i, target) in [
+            &b":readme.txt"[..],
+            b"DH0:readme.txt",
+            b"testvol:readme.txt",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("l{i}");
+            assert_eq!(
+                soft_link(&mut vol, &mut mem, name.as_bytes(), target),
+                (DOSTRUE, 0)
+            );
+            assert_eq!(
+                contents(&mut vol, &mut mem, name.as_bytes()).unwrap(),
+                b"hello, pktvol",
+                "{}",
+                String::from_utf8_lossy(target)
+            );
+        }
+    }
+
+    #[test]
+    fn a_soft_link_in_the_middle_of_a_path_is_followed() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        assert_eq!(soft_link(&mut vol, &mut mem, b"dir", b"sub"), (DOSTRUE, 0));
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"dir/nested.txt").unwrap(),
+            b"nested content"
+        );
+    }
+
+    #[test]
+    fn a_soft_link_to_another_volume_is_not_found_and_a_loop_ends() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        assert_eq!(
+            soft_link(&mut vol, &mut mem, b"far", b"Work:readme.txt"),
+            (DOSTRUE, 0)
+        );
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"far"),
+            Err(err::OBJECT_NOT_FOUND)
+        );
+        soft_link(&mut vol, &mut mem, b"a", b"b");
+        soft_link(&mut vol, &mut mem, b"b", b"a");
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"a"),
+            Err(err::TOO_MANY_LEVELS)
+        );
+    }
+
+    #[test]
+    fn a_hard_link_is_the_file_it_names() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let target = put_bstr(&mut mem, 0x2300, b"readme.txt");
+        let (lock, _) = vol.execute(action::LOCATE_OBJECT, args3(0, target, 0), &mut mem);
+        let n = put_bstr(&mut mem, 0x2000, b"sub/hard");
+        assert_eq!(
+            vol.execute(action::MAKE_LINK, [0, n, lock, 0, 0, 0, 0], &mut mem),
+            (DOSTRUE, 0)
+        );
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"sub/hard").unwrap(),
+            b"hello, pktvol"
+        );
+        // Listed as a link, under its own name.
+        let sub = put_bstr(&mut mem, 0x2400, b"sub");
+        let (dir, _) = vol.execute(action::LOCATE_OBJECT, args3(0, sub, 0), &mut mem);
+        vol.execute(action::EXAMINE_OBJECT, args2(dir, 0x3000 / 4), &mut mem);
+        let mut seen = None;
+        loop {
+            let (r1, _) = vol.execute(action::EXAMINE_NEXT, args2(dir, 0x3000 / 4), &mut mem);
+            if r1 != DOSTRUE {
+                break;
+            }
+            let ty = i32::from_be_bytes(mem.0[0x3004..0x3008].try_into().unwrap());
+            let len = mem.0[0x3000 + 8] as usize;
+            if &mem.0[0x3000 + 9..0x3000 + 9 + len] == b"hard" {
+                seen = Some(ty);
+            }
+        }
+        assert_eq!(seen, Some(amiga_ffs::ST_LINKFILE));
+    }
+
+    #[test]
+    fn deleting_a_link_leaves_what_it_names() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        soft_link(&mut vol, &mut mem, b"gone", b"readme.txt");
+        let n = put_bstr(&mut mem, 0x2400, b"gone");
+        assert_eq!(
+            vol.execute(action::DELETE_OBJECT, args2(0, n), &mut mem),
+            (DOSTRUE, 0)
+        );
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"readme.txt").unwrap(),
+            b"hello, pktvol"
+        );
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"gone"),
+            Err(err::OBJECT_NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn read_link_gives_the_stored_path_and_checks_the_buffer() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        soft_link(&mut vol, &mut mem, b"l", b"sub/nested.txt");
+        let p = put_cstr(&mut mem, 0x2400, b"l");
+        let (len, res2) = vol.execute(action::READ_LINK, [0, p, 0x6000, 64, 0, 0, 0], &mut mem);
+        assert_eq!((len, res2), (14, 0));
+        assert_eq!(&mem.0[0x6000..0x600F], b"sub/nested.txt\0");
+        // Too small for the path and its NUL.
+        let (r1, r2) = vol.execute(action::READ_LINK, [0, p, 0x6000, 14, 0, 0, 0], &mut mem);
+        assert_eq!((r1, r2), (0xFFFF_FFFE, err::LINE_TOO_LONG));
+        // A file isn't a link.
+        let f = put_cstr(&mut mem, 0x2500, b"readme.txt");
+        let (r1, r2) = vol.execute(action::READ_LINK, [0, f, 0x6000, 64, 0, 0, 0], &mut mem);
+        assert_eq!((r1, r2), (0xFFFF_FFFF, err::OBJECT_WRONG_TYPE));
+    }
+
+    #[test]
+    fn links_are_refused_on_a_read_only_volume_and_to_a_directory_root() {
+        let mut ro = open_ro();
+        let mut mem = ram();
+        assert_eq!(
+            soft_link(&mut ro, &mut mem, b"l", b"x"),
+            (DOSFALSE, err::WRITE_PROTECTED)
+        );
+        let mut vol = open_rw();
+        // A hard link to the root has nothing to link to.
+        let n = put_bstr(&mut mem, 0x2000, b"toroot");
+        let (r1, r2) = vol.execute(action::MAKE_LINK, [0, n, 0, 0, 0, 0, 0], &mut mem);
+        assert_eq!((r1, r2), (DOSFALSE, err::OBJECT_WRONG_TYPE));
+    }
+
+    #[test]
+    fn a_hard_link_to_a_directory_and_a_chain_of_sixteen_soft_links() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let sub = put_bstr(&mut mem, 0x2300, b"sub");
+        let (lock, _) = vol.execute(action::LOCATE_OBJECT, args3(0, sub, 0), &mut mem);
+        let n = put_bstr(&mut mem, 0x2000, b"dirlink");
+        assert_eq!(
+            vol.execute(action::MAKE_LINK, [0, n, lock, 0, 0, 0, 0], &mut mem),
+            (DOSTRUE, 0)
+        );
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"dirlink/nested.txt").unwrap(),
+            b"nested content"
+        );
+        // l1 -> readme.txt, l2 -> l1, ...: sixteen links resolve, seventeen don't.
+        soft_link(&mut vol, &mut mem, b"l1", b"readme.txt");
+        for i in 2..=17 {
+            let name = format!("l{i}");
+            let target = format!("l{}", i - 1);
+            soft_link(&mut vol, &mut mem, name.as_bytes(), target.as_bytes());
+        }
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"l16").unwrap(),
+            b"hello, pktvol"
+        );
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"l17"),
+            Err(err::TOO_MANY_LEVELS)
+        );
+        let n = put_bstr(&mut mem, 0x2400, b"l17");
+        let (r1, r2) = vol.execute(action::LOCATE_OBJECT, args3(0, n, 0), &mut mem);
+        assert_eq!((r1, r2), (DOSFALSE, err::TOO_MANY_LEVELS));
+    }
+
+    #[test]
+    fn a_soft_link_path_too_long_for_the_disk_is_line_too_long() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let long = vec![b'a'; 700];
+        let n = put_bstr(&mut mem, 0x2000, b"long");
+        mem.0[0x4000..0x4000 + 700].copy_from_slice(&long);
+        let (r1, r2) = vol.execute(action::MAKE_LINK, [0, n, 0x4000, 1, 0, 0, 0], &mut mem);
+        assert_eq!((r1, r2), (DOSFALSE, err::LINE_TOO_LONG));
     }
 }

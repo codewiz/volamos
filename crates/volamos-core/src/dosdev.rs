@@ -42,11 +42,25 @@
 //! and `dos.library` turns them into C strings on the way out; so does
 //! [`fib_out`].
 //!
+//! # Links
+//!
+//! A hard link is the object it names: the filesystem service resolves it
+//! while walking a path, so `Lock`, `Open` and the rest see the target (a
+//! listing still shows the link as one, under its own name). A soft link's
+//! stored path is followed the same way, from the link's directory, from the
+//! volume root (`:path`) or when it spells out this volume's own name or label
+//! (`DH0:Tools/x`); a soft link to another volume or an assign is "object not
+//! found", because the service can't reach anything outside its own disk, and
+//! a chain of more than 16 links ends in `ERROR_TOO_MANY_LEVELS`. `MakeLink`
+//! (hard needs both ends on the one volume) and `ReadLink` go to the service
+//! as `ACTION_MAKE_LINK` and `ACTION_READ_LINK`. `DeleteFile` and `Rename`
+//! act on the link itself, as they do on a real disk.
+//!
 //! # Calls that do not come here
 //!
-//! Not every `dos.library` entry point asks this module first: pattern
-//! matching (`MatchFirst`), `ExAll`, `MakeLink`, `GetDeviceProc` and the
-//! program lookup of `System()` among others still know only host paths.
+//! Not every `dos.library` entry point asks this module first:
+//! `GetDeviceProc` and the notification calls, among others, still know only
+//! host paths.
 //! None of them may quietly answer for a host directory when asked about a
 //! device volume, so two things make them fail instead, with
 //! `ERROR_ACTION_NOT_KNOWN`, as a handler does for a packet it does not
@@ -287,6 +301,7 @@ impl DosState {
                 "{name}: is already a volume or assign; mount the disk under another name"
             ));
         }
+        vol.borrow_mut().set_mount_name(name);
         self.dev.volumes.push(DeviceVolume {
             name: name.to_string(),
             vol,
@@ -980,6 +995,75 @@ impl DosState {
                 &mut s,
             ))
         }))
+    }
+
+    /// `MakeLink(name, lock, FALSE)`: a hard link to the object `dest` locks.
+    /// `None` if neither is on a device volume. Both have to be on the one
+    /// volume, since a link is a pointer into it; a lock on another volume,
+    /// or on the host, is a wrong-type object.
+    pub(crate) fn dev_make_link_hard(
+        &self,
+        name: &str,
+        dest_lock_addr: u32,
+    ) -> Option<Result<(), i32>> {
+        const ERROR_OBJECT_WRONG_TYPE: i32 = 212;
+        let dest = self.dev.locks.get(&dest_lock_addr).copied();
+        let (vol, base, rest) = match (self.dev_target(name), dest) {
+            (None, None) => return None,
+            (Some((vol, base, rest)), Some(d)) if d.vol == vol => (vol, base, rest),
+            _ => return Some(Err(ERROR_OBJECT_WRONG_TYPE)),
+        };
+        let dest = dest.expect("matched above");
+        let mut s = Scratch::new(0);
+        Some(s.put_name(&latin1_bytes(&rest)).and_then(|bptr| {
+            done(self.dev_call(
+                vol,
+                action::MAKE_LINK,
+                [base, bptr, dest.handle, 0, 0, 0, 0],
+                &mut s,
+            ))
+        }))
+    }
+
+    /// `MakeLink(name, path, TRUE)`: a soft link holding `target` as it is
+    /// written; `None` if `name` is not on a device volume.
+    pub(crate) fn dev_make_link_soft(&self, name: &str, target: &str) -> Option<Result<(), i32>> {
+        let (vol, base, rest) = self.dev_target(name)?;
+        let target = latin1_bytes(target);
+        let mut s = Scratch::new(target.len() + 1);
+        s.0[DATA_AT as usize..DATA_AT as usize + target.len()].copy_from_slice(&target);
+        Some(s.put_name(&latin1_bytes(&rest)).and_then(|bptr| {
+            done(self.dev_call(
+                vol,
+                action::MAKE_LINK,
+                [base, bptr, DATA_AT, 1, 0, 0, 0],
+                &mut s,
+            ))
+        }))
+    }
+
+    /// `ReadLink`: the path the soft link `path` (from the directory
+    /// `lock_addr`) holds; `None` if `lock_addr` is not a device lock.
+    pub(crate) fn dev_read_link(&self, lock_addr: u32, path: &str) -> Option<Result<Vec<u8>, i32>> {
+        const BUFFER: usize = 8192;
+        let lock = *self.dev.locks.get(&lock_addr)?;
+        let path = latin1_bytes(path);
+        if path.len() > NAME_MAX {
+            return Some(Err(ERROR_LINE_TOO_LONG));
+        }
+        let mut s = Scratch::new(BUFFER);
+        s.0[NAME_AT as usize..NAME_AT as usize + path.len()].copy_from_slice(&path);
+        let (res1, res2) = self.dev_call(
+            lock.vol,
+            action::READ_LINK,
+            [lock.handle, NAME_AT, DATA_AT, BUFFER as u32, 0, 0, 0],
+            &mut s,
+        );
+        Some(match res1 {
+            0xFFFF_FFFF => Err(res2 as i32),
+            0xFFFF_FFFE => Err(ERROR_LINE_TOO_LONG),
+            len => Ok(s.0[DATA_AT as usize..DATA_AT as usize + len as usize].to_vec()),
+        })
     }
 
     /// `SetProtection(name, mask)`; `None` if `name` is not on a device volume.
@@ -2193,5 +2277,68 @@ mod tests {
         assert_eq!(seen[0], None, "the caller was on a host directory");
         assert_eq!(seen[1], dos.dev_cwd());
         assert!(seen[1].is_some());
+    }
+
+    #[test]
+    fn a_soft_link_made_with_makelink_is_followed_and_read_back() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        dos.make_link_soft("DH0:sub/via", "nested.txt").unwrap();
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:sub/via", MODE_OLDFILE)
+                .unwrap(),
+        );
+        assert_eq!(dos.read(fh, 100).unwrap(), b"nested content");
+        dos.close(&mut heap, fh);
+        // `ReadLink` gives the path as stored.
+        let dir = addr_from_bptr(
+            dos.lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+                .unwrap(),
+        );
+        assert_eq!(dos.read_link(dir, "via").unwrap(), b"nested.txt");
+        assert_eq!(
+            dos.read_link(dir, "nested.txt"),
+            Err(crate::dosfile::ERROR_OBJECT_WRONG_TYPE)
+        );
+        // Deleting it takes the link, not the file.
+        dos.delete_file("DH0:sub/via").unwrap();
+        assert!(
+            dos.lock(&mut heap, &mut mem, "DH0:sub/nested.txt", SHARED_LOCK)
+                .is_ok()
+        );
+        assert!(
+            dos.lock(&mut heap, &mut mem, "DH0:sub/via", SHARED_LOCK)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_hard_link_made_with_makelink_is_the_file_and_must_stay_on_its_volume() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let target = addr_from_bptr(
+            dos.lock(&mut heap, &mut mem, "DH0:readme.txt", SHARED_LOCK)
+                .unwrap(),
+        );
+        dos.make_link_hard("DH0:sub/hard", target).unwrap();
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:sub/hard", MODE_OLDFILE)
+                .unwrap(),
+        );
+        assert_eq!(dos.read(fh, 100).unwrap(), b"hello, pktvol");
+        dos.close(&mut heap, fh);
+        // A link from the host into the image, or from the image onto a
+        // lock of the host's, has no one volume to point into.
+        assert_eq!(
+            dos.make_link_hard("SYS:volamos-link-test", target),
+            Err(crate::dosfile::ERROR_OBJECT_WRONG_TYPE)
+        );
+    }
+
+    #[test]
+    fn a_link_cant_be_made_on_a_read_only_image() {
+        let (mut dos, _, _, _) = mounted(false);
+        assert_eq!(
+            dos.make_link_soft("DH0:l", "readme.txt"),
+            Err(err::WRITE_PROTECTED as i32)
+        );
     }
 }
