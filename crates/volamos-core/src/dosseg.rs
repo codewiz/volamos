@@ -1613,7 +1613,11 @@ fn system_tag_list_handler<C: Cpu + 'static>(
             }
         }
     } else {
-        let names = ctx.dos.local_var_names(ctx.mem);
+        let names = if copy_vars {
+            ctx.dos.local_var_names(ctx.mem)
+        } else {
+            HashMap::new()
+        };
         let code = ctx.dos.system(&command_line, copy_vars, &names);
         ctx.disks.notice_changes(ctx.mem, ctx.tasks);
         code

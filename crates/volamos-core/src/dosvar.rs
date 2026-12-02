@@ -79,6 +79,7 @@ use crate::guestmem::{GuestHeap, read_c_string, write_c_string};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
 use crate::vfs::{ResolveMode, Vfs};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 /// The key a local variable is stored under: names are case-insensitive.
@@ -316,15 +317,36 @@ pub(crate) fn local_var_list(mem: &dyn AddressSpace, task: u32) -> Option<u32> {
     (mem.read_u8(task + 8) == NT_PROCESS).then_some(task + PR_LOCALVARS_OFFSET)
 }
 
+/// Compares the guest string at `addr` with `name` as `Stricmp` does,
+/// folded to lower case, without copying either.
+fn stricmp_guest(mem: &dyn AddressSpace, addr: u32, name: &[u8]) -> Ordering {
+    let mut i = 0;
+    loop {
+        let a = mem
+            .read_u8(addr.wrapping_add(i as u32))
+            .to_ascii_lowercase();
+        let b = name.get(i).map_or(0, u8::to_ascii_lowercase);
+        if a != b || a == 0 {
+            return a.cmp(&b);
+        }
+        i += 1;
+    }
+}
+
 /// Links `node` into `list` before the first node whose name sorts after
 /// `name`, ignoring case as `Stricmp` does (folded to lower case), so the
 /// list stays sorted as AROS's `SetVar` keeps `pr_LocalVars`.
 fn insert_sorted(mem: &mut dyn AddressSpace, list: u32, node: u32, name: &[u8]) {
-    let key = name.to_ascii_lowercase();
-    let mut next = mem.read_u32(list); // mlh_Head
+    let last = mem.read_u32(list + 8); // mlh_TailPred
+    let mut next = if last == list || stricmp_guest(mem, mem.read_u32(last + 10), name).is_le() {
+        // Empty, or `name` sorts last, as each name of an inherited
+        // environment does (see `spelled_local_vars`): append.
+        list + 4 // the tail sentinel
+    } else {
+        mem.read_u32(list) // mlh_Head
+    };
     while mem.read_u32(next) != 0 {
-        let other = read_c_string(mem, mem.read_u32(next + 10)).to_ascii_lowercase();
-        if key < other {
+        if stricmp_guest(mem, mem.read_u32(next + 10), name).is_gt() {
             break;
         }
         next = mem.read_u32(next);
@@ -392,14 +414,19 @@ impl DosState {
     }
 }
 
-/// `vars` as `(name, value)` pairs sorted by key, each named as in `names`,
-/// or by its key when `names` has none.
+/// `vars` as `(name, value)` pairs in `pr_LocalVars` order, each named as
+/// in `names`, or by its key when `names` has none.
 pub(crate) fn spelled_local_vars(
     vars: &HashMap<String, Vec<u8>>,
     names: &HashMap<String, Vec<u8>>,
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut keys: Vec<&String> = vars.keys().collect();
-    keys.sort();
+    // In pr_LocalVars order, so each name links in at the end of the list.
+    keys.sort_by(|a, b| {
+        a.bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    });
     keys.into_iter()
         .map(|key| {
             let name = names
@@ -944,6 +971,25 @@ mod tests {
         set_var(&mem, &mut dos, 0x100, 0, 0, 0).unwrap();
         sync_local_var_node(&mut heap, &mut mem, &mut dos, PROC, b"b");
         assert_eq!(local_var_names(&mem), [&b"_x"[..], b"A", b"c"]);
+    }
+
+    #[test]
+    fn spelled_local_vars_come_in_pr_local_vars_order() {
+        let vars = HashMap::from([
+            ("B".to_string(), b"2".to_vec()),
+            ("_X".to_string(), b"3".to_vec()),
+            ("A".to_string(), b"1".to_vec()),
+        ]);
+        let names = HashMap::from([("B".to_string(), b"b".to_vec())]);
+        // '_' sorts before the letters once folded to lower case.
+        assert_eq!(
+            spelled_local_vars(&vars, &names),
+            [
+                (b"_X".to_vec(), b"3".to_vec()),
+                (b"A".to_vec(), b"1".to_vec()),
+                (b"b".to_vec(), b"2".to_vec()),
+            ]
+        );
     }
 
     #[test]
