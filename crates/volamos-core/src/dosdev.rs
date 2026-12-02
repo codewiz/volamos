@@ -25,7 +25,8 @@
 //!   [`DosState::new_lock`] (so it has the `fl_Task` port, shows in
 //!   `NameFromLock` and is freed by `UnLock`), with an empty host path, and
 //!   a [`DevLock`] beside it in [`DeviceState::locks`] naming the volume
-//!   and the service's own handle.
+//!   and the service's own handle. Its host path is one no host object can
+//!   have ([`device_lock_host_path`]).
 //! - A device file is a `struct FileHandle` made like any other, with a
 //!   [`crate::dosfile::HostHandle::Device`] behind it.
 //!
@@ -40,6 +41,29 @@
 //! `fib_FileName` and `fib_Comment` as BSTRs, as a filesystem handler does,
 //! and `dos.library` turns them into C strings on the way out; so does
 //! [`fib_out`].
+//!
+//! # Calls that do not come here
+//!
+//! Not every `dos.library` entry point asks this module first: pattern
+//! matching (`MatchFirst`), `ExAll`, `MakeLink`, `GetDeviceProc` and the
+//! program lookup of `System()` among others still know only host paths.
+//! None of them may quietly answer for a host directory when asked about a
+//! device volume, so two things make them fail instead, with
+//! `ERROR_ACTION_NOT_KNOWN`, as a handler does for a packet it does not
+//! implement:
+//!
+//! - [`crate::vfs::Vfs`] is told the device volumes' names and whether the
+//!   current directory is on one ([`DosState::dev_sync_vfs`]), and refuses
+//!   to resolve a name that is on one. Without that a relative name would
+//!   resolve against the host directory the process was in before
+//!   `CurrentDir` took it onto the image.
+//! - A device lock's host path is [`device_lock_host_path`], which every
+//!   host filesystem call refuses, so code that goes from a lock straight
+//!   to the host fails as well.
+//!
+//! For the same reason a device volume may not take the name of a host
+//! volume or assign ([`DosState::mount_device_volume`]): the calls above
+//! would go on reaching the host one under the same name.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -99,9 +123,29 @@ const INFO_AT: u32 = 0x308;
 const INFO_LEN: u32 = 36;
 const DATE_AT: u32 = 0x330;
 const DATA_AT: u32 = 0x340;
-/// The most one `Read` or `Write` moves in one call; a short count is a
-/// legal answer to a larger request.
-const MAX_TRANSFER: usize = 1 << 20;
+/// The most one packet moves: a larger `Read` or `Write` is several of
+/// them, so the [`Scratch`] for one stays a bounded size. Small under test,
+/// so that a file the test volume has room for takes several.
+const MAX_TRANSFER: usize = if cfg!(test) { 4096 } else { 1 << 20 };
+
+/// The host path of a device lock. A device volume's objects have no host
+/// path, and code that takes a lock's and goes to the host with it must
+/// fail, not find something: an empty path would do that only until a name
+/// was joined to it, which makes a path relative to the host process's own
+/// directory. A NUL is in no host path, and every host filesystem call
+/// refuses a path with one in it, whatever is joined to it.
+fn device_lock_host_path() -> std::path::PathBuf {
+    std::path::PathBuf::from("\0volamos-device-volume")
+}
+
+/// The result of a packet that answers `DOSTRUE` or fails with `res2`.
+fn done((res1, res2): (u32, u32)) -> Result<(), i32> {
+    if res1 == DOSTRUE {
+        Ok(())
+    } else {
+        Err(res2 as i32)
+    }
+}
 
 impl Scratch {
     fn new(data_len: usize) -> Self {
@@ -160,7 +204,10 @@ fn fib_out(mem: &mut dyn AddressSpace, fib_addr: u32, scratch: &Scratch) {
 }
 
 impl DosState {
-    /// Mounts `vol` as `NAME:`. A name already mounted is an error.
+    /// Mounts `vol` as `NAME:`. A name already mounted is an error, and so
+    /// is the name of a host volume or assign (see the module docs' "Calls
+    /// that do not come here"). The host names are those of the `Vfs` set
+    /// when this is called, so volumes are mounted after it is.
     pub fn mount_device_volume(&mut self, name: &str, vol: SharedVolume) -> Result<(), String> {
         if self
             .dev
@@ -170,11 +217,37 @@ impl DosState {
         {
             return Err(format!("{name}: is already mounted"));
         }
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.claims_name(name)) {
+            return Err(format!(
+                "{name}: is already a volume or assign; mount the disk under another name"
+            ));
+        }
         self.dev.volumes.push(DeviceVolume {
             name: name.to_string(),
             vol,
         });
+        self.dev_sync_vfs();
         Ok(())
+    }
+
+    /// Tells the `Vfs` which names are device volumes and whether the
+    /// current directory is on one; see the module docs' "Calls that do
+    /// not come here". Called whenever either changes, and when the `Vfs`
+    /// itself is replaced.
+    pub(crate) fn dev_sync_vfs(&mut self) {
+        let names = self.dev.volumes.iter().map(|v| v.name.clone()).collect();
+        let cwd_on_device = self.dev.cwd.is_some();
+        if let Some(vfs) = self.vfs.as_mut() {
+            vfs.set_device_volumes(names, cwd_on_device);
+        }
+    }
+
+    /// Sets or clears the device current directory. The lock it replaces
+    /// is the caller's to free.
+    pub(crate) fn dev_set_cwd(&mut self, cwd: Option<DevLock>) -> Option<DevLock> {
+        let old = std::mem::replace(&mut self.dev.cwd, cwd);
+        self.dev_sync_vfs();
+        old
     }
 
     /// The volumes mounted, for a nested runtime to be given the same ones.
@@ -233,7 +306,7 @@ impl DosState {
         access: i32,
     ) -> Result<u32, i32> {
         let path = self.dev_amiga_path(vol, handle);
-        match self.new_lock(heap, mem, std::path::PathBuf::new(), path, access) {
+        match self.new_lock(heap, mem, device_lock_host_path(), path, access) {
             Ok(bptr) => {
                 self.dev
                     .locks
@@ -398,10 +471,10 @@ impl DosState {
             return Some(Err(res2 as i32));
         }
         self.dev_leave_cwd();
-        self.dev.cwd = Some(DevLock {
+        self.dev_set_cwd(Some(DevLock {
             vol: lock.vol,
             handle: copy,
-        });
+        }));
         let old = self.current_dir_lock.map(crate::guestmem::bptr_from_addr);
         self.current_dir_lock = Some(addr);
         Some(Ok(old.unwrap_or(0)))
@@ -409,7 +482,7 @@ impl DosState {
 
     /// Drops the device current directory, if there is one.
     pub(crate) fn dev_leave_cwd(&mut self) {
-        if let Some(cwd) = self.dev.cwd.take() {
+        if let Some(cwd) = self.dev_set_cwd(None) {
             self.dev_release_lock(cwd);
         }
     }
@@ -437,7 +510,7 @@ impl DosState {
         let mut s = Scratch::new(0);
         let (copy, res2) = self.dev_call(vol, action::COPY_DIR, [handle, 0, 0, 0, 0, 0, 0], &mut s);
         if res2 == 0 {
-            self.dev.cwd = Some(DevLock { vol, handle: copy });
+            self.dev_set_cwd(Some(DevLock { vol, handle: copy }));
         }
     }
 
@@ -540,19 +613,34 @@ impl DosState {
     /// `Read` of a device file; `None` if `addr` is not one.
     pub(crate) fn dev_read(&mut self, addr: u32, len: usize) -> Option<Result<Vec<u8>, i32>> {
         let (vol, handle) = self.dev_file(addr)?;
-        let len = len.min(MAX_TRANSFER);
-        let mut s = Scratch::new(len);
-        let (n, res2) = self.dev_call(
-            vol,
-            action::READ,
-            [handle, DATA_AT, len as u32, 0, 0, 0, 0],
-            &mut s,
-        );
-        if n == crate::ffsvol::READ_WRITE_ERROR {
-            return Some(Err(res2 as i32));
+        Some(self.dev_read_handle(vol, handle, len))
+    }
+
+    /// Reads up to `len` bytes of the service's file `handle`. A filesystem
+    /// returns fewer than it was asked for only at the end of the file, and
+    /// programs that read a whole file in one `Read` rely on that, so a
+    /// request larger than one packet moves is as many packets as it takes.
+    fn dev_read_handle(&self, vol: usize, handle: u32, len: usize) -> Result<Vec<u8>, i32> {
+        let mut out = Vec::new();
+        while out.len() < len {
+            let want = (len - out.len()).min(MAX_TRANSFER);
+            let mut s = Scratch::new(want);
+            let (n, res2) = self.dev_call(
+                vol,
+                action::READ,
+                [handle, DATA_AT, want as u32, 0, 0, 0, 0],
+                &mut s,
+            );
+            if n == crate::ffsvol::READ_WRITE_ERROR {
+                return Err(res2 as i32);
+            }
+            let n = (n as usize).min(want);
+            out.extend_from_slice(&s.0[DATA_AT as usize..DATA_AT as usize + n]);
+            if n < want {
+                break;
+            }
         }
-        let n = (n as usize).min(len);
-        Some(Ok(s.0[DATA_AT as usize..DATA_AT as usize + n].to_vec()))
+        Ok(out)
     }
 
     /// `Write` to a device file; `None` if `addr` is not one.
@@ -648,96 +736,71 @@ impl DosState {
     pub(crate) fn dev_delete(&self, name: &str) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
         let mut s = Scratch::new(0);
-        let bptr = match s.put_name(rest.as_bytes()) {
-            Ok(b) => b,
-            Err(code) => return Some(Err(code)),
-        };
-        let (res1, res2) = self.dev_call(
-            vol,
-            action::DELETE_OBJECT,
-            [base, bptr, 0, 0, 0, 0, 0],
-            &mut s,
-        );
-        Some(if res1 == DOSTRUE {
-            Ok(())
-        } else {
-            Err(res2 as i32)
-        })
+        Some(s.put_name(rest.as_bytes()).and_then(|bptr| {
+            done(self.dev_call(
+                vol,
+                action::DELETE_OBJECT,
+                [base, bptr, 0, 0, 0, 0, 0],
+                &mut s,
+            ))
+        }))
     }
 
     /// `Rename(old, new)`; `None` if neither name is on a device volume. A
     /// rename from one volume to another is `ERROR_RENAME_ACROSS_DEVICES`.
     pub(crate) fn dev_rename(&self, old: &str, new: &str) -> Option<Result<(), i32>> {
         const ERROR_RENAME_ACROSS_DEVICES: i32 = 215;
-        let from = self.dev_target(old);
-        let to = self.dev_target(new);
-        let (Some((vol, base, rest)), Some((vol2, base2, rest2))) = (from, to) else {
-            // One end on a device volume and the other not.
-            return (self.dev_target(old).is_some() || self.dev_target(new).is_some())
-                .then_some(Err(ERROR_RENAME_ACROSS_DEVICES));
+        let (vol, base, rest, base2, rest2) = match (self.dev_target(old), self.dev_target(new)) {
+            (None, None) => return None,
+            (Some((vol, base, rest)), Some((vol2, base2, rest2))) if vol == vol2 => {
+                (vol, base, rest, base2, rest2)
+            }
+            // Two device volumes, or one end on one and the other not.
+            _ => return Some(Err(ERROR_RENAME_ACROSS_DEVICES)),
         };
-        if vol != vol2 {
-            return Some(Err(ERROR_RENAME_ACROSS_DEVICES));
-        }
         let mut s = Scratch::new(0);
-        let (from_name, to_name) =
-            match (s.put_name(rest.as_bytes()), s.put_name2(rest2.as_bytes())) {
-                (Ok(a), Ok(b)) => (a, b),
-                (Err(code), _) | (_, Err(code)) => return Some(Err(code)),
-            };
-        let (res1, res2) = self.dev_call(
-            vol,
-            action::RENAME_OBJECT,
-            [base, from_name, base2, to_name, 0, 0, 0],
-            &mut s,
-        );
-        Some(if res1 == DOSTRUE {
-            Ok(())
-        } else {
-            Err(res2 as i32)
-        })
+        let names = s
+            .put_name(rest.as_bytes())
+            .and_then(|a| Ok((a, s.put_name2(rest2.as_bytes())?)));
+        Some(names.and_then(|(from_name, to_name)| {
+            done(self.dev_call(
+                vol,
+                action::RENAME_OBJECT,
+                [base, from_name, base2, to_name, 0, 0, 0],
+                &mut s,
+            ))
+        }))
     }
 
     /// `SetProtection(name, mask)`; `None` if `name` is not on a device volume.
     pub(crate) fn dev_set_protection(&self, name: &str, mask: u32) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
         let mut s = Scratch::new(0);
-        let bptr = match s.put_name(rest.as_bytes()) {
-            Ok(b) => b,
-            Err(code) => return Some(Err(code)),
-        };
-        let (res1, res2) = self.dev_call(
-            vol,
-            action::SET_PROTECT,
-            [0, base, bptr, mask, 0, 0, 0],
-            &mut s,
-        );
-        Some(if res1 == DOSTRUE {
-            Ok(())
-        } else {
-            Err(res2 as i32)
-        })
+        Some(s.put_name(rest.as_bytes()).and_then(|bptr| {
+            done(self.dev_call(
+                vol,
+                action::SET_PROTECT,
+                [0, base, bptr, mask, 0, 0, 0],
+                &mut s,
+            ))
+        }))
     }
 
     /// `SetComment(name, comment)`; `None` if `name` is not on a device volume.
     pub(crate) fn dev_set_comment(&self, name: &str, comment: &[u8]) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
         let mut s = Scratch::new(0);
-        let (name_bptr, comment_bptr) = match (s.put_name(rest.as_bytes()), s.put_name2(comment)) {
-            (Ok(a), Ok(b)) => (a, b),
-            (Err(code), _) | (_, Err(code)) => return Some(Err(code)),
-        };
-        let (res1, res2) = self.dev_call(
-            vol,
-            action::SET_COMMENT,
-            [0, base, name_bptr, comment_bptr, 0, 0, 0],
-            &mut s,
-        );
-        Some(if res1 == DOSTRUE {
-            Ok(())
-        } else {
-            Err(res2 as i32)
-        })
+        let names = s
+            .put_name(rest.as_bytes())
+            .and_then(|a| Ok((a, s.put_name2(comment)?)));
+        Some(names.and_then(|(name_bptr, comment_bptr)| {
+            done(self.dev_call(
+                vol,
+                action::SET_COMMENT,
+                [0, base, name_bptr, comment_bptr, 0, 0, 0],
+                &mut s,
+            ))
+        }))
     }
 
     /// `SetFileDate(name, date)`, with the `struct DateStamp` at `date_ptr`;
@@ -757,17 +820,12 @@ impl DosState {
         for i in 0..12 {
             s.0[DATE_AT as usize + i as usize] = mem.read_u8(date_ptr.wrapping_add(i));
         }
-        let (res1, res2) = self.dev_call(
+        Some(done(self.dev_call(
             vol,
             action::SET_DATE,
             [0, base, bptr, DATE_AT, 0, 0, 0],
             &mut s,
-        );
-        Some(if res1 == DOSTRUE {
-            Ok(())
-        } else {
-            Err(res2 as i32)
-        })
+        )))
     }
 
     /// The whole of the file `name` names, for `LoadSeg`; `None` if `name` is
@@ -785,25 +843,10 @@ impl DosState {
             return Some(Err(res2 as i32));
         }
         let handle = res2;
-        let mut out = Vec::new();
-        let result = loop {
-            let mut chunk = Scratch::new(1 << 20);
-            let (n, res2) = self.dev_call(
-                vol,
-                action::READ,
-                [handle, DATA_AT, 1 << 20, 0, 0, 0, 0],
-                &mut chunk,
-            );
-            if n == crate::ffsvol::READ_WRITE_ERROR {
-                break Err(res2 as i32);
-            }
-            if n == 0 {
-                break Ok(());
-            }
-            out.extend_from_slice(&chunk.0[DATA_AT as usize..DATA_AT as usize + n as usize]);
-        };
+        // As much as there is: the read stops at the end of the file.
+        let result = self.dev_read_handle(vol, handle, usize::MAX);
         self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
-        Some(result.map(|()| out))
+        Some(result)
     }
 
     /// `Info` for the device volume `lock_addr` is on; `None` if it is not
@@ -851,9 +894,8 @@ impl DosState {
 mod tests {
     use super::*;
     use crate::diskimage::MemBlockDevice;
-    use crate::doslock::EXCLUSIVE_LOCK;
     use crate::ffsvol::tests::build_test_volume;
-    use crate::guestmem::{GuestHeap, bptr_from_addr};
+    use crate::guestmem::GuestHeap;
     use crate::memory::FlatMemory;
 
     fn mounted(writable: bool) -> (DosState, GuestHeap, FlatMemory, SharedVolume) {
@@ -1257,8 +1299,155 @@ mod tests {
         assert!(dos.mount_device_volume("dh0", vol).is_err());
     }
 
-    #[allow(dead_code)]
-    fn unused() -> (i32, u32) {
-        (EXCLUSIVE_LOCK, bptr_from_addr(0))
+    #[test]
+    fn mounting_under_the_name_of_a_host_volume_is_an_error() {
+        let (mut dos, _, _, vol) = mounted(false);
+        let refused = dos.mount_device_volume("sys", vol).unwrap_err();
+        assert!(refused.contains("already a volume or assign"), "{refused}");
+    }
+
+    #[test]
+    fn a_read_longer_than_one_packet_moves_returns_the_whole_request() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let data: Vec<u8> = (0..MAX_TRANSFER * 2 + 100).map(|i| i as u8).collect();
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:long.dat", MODE_NEWFILE)
+                .unwrap(),
+        );
+        assert_eq!(dos.write(fh, &data).unwrap(), data.len());
+        assert!(dos.close(&mut heap, fh));
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:long.dat", MODE_OLDFILE)
+                .unwrap(),
+        );
+        // Short of the end of the file, a Read returns all it was asked for.
+        let most = dos.read(fh, data.len() - 50).unwrap();
+        assert_eq!(most, data[..data.len() - 50]);
+        // Only the end of the file makes it short.
+        assert_eq!(
+            dos.read(fh, MAX_TRANSFER * 3).unwrap(),
+            data[data.len() - 50..]
+        );
+        assert!(dos.read(fh, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_whose_handle_the_volume_dropped_fails_instead_of_reading_as_empty() {
+        let (mut dos, mut heap, mut mem, vol) = mounted(true);
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:readme.txt", MODE_OLDFILE)
+                .unwrap(),
+        );
+        // INHIBIT and back, as a format through the shared volume does.
+        let mut s = Scratch::new(0);
+        vol.borrow_mut()
+            .execute(action::INHIBIT, [1, 0, 0, 0, 0, 0, 0], &mut s);
+        vol.borrow_mut().execute(action::INHIBIT, [0; 7], &mut s);
+        assert_eq!(
+            dos.read(fh, 10),
+            Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND)
+        );
+        assert_eq!(
+            dos.write(fh, b"x"),
+            Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn a_read_only_volume_opens_an_existing_file_readwrite_and_fails_the_write() {
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:readme.txt", MODE_READWRITE)
+                .expect("an existing file opens, as on a write-protected floppy"),
+        );
+        assert_eq!(dos.read(fh, 5).unwrap(), b"hello");
+        assert_eq!(dos.write(fh, b"x"), Err(214));
+        assert_eq!(
+            dos.open(&mut heap, &mut mem, "DH0:absent.txt", MODE_READWRITE),
+            Err(214)
+        );
+    }
+
+    #[test]
+    fn a_name_on_a_device_volume_is_never_resolved_as_a_host_path() {
+        use crate::vfs::{ResolveMode, VfsError};
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        let resolve = |dos: &DosState, name: &str| {
+            dos.vfs
+                .as_ref()
+                .unwrap()
+                .resolve(name, ResolveMode::ParentMustExist)
+        };
+        // By volume name, wherever the process is.
+        let refused = resolve(&dos, "dh0:readme.txt").unwrap_err();
+        assert!(matches!(refused, VfsError::DeviceVolume { .. }));
+        assert_eq!(
+            crate::dosfile::map_vfs_error(&refused),
+            crate::dosfile::ERROR_ACTION_NOT_KNOWN
+        );
+        assert!(resolve(&dos, "anything").is_ok(), "the cwd is a host one");
+
+        // And by a relative name or a bare colon, once the current
+        // directory is on the volume: the host directory the process left
+        // is not where those are.
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+            .unwrap();
+        dos.current_dir(addr_from_bptr(sub)).unwrap();
+        for name in ["anything", "", ":anything", "#?"] {
+            assert!(
+                matches!(resolve(&dos, name), Err(VfsError::DeviceVolume { .. })),
+                "{name:?}"
+            );
+        }
+        assert!(
+            resolve(&dos, "SYS:anything").is_ok(),
+            "a host volume by name"
+        );
+
+        dos.current_dir(0).unwrap();
+        assert!(
+            resolve(&dos, "anything").is_ok(),
+            "back on a host directory"
+        );
+    }
+
+    #[test]
+    fn a_device_lock_has_a_host_path_nothing_on_the_host_can_be_found_by() {
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        let root = dos.lock(&mut heap, &mut mem, "DH0:", SHARED_LOCK).unwrap();
+        let host_path = dos.locks[&addr_from_bptr(root)].host_path.clone();
+        assert!(std::fs::metadata(&host_path).is_err());
+        // Nor by a name joined to it, which from an empty path would be a
+        // file in the host process's own directory.
+        assert!(std::fs::metadata(host_path.join(".")).is_err());
+        assert!(std::fs::read_dir(host_path.join(".")).is_err());
+    }
+
+    #[test]
+    fn system_is_told_the_device_directory_the_caller_is_in_when_it_calls() {
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        let program = std::env::temp_dir().join(format!("volamos-devcwd-{}", std::process::id()));
+        std::fs::write(&program, b"").unwrap();
+        let command = format!("SYS:{}", program.file_name().unwrap().to_str().unwrap());
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let record = seen.clone();
+        dos.system_runner = Some(Box::new(move |req| {
+            record.borrow_mut().push(req.device_cwd);
+            0
+        }));
+
+        assert_eq!(dos.system(&command, true), 0);
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+            .unwrap();
+        dos.current_dir(addr_from_bptr(sub)).unwrap();
+        assert_eq!(dos.system(&command, true), 0);
+        std::fs::remove_file(&program).unwrap();
+
+        let seen = seen.borrow();
+        assert_eq!(seen[0], None, "the caller was on a host directory");
+        assert_eq!(seen[1], dos.dev_cwd());
+        assert!(seen[1].is_some());
     }
 }

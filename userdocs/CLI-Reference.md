@@ -202,10 +202,13 @@ volamos -D disk.hdf,rw some-disk-tool 0
   `NAME:`, so the guest can `Lock`, `Open`, `Examine` and `LoadSeg` its files
   without going through the device. A disk with a Rigid Disk Block mounts its
   first filesystem partition, or the one `,part=NAME` names (by its drive name,
-  `DH0` and so on); one without, an ADF or a bare HDF, mounts whole. It is
-  read-only unless the image is `,rw`, and a disk that can't be mounted (no
-  filesystem, or one that is damaged) is an error, exit `98`, that names the
-  file. See [Disk-image volumes](Volumes-and-Assigns.md#disk-image-volumes).
+  `DH0` and so on, in either case); one without, an ADF or a bare HDF, mounts
+  whole. It is read-only unless the image is `,rw`, and a disk that can't be
+  mounted (no filesystem, or one that is damaged) is an error, exit `98`, that
+  names the file. `NAME` can't be one a volume or assign already has (`SYS`,
+  `C`, a `-V` or `-a` name), and `,mount=` can't be combined with
+  `,removable`: a mounted volume doesn't follow the unit's media changes.
+  See [Disk-image volumes](Volumes-and-Assigns.md#disk-image-volumes).
 - The `.volamos` key is `DISK`, with the same value; a relative path is
   taken from the config file's directory.
 

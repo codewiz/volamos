@@ -351,9 +351,12 @@ struct OpenFile {
     /// `Volume::file_chain`.
     header_lba: u64,
     position: u64,
-    /// Whether this handle may write (`FINDOUTPUT`/`FINDUPDATE` on a
-    /// writable volume). `FINDINPUT` handles are always `false`.
-    write: bool,
+    /// The file's block chain, once a `Read` or `Seek` has walked it, so
+    /// that reading a file in small pieces does not walk every extension
+    /// block again for each one. Dropped from every handle on the file
+    /// when a `Write` or `SetFileSize` changes it
+    /// ([`FfsVolume::forget_chains`]).
+    chain: Option<FileChain>,
 }
 
 // ---------------------------------------------------------------------------
@@ -495,16 +498,15 @@ impl<'a> AnyVolume<'a> {
 }
 
 impl FfsVolume {
-    /// Mounts a volume of the disk `dev`.
+    /// Mounts one volume of the disk `dev`. `writable` is a request: a disk
+    /// that is itself write-protected is mounted read-only whatever it says.
     ///
     /// `partition_name` selects a drive by `pb_DriveName` when the image
-    /// has more than one filesystem partition; `None` takes the first
-    /// one `amiga-ffs` recognises (`DOS\0`-`DOS\7`) in on-disk chain
-    /// order. An image with no `RDSK` block at all
-    /// ([`RdbError::NoRdsk`]) is mounted as a bare volume from block 0 --
-    /// see this module's doc comment.
-    /// Mounts one volume of `dev`. `writable` is a request: a disk that is
-    /// itself write-protected is mounted read-only whatever it says.
+    /// has more than one filesystem partition, without regard to case, as
+    /// AmigaDOS matches device names; `None` takes the first one
+    /// `amiga-ffs` recognises (`DOS\0`-`DOS\7`) in on-disk chain order. An
+    /// image with no `RDSK` block at all ([`RdbError::NoRdsk`]) is mounted
+    /// as a bare volume from block 0 -- see this module's doc comment.
     pub fn open(
         dev: SharedBlockDevice,
         writable: bool,
@@ -524,7 +526,7 @@ impl FfsVolume {
                     Some(name) => rdb
                         .partitions
                         .iter()
-                        .find(|p| p.name == name)
+                        .find(|p| p.name.eq_ignore_ascii_case(name))
                         .ok_or_else(|| OpenError::PartitionNotFound(name.to_string()))?,
                     None => rdb
                         .partitions
@@ -775,19 +777,30 @@ impl FfsVolume {
 
     /// Blocks an entry occupies, for `fib_NumBlocks`: the header alone
     /// for a directory or the root (this crate does not track a
-    /// directory's own data-block usage beyond that), or the file's full
-    /// chain -- data blocks, extension blocks and the header -- for a
-    /// file. `0` if the chain will not even read (a damaged file):
-    /// `fib_NumBlocks` is advisory and this is not the place to fail the
-    /// whole `EXAMINE`.
-    fn count_blocks(&mut self, lba: u64, is_dir: bool) -> u32 {
+    /// directory's own data-block usage beyond that), or a file's data
+    /// blocks, extension blocks and header.
+    ///
+    /// A file's count is worked out from its length, not by walking its
+    /// chain, which for a directory listing would read every extension
+    /// block of every file in it. The layout fixes it: a data block holds a
+    /// whole block of the file under FFS and 24 bytes less under OFS (the
+    /// OFS data-block header), the file header holds as many data-block
+    /// pointers as a directory has hash slots (72 at 512 bytes), and each
+    /// extension block holds that many more.
+    fn count_blocks(&mut self, byte_size: u32, is_dir: bool) -> u32 {
         if is_dir {
             return 1;
         }
-        match self.volume().file_chain(lba) {
-            Ok(chain) => (chain.blocks.len() + chain.extensions.len() + 1) as u32,
-            Err(_) => 0,
-        }
+        let vol = self.volume();
+        let block_size = vol.block_size();
+        let per_block = if vol.variant().is_ffs() {
+            block_size
+        } else {
+            block_size - 24
+        } as u32;
+        let data = byte_size.div_ceil(per_block);
+        let extensions = data.saturating_sub(1) / amiga_ffs::hash_table_size(block_size);
+        data + extensions + 1
     }
 }
 
@@ -939,8 +952,7 @@ fn write_bstr_field(field: &mut [u8], bytes: &[u8]) {
     field[1..1 + n].copy_from_slice(&bytes[..n]);
 }
 
-/// Fill a `FileInfoBlock` at the offsets `docs/pktport-protocol.md`'s
-/// task brief gives (NDK `dos/dos.h`): `fib_DiskKey`(0),
+/// Fill a `FileInfoBlock` at its NDK `dos/dos.h` offsets: `fib_DiskKey`(0),
 /// `fib_DirEntryType`(4), `fib_FileName` BCPL(8, 108 bytes),
 /// `fib_Protection`(116), `fib_EntryType`(120), `fib_Size`(124),
 /// `fib_NumBlocks`(128), `fib_Date`(132, 3 longs), `fib_Comment`
@@ -977,7 +989,7 @@ fn fill_fib(
     fib[226..228].copy_from_slice(&(owner as u16).to_be_bytes());
 }
 
-/// Fill an `InfoData` at the task brief's offsets: `id_NumSoftErrors`(0),
+/// Fill an `InfoData` at its NDK `dos/dos.h` offsets: `id_NumSoftErrors`(0),
 /// `id_UnitNumber`(4), `id_DiskState`(8), `id_NumBlocks`(12),
 /// `id_NumBlocksUsed`(16), `id_BytesPerBlock`(20), `id_DiskType`(24),
 /// `id_VolumeNode`(28), `id_InUse`(32). `id_UnitNumber` and
@@ -1178,7 +1190,7 @@ impl FfsVolume {
         } else {
             self.dir_snapshots.remove(&args[0]);
         }
-        let num_blocks = self.count_blocks(lba, is_dir);
+        let num_blocks = self.count_blocks(size, is_dir);
         let fib_addr = args[1].wrapping_mul(4);
         if !mem.is_mapped(fib_addr, FIB_SIZE) {
             return (DOSFALSE, err::BAD_NUMBER);
@@ -1225,7 +1237,6 @@ impl FfsVolume {
             return (DOSFALSE, err::NO_MORE_ENTRIES);
         };
         let entry = &entry;
-        let lba = entry.lba;
         let is_dir = entry.kind.is_directory();
         let comment = match self.volume().comment(entry) {
             Ok(c) => c,
@@ -1239,7 +1250,7 @@ impl FfsVolume {
             entry.date,
             entry.owner,
         );
-        let num_blocks = self.count_blocks(lba, is_dir);
+        let num_blocks = self.count_blocks(size, is_dir);
         if !mem.is_mapped(fib_addr, FIB_SIZE) {
             return (DOSFALSE, err::BAD_NUMBER);
         }
@@ -1304,6 +1315,35 @@ impl FfsVolume {
             .map_err(|code| (DOSFALSE, code))
     }
 
+    /// Registers an open file on the header block `header_lba` and answers
+    /// the `FIND*` packet that asked for it.
+    fn open_file(&mut self, parent_lba: u64, name: Vec<u8>, header_lba: u64) -> (u32, u32) {
+        let h = self.alloc_handle(Handle::File(OpenFile {
+            parent_lba,
+            name,
+            header_lba,
+            position: 0,
+            chain: None,
+        }));
+        (DOSTRUE, h)
+    }
+
+    /// Creates the empty file `leaf` in `parent_lba` and opens it; a
+    /// read-only volume refuses with `ERROR_DISK_WRITE_PROTECTED`.
+    fn create_and_open(&mut self, parent_lba: u64, leaf: Vec<u8>) -> (u32, u32) {
+        let Some(mutator) = self.mutator_mut() else {
+            return (DOSFALSE, err::WRITE_PROTECTED);
+        };
+        match mutator.create_file(parent_lba, &leaf, &Metadata::new(), &[]) {
+            Ok(lba) => self.open_file(parent_lba, leaf, lba),
+            Err(e) => (DOSFALSE, map_mutate_error(&e)),
+        }
+    }
+
+    /// `ACTION_FINDINPUT`. MODE_OLDFILE is *not* read-only: AmigaDOS
+    /// permits writing through a FINDINPUT handle (DiskSpeed 4.2's own
+    /// Write test does exactly this -- Open(..., MODE_OLDFILE), Seek(0),
+    /// Write). A read-only volume still refuses the `Write` itself.
     fn find_input(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
         let (parent_lba, leaf) = match self.open_for_find(args, mem) {
             Ok(p) => p,
@@ -1311,20 +1351,7 @@ impl FfsVolume {
         };
         match self.volume().lookup(parent_lba, &leaf) {
             Ok(Some(entry)) if entry.kind == EntryKind::File => {
-                let h = self.alloc_handle(Handle::File(OpenFile {
-                    parent_lba,
-                    name: leaf,
-                    header_lba: entry.lba,
-                    position: 0,
-                    // MODE_OLDFILE is *not* read-only: AmigaDOS permits
-                    // writing through a FINDINPUT handle (DiskSpeed 4.2's
-                    // own Write test does exactly this -- Open(...,
-                    // MODE_OLDFILE), Seek(0), Write). Volume-level
-                    // read-only still refuses in write_action via the
-                    // mutator gate.
-                    write: self.writable,
-                }));
-                (DOSTRUE, h)
+                self.open_file(parent_lba, leaf, entry.lba)
             }
             Ok(Some(_)) => (DOSFALSE, err::OBJECT_WRONG_TYPE),
             Ok(None) => (DOSFALSE, err::OBJECT_NOT_FOUND),
@@ -1355,42 +1382,24 @@ impl FfsVolume {
             Some(entry) => {
                 let mutator = self.mutator_mut().expect("writable checked above");
                 match mutator.truncate(parent_lba, &leaf, 0) {
-                    Ok(()) => {
-                        let h = self.alloc_handle(Handle::File(OpenFile {
-                            parent_lba,
-                            name: leaf,
-                            header_lba: entry.lba,
-                            position: 0,
-                            write: true,
-                        }));
-                        (DOSTRUE, h)
-                    }
+                    Ok(()) => self.open_file(parent_lba, leaf, entry.lba),
                     Err(e) => (DOSFALSE, map_mutate_error(&e)),
                 }
             }
-            None => {
-                let mutator = self.mutator_mut().expect("writable checked above");
-                match mutator.create_file(parent_lba, &leaf, &Metadata::new(), &[]) {
-                    Ok(lba) => {
-                        let h = self.alloc_handle(Handle::File(OpenFile {
-                            parent_lba,
-                            name: leaf,
-                            header_lba: lba,
-                            position: 0,
-                            write: true,
-                        }));
-                        (DOSTRUE, h)
-                    }
-                    Err(e) => (DOSFALSE, map_mutate_error(&e)),
-                }
-            }
+            None => self.create_and_open(parent_lba, leaf),
         }
     }
 
+    /// `ACTION_FINDUPDATE` (`MODE_READWRITE`): opens the file, creating it
+    /// if it is not there.
+    ///
+    /// On a read-only volume this is what Kickstart 3.1's FFS does on a
+    /// write-protected floppy (checked under Copperline for the host-volume
+    /// path, see `dosfile::open_host_file_for_mode`): a file that exists
+    /// opens, and a later `Write` fails with `ERROR_DISK_WRITE_PROTECTED`;
+    /// one that does not is refused with that error, since it would have
+    /// to be created.
     fn find_update(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
-        if !self.writable {
-            return (DOSFALSE, err::WRITE_PROTECTED);
-        }
         let (parent_lba, leaf) = match self.open_for_find(args, mem) {
             Ok(p) => p,
             Err(res) => return res,
@@ -1401,35 +1410,12 @@ impl FfsVolume {
         };
         match existing {
             Some(entry) if entry.kind != EntryKind::File => (DOSFALSE, err::OBJECT_WRONG_TYPE),
+            Some(entry) if !self.writable => self.open_file(parent_lba, leaf, entry.lba),
             Some(entry) if entry.protection & amiga_ffs::meta::FIBF_WRITE != 0 => {
                 (DOSFALSE, err::WRITE_PROTECTED_FILE)
             }
-            Some(entry) => {
-                let h = self.alloc_handle(Handle::File(OpenFile {
-                    parent_lba,
-                    name: leaf,
-                    header_lba: entry.lba,
-                    position: 0,
-                    write: true,
-                }));
-                (DOSTRUE, h)
-            }
-            None => {
-                let mutator = self.mutator_mut().expect("writable checked above");
-                match mutator.create_file(parent_lba, &leaf, &Metadata::new(), &[]) {
-                    Ok(lba) => {
-                        let h = self.alloc_handle(Handle::File(OpenFile {
-                            parent_lba,
-                            name: leaf,
-                            header_lba: lba,
-                            position: 0,
-                            write: true,
-                        }));
-                        (DOSTRUE, h)
-                    }
-                    Err(e) => (DOSFALSE, map_mutate_error(&e)),
-                }
-            }
+            Some(entry) => self.open_file(parent_lba, leaf, entry.lba),
+            None => self.create_and_open(parent_lba, leaf),
         }
     }
 
@@ -1443,23 +1429,60 @@ impl FfsVolume {
         }
     }
 
-    fn read_action(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
-        let (header_lba, pos) = match self.handles.get(&args[0]) {
-            Some(Handle::File(f)) => (f.header_lba, f.position),
-            _ => return (DOSFALSE, err::OBJECT_NOT_FOUND),
+    /// Takes the block chain of the file open as `handle` out of the
+    /// handle's cache, walking the file's header and extension blocks if it
+    /// is not there. The caller gives it back with [`Self::keep_chain`]
+    /// when it has not changed the file. `Err` is the `RES2` code.
+    fn take_chain(&mut self, handle: u32) -> Result<FileChain, u32> {
+        let Some(Handle::File(f)) = self.handles.get_mut(&handle) else {
+            return Err(err::OBJECT_NOT_FOUND);
         };
-        let chain = match self.volume().file_chain(header_lba) {
-            Ok(c) => c,
-            Err(e) => return (READ_WRITE_ERROR, map_read_error(&e)),
+        if let Some(chain) = f.chain.take() {
+            return Ok(chain);
+        }
+        let header_lba = f.header_lba;
+        self.volume()
+            .file_chain(header_lba)
+            .map_err(|e| map_read_error(&e))
+    }
+
+    fn keep_chain(&mut self, handle: u32, chain: FileChain) {
+        if let Some(Handle::File(f)) = self.handles.get_mut(&handle) {
+            f.chain = Some(chain);
+        }
+    }
+
+    /// Drops the cached chain of every handle open on the file at
+    /// `header_lba`: it is about to change length.
+    fn forget_chains(&mut self, header_lba: u64) {
+        for h in self.handles.values_mut() {
+            if let Handle::File(f) = h
+                && f.header_lba == header_lba
+            {
+                f.chain = None;
+            }
+        }
+    }
+
+    fn read_action(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
+        let pos = match self.handles.get(&args[0]) {
+            Some(Handle::File(f)) => f.position,
+            // Not `DOSFALSE`, which as a count is a clean end of file.
+            _ => return (READ_WRITE_ERROR, err::OBJECT_NOT_FOUND),
         };
         if !mem.is_mapped(args[1], args[2]) {
             return (READ_WRITE_ERROR, err::BAD_NUMBER);
         }
+        let chain = match self.take_chain(args[0]) {
+            Ok(c) => c,
+            Err(code) => return (READ_WRITE_ERROR, code),
+        };
         let mut out = vec![0u8; args[2] as usize];
         let n = match self.volume().read_range(&chain, pos, &mut out) {
             Ok(n) => n,
             Err(e) => return (READ_WRITE_ERROR, map_read_error(&e)),
         };
+        self.keep_chain(args[0], chain);
         mem.write_bytes(args[1], &out[..n]);
         if let Some(Handle::File(f)) = self.handles.get_mut(&args[0]) {
             f.position += n as u64;
@@ -1468,21 +1491,20 @@ impl FfsVolume {
     }
 
     fn write_action(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
-        let (parent_lba, name, pos, can_write) = match self.handles.get(&args[0]) {
-            Some(Handle::File(f)) => (f.parent_lba, f.name.clone(), f.position, f.write),
-            _ => return (DOSFALSE, err::OBJECT_NOT_FOUND),
+        let (parent_lba, name, header_lba, pos) = match self.handles.get(&args[0]) {
+            Some(Handle::File(f)) => (f.parent_lba, f.name.clone(), f.header_lba, f.position),
+            // Not `DOSFALSE`, which as a count is "nothing written".
+            _ => return (READ_WRITE_ERROR, err::OBJECT_NOT_FOUND),
         };
-        if !can_write {
-            return (READ_WRITE_ERROR, err::WRITE_PROTECTED_FILE);
+        if !self.writable {
+            return (READ_WRITE_ERROR, err::WRITE_PROTECTED);
         }
         let data = match mem.read_bytes(args[1], args[2]) {
             Some(b) => b,
             None => return (READ_WRITE_ERROR, err::BAD_NUMBER),
         };
-        let mutator = match self.mutator_mut() {
-            Some(m) => m,
-            None => return (READ_WRITE_ERROR, err::WRITE_PROTECTED),
-        };
+        self.forget_chains(header_lba);
+        let mutator = self.mutator_mut().expect("writable checked above");
         match mutator.write_file(parent_lba, &name, pos, &data) {
             Ok(_) => {
                 let written = data.len() as u64;
@@ -1496,13 +1518,17 @@ impl FfsVolume {
     }
 
     fn seek_action(&mut self, args: [u32; 7]) -> (u32, u32) {
-        let (header_lba, old_pos) = match self.handles.get(&args[0]) {
-            Some(Handle::File(f)) => (f.header_lba, f.position),
+        let old_pos = match self.handles.get(&args[0]) {
+            Some(Handle::File(f)) => f.position,
             _ => return (READ_WRITE_ERROR, err::OBJECT_NOT_FOUND),
         };
-        let size = match self.volume().file_chain(header_lba) {
-            Ok(c) => c.byte_size as i64,
-            Err(e) => return (READ_WRITE_ERROR, map_read_error(&e)),
+        let size = match self.take_chain(args[0]) {
+            Ok(chain) => {
+                let size = chain.byte_size as i64;
+                self.keep_chain(args[0], chain);
+                size
+            }
+            Err(code) => return (READ_WRITE_ERROR, code),
         };
         let offset = args[1] as i32 as i64;
         let mode = args[2] as i32;
@@ -1512,11 +1538,6 @@ impl FfsVolume {
             1 => size,           // OFFSET_END
             _ => return (READ_WRITE_ERROR, err::BAD_NUMBER),
         };
-        // Clamped to [0, size] rather than refused: real AmigaDOS Seek
-        // refuses a position past the end, but this protocol version's
-        // required-error table (§6) has no seek-specific code to answer
-        // that refusal with, and clamping is safe (it can never place the
-        // cursor somewhere a subsequent Read/Write would misbehave).
         let new_pos = base + offset;
         // A position outside the file is an error, as in dos.library's Seek.
         if !(0..=size).contains(&new_pos) {
@@ -1530,22 +1551,16 @@ impl FfsVolume {
     }
 
     fn set_file_size(&mut self, args: [u32; 7]) -> (u32, u32) {
-        let (parent_lba, name, header_lba, pos, can_write) = match self.handles.get(&args[0]) {
-            Some(Handle::File(f)) => (
-                f.parent_lba,
-                f.name.clone(),
-                f.header_lba,
-                f.position,
-                f.write,
-            ),
+        let (parent_lba, name, header_lba, pos) = match self.handles.get(&args[0]) {
+            Some(Handle::File(f)) => (f.parent_lba, f.name.clone(), f.header_lba, f.position),
             _ => return (READ_WRITE_ERROR, err::OBJECT_NOT_FOUND),
         };
-        if !self.writable || !can_write {
-            return (READ_WRITE_ERROR, err::WRITE_PROTECTED_FILE);
+        if !self.writable {
+            return (READ_WRITE_ERROR, err::WRITE_PROTECTED);
         }
-        let size = match self.volume().file_chain(header_lba) {
-            Ok(c) => c.byte_size as i64,
-            Err(e) => return (READ_WRITE_ERROR, map_read_error(&e)),
+        let size = match self.take_chain(args[0]) {
+            Ok(chain) => chain.byte_size as i64,
+            Err(code) => return (READ_WRITE_ERROR, code),
         };
         let offset = args[1] as i32 as i64;
         let mode = args[2] as i32;
@@ -1556,10 +1571,8 @@ impl FfsVolume {
             _ => return (READ_WRITE_ERROR, err::BAD_NUMBER),
         };
         let new_size = (base + offset).max(0) as u64;
-        let mutator = match self.mutator_mut() {
-            Some(m) => m,
-            None => return (READ_WRITE_ERROR, err::WRITE_PROTECTED),
-        };
+        self.forget_chains(header_lba);
+        let mutator = self.mutator_mut().expect("writable checked above");
         match mutator.truncate(parent_lba, &name, new_size) {
             Ok(()) => {
                 // The cursor does not stay beyond the new end.
@@ -1833,8 +1846,7 @@ impl FfsVolume {
     /// refuse a low-level format on a mounted, un-inhibited volume.
     ///
     /// Only QUICK format is meaningful here: there is no block device
-    /// under this handler for a full low-level pass to write to (see
-    /// docs/pktport-protocol.md §5's ACTION_INHIBIT/FORMAT section) --
+    /// under this handler for a full low-level pass to write to --
     /// `amiga-ffs::format` *is* the QUICK-format operation, laying down
     /// a fresh empty filesystem without touching anything below the
     /// filesystem layer, which is exactly right since there is nothing
@@ -2658,7 +2670,7 @@ pub(crate) mod tests {
         assert_eq!(GuestMemory::read_bytes(&mem, u32::MAX, 2), None);
     }
 
-    // -- ACTION_INHIBIT / ACTION_FORMAT (docs/pktport-protocol.md §5) --
+    // -- ACTION_INHIBIT / ACTION_FORMAT --
 
     #[test]
     fn inhibit_format_uninhibit_cycle_yields_empty_named_volume() {
@@ -2773,6 +2785,186 @@ pub(crate) mod tests {
         assert_eq!(
             vol.execute(action::INHIBIT, args1(0), &mut mem),
             (DOSTRUE, 0)
+        );
+    }
+
+    // -- review fixes (issue #461) --
+
+    impl amiga_rdb::BlockSink for MemMedium {
+        type Error = std::convert::Infallible;
+        fn block_size(&self) -> usize {
+            self.block_size
+        }
+        fn write_block(&mut self, lba: u64, buf: &[u8]) -> Result<(), Self::Error> {
+            amiga_ffs::BlockSink::write_block(self, lba, buf)
+        }
+        fn block_count(&self) -> Option<u64> {
+            amiga_ffs::BlockSink::block_count(self)
+        }
+    }
+
+    #[test]
+    fn a_partition_is_named_without_regard_to_case() {
+        const DISK_BLOCKS: u64 = 16384;
+        let mut medium = MemMedium::new(DISK_BLOCKS, BLOCK_SIZE);
+        amiga_rdb::RdbBuilder::for_size(DISK_BLOCKS * BLOCK_SIZE as u64, BLOCK_SIZE)
+            .unwrap()
+            .partition(
+                amiga_rdb::PartitionSpec::by_size(1 << 20)
+                    .named("DH1")
+                    .dos_type(Variant::Ffs.dostype()),
+            )
+            .build(&mut medium)
+            .unwrap();
+        let open = |name: &str| {
+            let disk = MemBlockDevice::from_bytes(medium.data.clone(), false);
+            FfsVolume::open(Rc::new(RefCell::new(disk)), false, Some(name)).err()
+        };
+        // The partition holds no filesystem, so finding it is failing to
+        // read one, not failing to find the partition.
+        for name in ["DH1", "dh1", "Dh1"] {
+            assert!(
+                matches!(open(name), Some(OpenError::Ffs(_))),
+                "{name} names the partition"
+            );
+        }
+        assert!(matches!(open("DH2"), Some(OpenError::PartitionNotFound(_))));
+    }
+
+    /// `fib_NumBlocks` of `name` in the root, as `EXAMINE_OBJECT` gives it.
+    fn examined_num_blocks(vol: &mut FfsVolume, mem: &mut FakeMem, name: &[u8]) -> u32 {
+        let (lock, res2) = locate(vol, mem, 0, name);
+        assert_eq!(res2, 0);
+        let (res1, _) = vol.execute(action::EXAMINE_OBJECT, args2(lock, 0x4000 / 4), mem);
+        assert_eq!(res1, DOSTRUE);
+        u32::from_be_bytes(mem.0[0x4000 + 128..0x4000 + 132].try_into().unwrap())
+    }
+
+    #[test]
+    fn num_blocks_worked_out_from_the_length_is_what_the_chain_holds() {
+        // Sizes around each boundary: an empty file, one that fills its
+        // last block, and ones either side of the 72 data blocks a header
+        // points at before an extension block is needed.
+        for variant in [Variant::Ffs, Variant::Ofs] {
+            let per_block = if variant.is_ffs() { 512 } else { 488 };
+            let sizes = [
+                0,
+                1,
+                per_block,
+                per_block + 1,
+                72 * per_block,
+                72 * per_block + 1,
+                144 * per_block,
+                144 * per_block + 1,
+            ];
+            let opts = FormatOptions::new(variant, BLOCKS, b"Counted");
+            let mut pop = Populator::new(MemMedium::new(BLOCKS, BLOCK_SIZE), &opts).unwrap();
+            let root = pop.root_lba();
+            for (i, size) in sizes.iter().enumerate() {
+                let name = format!("f{i}");
+                pop.create_file(root, name.as_bytes(), &Metadata::new(), &vec![7u8; *size])
+                    .unwrap();
+            }
+            let disk = MemBlockDevice::from_bytes(pop.finish().unwrap().data, false);
+            let mut vol = FfsVolume::open(Rc::new(RefCell::new(disk)), false, None).unwrap();
+            let mut mem = ram();
+            for (i, size) in sizes.iter().enumerate() {
+                let name = format!("f{i}");
+                let root_lba = vol.volume().root_lba();
+                let entry = vol
+                    .volume()
+                    .lookup(root_lba, name.as_bytes())
+                    .unwrap()
+                    .unwrap();
+                let chain = vol.volume().file_chain(entry.lba).unwrap();
+                assert_eq!(
+                    examined_num_blocks(&mut vol, &mut mem, name.as_bytes()),
+                    (chain.blocks.len() + chain.extensions.len() + 1) as u32,
+                    "{variant:?}, {size} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_sees_what_another_handle_wrote_after_it_first_read() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let (_, reader) = open_input(&mut vol, &mut mem, b"readme.txt");
+        let (_, writer) = open_input(&mut vol, &mut mem, b"readme.txt");
+        // The reader walks the file's chain, and keeps it.
+        let (n, _) = vol.execute(action::READ, args3(reader, 0x9000, 5), &mut mem);
+        assert_eq!(n, 5);
+        // The writer makes the file several blocks longer.
+        let grown = vec![b'x'; 3000];
+        mem.0[0xA000..0xA000 + grown.len()].copy_from_slice(&grown);
+        let (n, res2) = vol.execute(
+            action::WRITE,
+            args3(writer, 0xA000, grown.len() as u32),
+            &mut mem,
+        );
+        assert_eq!((n, res2), (3000, 0));
+        // The reader goes on into the new blocks.
+        let (n, res2) = vol.execute(action::READ, args3(reader, 0x9000, 4000), &mut mem);
+        assert_eq!((n, res2), (2995, 0));
+        assert!(mem.0[0x9000..0x9000 + 2995].iter().all(|&b| b == b'x'));
+        // And a SetFileSize through one handle is seen by a Seek of the other.
+        let (size, _) = vol.execute(
+            action::SET_FILE_SIZE,
+            args3(writer, 10, -1i32 as u32),
+            &mut mem,
+        );
+        assert_eq!(size, 10);
+        assert_eq!(
+            vol.execute(action::SEEK, args3(reader, 11, -1i32 as u32), &mut mem),
+            (READ_WRITE_ERROR, err::SEEK_ERROR),
+            "11 is past the new end, though not the old one"
+        );
+    }
+
+    #[test]
+    fn a_read_or_write_on_a_handle_that_is_gone_is_an_error_not_a_count() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let (_, handle) = open_input(&mut vol, &mut mem, b"readme.txt");
+        // INHIBIT and back drops every handle.
+        vol.execute(action::INHIBIT, args1(1), &mut mem);
+        vol.execute(action::INHIBIT, args1(0), &mut mem);
+        for which in [action::READ, action::WRITE] {
+            assert_eq!(
+                vol.execute(which, args3(handle, 0x9000, 4), &mut mem),
+                (READ_WRITE_ERROR, err::OBJECT_NOT_FOUND)
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_only_volume_opens_an_existing_file_for_update_and_refuses_the_write() {
+        let mut vol = open_ro();
+        let mut mem = ram();
+        let name = put_bstr(&mut mem, 0x2000, b"readme.txt");
+        let (res1, handle) = vol.execute(action::FINDUPDATE, args3(0, 0, name), &mut mem);
+        assert_eq!(res1, DOSTRUE);
+        let (n, res2) = vol.execute(action::READ, args3(handle, 0x9000, 5), &mut mem);
+        assert_eq!((n, res2), (5, 0));
+        assert_eq!(&mem.0[0x9000..0x9005], b"hello");
+        assert_eq!(
+            vol.execute(action::WRITE, args3(handle, 0x9000, 5), &mut mem),
+            (READ_WRITE_ERROR, err::WRITE_PROTECTED)
+        );
+        assert_eq!(
+            vol.execute(
+                action::SET_FILE_SIZE,
+                args3(handle, 0, -1i32 as u32),
+                &mut mem
+            ),
+            (READ_WRITE_ERROR, err::WRITE_PROTECTED)
+        );
+        // A file that is not there would have to be created.
+        let name = put_bstr(&mut mem, 0x2100, b"absent.txt");
+        assert_eq!(
+            vol.execute(action::FINDUPDATE, args3(0, 0, name), &mut mem),
+            (DOSFALSE, err::WRITE_PROTECTED)
         );
     }
 }

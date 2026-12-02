@@ -717,6 +717,13 @@ pub struct SystemRequest {
     /// `NP_CopyVars, FALSE`. A copy, not a share: nothing the nested
     /// program sets or deletes reaches the caller.
     pub local_vars: HashMap<String, Vec<u8>>,
+    /// The calling process's current directory when it is on a volume held
+    /// in a disk image (issue #461), as
+    /// [`crate::dispatch::SharedMounts::cwd`] carries it: the command
+    /// starts in its caller's directory, as on an Amiga. A host current
+    /// directory needs nothing here; the runner builds the nested `Vfs`
+    /// with it.
+    pub device_cwd: Option<(usize, u32)>,
 }
 
 /// The host-side `System()`/`Execute()` runner callback's type -- what
@@ -1140,6 +1147,7 @@ impl DosState {
 
         let host_path = self.resolve_command(program)?;
 
+        let device_cwd = self.dev_cwd();
         let runner = self.system_runner.as_mut().ok_or(ERROR_OBJECT_NOT_FOUND)?;
         let request = SystemRequest {
             command_line: command_line.to_string(),
@@ -1150,6 +1158,7 @@ impl DosState {
             } else {
                 HashMap::new()
             },
+            device_cwd,
         };
         Ok(runner(&request))
     }

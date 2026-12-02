@@ -254,6 +254,10 @@ pub fn map_vfs_error(err: &VfsError) -> i32 {
         // A read-only volume (issue #455) behaves as a write-protected
         // disk.
         VfsError::ReadOnly { .. } => ERROR_DISK_WRITE_PROTECTED,
+        // A call that does not reach volumes held in disk images, asked
+        // about one (issue #461): what a handler answers to a packet it
+        // does not implement.
+        VfsError::DeviceVolume { .. } => ERROR_ACTION_NOT_KNOWN,
         VfsError::Io { .. } => ERROR_ACTION_NOT_KNOWN,
     }
 }

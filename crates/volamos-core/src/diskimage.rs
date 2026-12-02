@@ -438,6 +438,14 @@ impl DiskImageSpec {
                 }
             }
         }
+        // A mounted volume holds the disk itself and would go on serving,
+        // and writing, a disk the guest had ejected from the unit.
+        if removable && mount.is_some() {
+            return Err(format!(
+                "mount= can't be used with removable: a mounted volume doesn't follow the \
+                 unit's media changes: {spec:?}"
+            ));
+        }
         if partition.is_some() && mount.is_none() {
             return Err(format!(
                 "part= needs mount=NAME to say what to mount: {spec:?}"
@@ -474,6 +482,14 @@ mod tests {
         assert!(spec.removable);
         assert!(!DiskImageSpec::parse("a.hdf").unwrap().removable);
         assert!(DiskImageSpec::parse("a.hdf,rw,ro").unwrap().read_only);
+    }
+
+    #[test]
+    fn a_removable_unit_is_not_mounted_as_a_volume() {
+        let refused = DiskImageSpec::parse("a.adf,removable,mount=DF0").unwrap_err();
+        assert!(refused.contains("removable"), "{refused}");
+        assert!(DiskImageSpec::parse("a.adf,mount=DF0").is_ok());
+        assert!(DiskImageSpec::parse("a.adf,removable").is_ok());
     }
 
     #[test]

@@ -159,6 +159,14 @@ pub enum VfsError {
         /// The host path the operation was refused for.
         host_path: PathBuf,
     },
+    /// The path is on a volume held in a disk image
+    /// ([`Vfs::set_device_volumes`]), which has no host path: the
+    /// `dos.library` call that asked is one that does not reach such
+    /// volumes.
+    DeviceVolume {
+        /// The full Amiga path that was being resolved.
+        amiga_path: String,
+    },
     /// A host filesystem operation failed for a reason not covered
     /// above (permissions, I/O error, etc).
     Io {
@@ -187,6 +195,9 @@ impl fmt::Display for VfsError {
             }
             VfsError::ReadOnly { host_path } => {
                 write!(f, "read-only: {}", host_path.display())
+            }
+            VfsError::DeviceVolume { amiga_path } => {
+                write!(f, "on a disk-image volume, not a host one: {amiga_path}")
             }
             VfsError::Io { message } => write!(f, "I/O error: {message}"),
         }
@@ -456,6 +467,13 @@ pub struct Vfs {
     /// first use, so it is looked for again until it does (see
     /// [`Self::read_only_root`]).
     read_only_roots: Vec<(PathBuf, std::sync::OnceLock<PathBuf>)>,
+    /// The names of the volumes held in disk images (issue #461), which
+    /// [`crate::dosdev`] serves and this must not: see
+    /// [`Self::set_device_volumes`].
+    device_volumes: Vec<String>,
+    /// Whether the process's current directory is on one of them, so that
+    /// a name with no volume part is not a host path either.
+    cwd_on_device: bool,
 }
 
 impl Vfs {
@@ -465,6 +483,8 @@ impl Vfs {
         let mut vfs = Vfs {
             config,
             read_only_roots: Vec::new(),
+            device_volumes: Vec::new(),
+            cwd_on_device: false,
         };
         // Validate cwd resolves to *some* volume root (doesn't need to
         // exist on the host as a directory for us to accept it as
@@ -479,6 +499,28 @@ impl Vfs {
             .map(|root| (root, std::sync::OnceLock::new()))
             .collect();
         Ok(vfs)
+    }
+
+    /// Whether `name` (no colon) is one of this `Vfs`'s own volumes or
+    /// assigns, a lazy default volume included. No side effects.
+    pub fn claims_name(&self, name: &str) -> bool {
+        self.lookup_volume_path(name).is_some() || self.lookup_assign(name).is_some()
+    }
+
+    /// Tells this `Vfs` which volume names are held in disk images and
+    /// whether the current directory is on one (issue #461).
+    ///
+    /// Those volumes have no host directory. The `dos.library` calls that
+    /// reach them ask [`crate::dosdev`] before they come here, so a name on
+    /// one that does arrive is from a call that does not, and resolving it
+    /// would answer for the wrong place: a relative name would land in the
+    /// host current directory the process left when it went onto the
+    /// image. Every resolution of such a name fails with
+    /// [`VfsError::DeviceVolume`] instead, which is the one guard all of
+    /// those calls share.
+    pub(crate) fn set_device_volumes(&mut self, names: Vec<String>, cwd_on_device: bool) {
+        self.device_volumes = names;
+        self.cwd_on_device = cwd_on_device;
     }
 
     /// Whether the guest may change the host object at `host_path`: `Err`
@@ -702,6 +744,18 @@ impl Vfs {
         mode: ResolveMode,
     ) -> Result<Resolved, VfsError> {
         let parsed = parse_path(amiga_path)?;
+        let on_device = match parsed.volume.as_deref() {
+            None | Some("") => self.cwd_on_device,
+            Some(name) => self
+                .device_volumes
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(name)),
+        };
+        if on_device {
+            return Err(VfsError::DeviceVolume {
+                amiga_path: amiga_path.to_string(),
+            });
+        }
 
         // Real AmigaDOS: `CurrentDir()` accepts a lock on a plain file,
         // not just a directory (the AmigaDOS Manual's own worked

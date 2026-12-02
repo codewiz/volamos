@@ -2760,7 +2760,10 @@ pub struct SharedMounts {
     pub disks: Vec<crate::scsidev::SharedDisk>,
     pub volumes: Vec<crate::dosdev::DeviceVolume>,
     /// The volume (an index into `volumes`) and service lock of the current
-    /// directory, when it is on one: a child starts there.
+    /// directory, when it is on one: a child starts there. It is where the
+    /// process is when it starts the child
+    /// ([`crate::dosseg::SystemRequest::device_cwd`]), which a
+    /// [`Runtime::shared_mounts`] taken before the guest ran does not know.
     pub cwd: Option<(usize, u32)>,
 }
 
@@ -3837,6 +3840,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     pub fn set_vfs(&mut self, vfs: Vfs) {
         let cwd = vfs.cwd().to_string();
         self.dos.vfs = Some(vfs);
+        self.dos.dev_sync_vfs();
         if cwd.eq_ignore_ascii_case("SYS:") {
             return;
         }

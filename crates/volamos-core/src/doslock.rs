@@ -994,11 +994,13 @@ impl DosState {
         // Going to a host directory (or back to the start) leaves a device
         // one, but only once that has worked: a refused `CurrentDir` leaves
         // the process where it was.
-        let device_cwd = self.dev.cwd.take();
+        let device_cwd = self.dev_set_cwd(None);
         let result = self.current_dir_host(addr);
         match (&result, device_cwd) {
             (Ok(_), Some(cwd)) => self.dev_release_lock(cwd),
-            (Err(_), cwd) => self.dev.cwd = cwd,
+            (Err(_), cwd) => {
+                self.dev_set_cwd(cwd);
+            }
             _ => {}
         }
         result

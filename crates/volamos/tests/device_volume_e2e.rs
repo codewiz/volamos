@@ -192,3 +192,36 @@ fn part_without_mount_is_refused() {
     assert_ne!(output.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&output.stderr).contains("part= needs mount="));
 }
+
+#[test]
+fn mounting_under_the_name_of_a_host_volume_is_refused() {
+    let dir = TempDir::new("clash");
+    let image = make_adf(&dir, "vol.adf");
+    // SYS: is there by default, and C: is an assign on it.
+    for name in ["SYS", "c"] {
+        let output = run(&dir, DIRTEST, &format!("{},mount={name}", image.display()));
+        assert_eq!(output.status.code(), Some(RUNTIME_ERROR), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("already a volume or assign"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn mounting_a_removable_unit_is_refused() {
+    let dir = TempDir::new("removable");
+    let image = make_adf(&dir, "vol.adf");
+    let output = run(
+        &dir,
+        DIRTEST,
+        &format!("{},removable,mount=TEST", image.display()),
+    );
+    assert_ne!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("can't be used with removable"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

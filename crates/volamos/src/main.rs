@@ -3182,9 +3182,6 @@ fn build_nested_runtime(
     cpu.set_emulate_unimplemented_060(fpsp_emulate);
     cpu.set_emulate_unimplemented_040(fpsp_emulate);
     let mut runtime = Runtime::new(cpu, mem, config);
-    // Issue #461: the parent's scsi.device units, with their disks and
-    // media, so a command it starts (tdeject, say) acts on the same disk.
-    runtime.attach_shared_mounts(mounts).ok()?;
     // issue #167 (second half): a nested System()/Execute() run builds
     // its own independent CpuCore/FlatMemory, so it needs this pre-seed
     // exactly as much as the top-level run does -- see
@@ -3218,6 +3215,11 @@ fn build_nested_runtime(
         let vfs = Vfs::new(vfs_config).ok()?;
         runtime.set_vfs(vfs);
     }
+    // Issue #461: the parent's scsi.device units, with their disks and
+    // media, so a command it starts (tdeject, say) acts on the same disk,
+    // and its disk-image volumes. After the Vfs, as in
+    // build_runtime_with_vfs.
+    runtime.attach_shared_mounts(mounts).ok()?;
     if libs_dir_override {
         runtime.enable_libs_dir_override();
     }
@@ -3332,17 +3334,6 @@ fn build_runtime_with_vfs(
     vfs_config: Option<VfsConfig>,
 ) -> Result<Runtime<M68kCpu>, String> {
     let mut runtime = Runtime::new(cpu, mem, config);
-    // Issue #461: a bad image path, a locked file or a taken unit number
-    // fails here, before the guest runs.
-    // Units named with `,unit=N` first, so an image numbered in order can't
-    // take one a later option asked for.
-    let (named, numbered): (Vec<_>, Vec<_>) = opts.disks.iter().partition(|d| d.unit.is_some());
-    for spec in named.into_iter().chain(numbered) {
-        let (_, warnings) = runtime.add_disk_image(spec)?;
-        for warning in warnings {
-            eprintln!("volamos: warning: {warning}");
-        }
-    }
     // issue #167 (second half): both of run()'s loading strategies reach
     // Runtime::new through here, so one call covers them both -- see
     // install_line_f_decline_stub's doc for why this has to
@@ -3362,6 +3353,18 @@ fn build_runtime_with_vfs(
         let vfs =
             Vfs::new(vfs_config).map_err(|e| format!("couldn't set up volumes/assigns: {e}"))?;
         runtime.set_vfs(vfs);
+    }
+    // Issue #461: a bad image path, a locked file or a taken unit number
+    // fails here, before the guest runs. After the Vfs is set, so that
+    // `mount=NAME` is checked against the volumes and assigns it has.
+    // Units named with `,unit=N` first, so an image numbered in order can't
+    // take one a later option asked for.
+    let (named, numbered): (Vec<_>, Vec<_>) = opts.disks.iter().partition(|d| d.unit.is_some());
+    for spec in named.into_iter().chain(numbered) {
+        let (_, warnings) = runtime.add_disk_image(spec)?;
+        for warning in warnings {
+            eprintln!("volamos: warning: {warning}");
+        }
     }
     if opts.libs_dir.is_some() {
         runtime.enable_libs_dir_override();
@@ -3614,6 +3617,9 @@ fn run(opts: &Options) -> Result<i32, String> {
     let (limits, watchdog) = run_limits(opts);
     runtime.set_run_limits(limits.clone());
     let nested_limits = limits.clone();
+    // The disks and volumes are fixed from here on; where the guest's
+    // current directory is when it calls System() is not, and comes with
+    // each request.
     let nested_mounts = runtime.shared_mounts();
     runtime.set_system_runner(move |req| {
         run_nested_program(
@@ -3636,7 +3642,10 @@ fn run(opts: &Options) -> Result<i32, String> {
             nested_libs_dir_override,
             nested_cpu_library.clone(),
             nested_limits.clone(),
-            &nested_mounts,
+            &volamos_core::dispatch::SharedMounts {
+                cwd: req.device_cwd,
+                ..nested_mounts.clone()
+            },
         )
     });
 

@@ -28,6 +28,12 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
 - Names work as they do for any volume: `NAME:dir/file`, and relative names
   after `CurrentDir()` onto a lock there. The volume name is matched without
   regard to case. A leading `/` is the parent, as it is everywhere.
+- `NAME` has to be free: mounting under the name of a host volume or an
+  assign (`SYS`, `C`, anything given with `-V` or `-a`) is an error before the
+  guest runs.
+- A read-only volume behaves as a write-protected disk does: a file that
+  exists opens in any mode but `MODE_NEWFILE`, and it is the `Write` that
+  fails, with error 214.
 - A directory is listed in the order its hash table holds it, which is what a
   real filesystem does, not alphabetically as a host directory is.
 - An object a lock or an open file holds can't be deleted or renamed (error
@@ -43,6 +49,12 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   `Dir` and `Delete ALL` on a mounted volume) and `ExAll` aren't routed there,
   nor are `ExamineFH`, `ParentOfFH` and `DupLockFromFH`. A guest that walks a
   directory with `Examine`/`ExNext` itself works.
+- A call that isn't routed there fails when it is given a name on the
+  volume, a relative name while the current directory is on it, or a lock on
+  it; for a name the error is 209 (`ERROR_ACTION_NOT_KNOWN`). It never falls
+  back to a host directory.
+- A disk given as `,removable` can't be mounted: the volume wouldn't follow
+  an eject or a change of disk.
 - A `System()`/`Execute()` child shares the mounted volume and starts in its
   parent's directory on it, but handles it leaves open stay open for the rest
   of the run (and so keep the object from being deleted or renamed).
