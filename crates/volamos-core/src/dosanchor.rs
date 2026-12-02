@@ -1019,6 +1019,25 @@ mod tests {
     }
 
     #[test]
+    fn a_decomposed_pattern_matches_the_latin1_name_on_a_device_volume() {
+        // Issue #529: the pattern as a guest builds it from a macOS host
+        // listing, `e` and U+0301 for the disk's 0xE9.
+        let (mut heap, mut mem, mut dos) = setup_device();
+        let ap = alloc_ap(&mut heap, &mut mem, 64);
+        let pattern = "DH0:e\u{301}#?".as_bytes();
+        match_first(&mut heap, &mut mem, &mut dos, pattern, ap).expect("match");
+        assert_eq!(fib_name(&mem, ap), b"\xE9dit.txt");
+        assert_eq!(read_c_string(&mem, ap + AP_BUF_OFFSET), b"DH0:\xE9dit.txt");
+        match_end(&mut heap, &mut mem, &mut dos, ap);
+        // And with no wildcard, where the name is locked directly.
+        let ap = alloc_ap(&mut heap, &mut mem, 64);
+        let name = "DH0:e\u{301}dit.txt".as_bytes();
+        match_first(&mut heap, &mut mem, &mut dos, name, ap).expect("match");
+        assert_eq!(fib_name(&mem, ap), b"\xE9dit.txt");
+        match_end(&mut heap, &mut mem, &mut dos, ap);
+    }
+
+    #[test]
     fn a_pattern_nothing_on_a_device_volume_matches_is_no_more_entries() {
         let (mut heap, mut mem, mut dos) = setup_device();
         let ap = alloc_ap(&mut heap, &mut mem, 0);

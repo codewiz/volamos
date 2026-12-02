@@ -229,11 +229,76 @@ pub(crate) fn latin1_string(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()
 }
 
-/// A name as the disk spells it. Text with a character beyond Latin-1 can't
+/// The Latin-1 letters Unicode also spells as a base letter and a combining
+/// mark: the mark, the bases it goes on, and the letters they make. These are
+/// all the canonical decompositions in U+00C0..=U+00FF (UnicodeData.txt, field
+/// 5; the list is the one Python's `unicodedata.normalize("NFD", ...)` gives
+/// for that range). `\u{178}`, the capital of `\u{ff}`, is not in Latin-1.
+const LATIN1_COMPOSITIONS: &[(char, &str, &str)] = &[
+    (
+        '\u{300}',
+        "AEIOUaeiou",
+        "\u{c0}\u{c8}\u{cc}\u{d2}\u{d9}\u{e0}\u{e8}\u{ec}\u{f2}\u{f9}",
+    ),
+    (
+        '\u{301}',
+        "AEIOUYaeiouy",
+        "\u{c1}\u{c9}\u{cd}\u{d3}\u{da}\u{dd}\u{e1}\u{e9}\u{ed}\u{f3}\u{fa}\u{fd}",
+    ),
+    (
+        '\u{302}',
+        "AEIOUaeiou",
+        "\u{c2}\u{ca}\u{ce}\u{d4}\u{db}\u{e2}\u{ea}\u{ee}\u{f4}\u{fb}",
+    ),
+    ('\u{303}', "ANOano", "\u{c3}\u{d1}\u{d5}\u{e3}\u{f1}\u{f5}"),
+    (
+        '\u{308}',
+        "AEIOUaeiouy",
+        "\u{c4}\u{cb}\u{cf}\u{d6}\u{dc}\u{e4}\u{eb}\u{ef}\u{f6}\u{fc}\u{ff}",
+    ),
+    ('\u{30a}', "Aa", "\u{c5}\u{e5}"),
+    ('\u{327}', "Cc", "\u{c7}\u{e7}"),
+];
+
+/// The Latin-1 letter `base` and the combining `mark` after it make, if any.
+fn latin1_composed(base: char, mark: char) -> Option<char> {
+    let (_, bases, composed) = LATIN1_COMPOSITIONS.iter().find(|(m, _, _)| *m == mark)?;
+    composed.chars().nth(bases.chars().position(|b| b == base)?)
+}
+
+/// `text` with each base letter and combining mark that make a Latin-1 letter
+/// as that letter: a macOS host commonly lists its names decomposed, `n` and
+/// U+0303 for `\u{f1}`, and a name copied from a host volume reaches a device
+/// volume spelled that way (issue #529). A mark joins the one letter before
+/// it; anything else is left as it is. Text with no mark in it, which is every
+/// name read off a disk, is returned untouched.
+pub(crate) fn compose_latin1(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(|c| LATIN1_COMPOSITIONS.iter().any(|(m, _, _)| *m == c)) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    // The last character, while a mark after it could still join it.
+    let mut base: Option<char> = None;
+    for c in text.chars() {
+        if let Some(composed) = base.and_then(|b| latin1_composed(b, c)) {
+            out.pop();
+            out.push(composed);
+            base = None;
+        } else {
+            out.push(c);
+            base = Some(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// A name as the disk spells it, a decomposed letter as its one Latin-1
+/// character ([`compose_latin1`]). Text with a character beyond Latin-1 can't
 /// be a name on the disk, and is passed as UTF-8 so that the lookup fails
 /// cleanly rather than finding the wrong file.
 pub(crate) fn latin1_bytes(text: &str) -> Vec<u8> {
-    text.chars()
+    compose_latin1(text)
+        .chars()
         .map(|c| u8::try_from(u32::from(c)).ok())
         .collect::<Option<Vec<u8>>>()
         .unwrap_or_else(|| text.as_bytes().to_vec())
@@ -486,7 +551,8 @@ impl DosState {
         } else {
             "/"
         };
-        Some(format!("{dir}{sep}{rest}"))
+        // The disk's spelling, as `dev_amiga_path` gives for a lock on it.
+        Some(format!("{dir}{sep}{}", compose_latin1(&rest)))
     }
 
     fn dev_amiga_path(&self, vol: usize, handle: u32) -> String {
@@ -1974,6 +2040,69 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(dos.read(fh, 64).unwrap(), b"accented name");
+    }
+
+    #[test]
+    fn a_decomposed_name_is_the_latin1_letter_on_the_disk() {
+        // The three names of issue #529, as a macOS host lists them.
+        assert_eq!(latin1_bytes("espan\u{303}a.country"), b"espa\xF1a.country");
+        assert_eq!(
+            latin1_bytes("o\u{308}sterreich.country"),
+            b"\xF6sterreich.country"
+        );
+        assert_eq!(
+            latin1_bytes("tu\u{308}rkiye.country"),
+            b"t\xFCrkiye.country"
+        );
+        // Precomposed text is unchanged, and so is the capital.
+        assert_eq!(latin1_bytes("espa\u{f1}a"), b"espa\xF1a");
+        assert_eq!(latin1_bytes("A\u{30a}C\u{327}"), b"\xC5\xC7");
+        // Each of the 53 pairs makes a letter of U+00C0..=U+00FF, once.
+        let mut made = std::collections::HashSet::new();
+        for (mark, bases, composed) in LATIN1_COMPOSITIONS {
+            assert_eq!(bases.chars().count(), composed.chars().count());
+            for base in bases.chars() {
+                let bytes = latin1_bytes(&format!("{base}{mark}"));
+                assert!(matches!(bytes[..], [0xC0..=0xFF]), "{base} {mark:?}");
+                assert!(made.insert(bytes[0]), "{base} {mark:?}");
+            }
+        }
+        assert_eq!(made.len(), 53);
+        // A mark that makes no Latin-1 letter with its base is beyond Latin-1
+        // (the whole name goes as UTF-8), and a mark joins one letter only.
+        assert_eq!(latin1_bytes("x\u{303}"), "x\u{303}".as_bytes());
+        assert_eq!(
+            latin1_bytes("e\u{301}\u{301}"),
+            "e\u{301}\u{301}".as_bytes()
+        );
+        assert_eq!(latin1_bytes("\u{301}e"), "\u{301}e".as_bytes());
+        assert_eq!(latin1_bytes("\u{178}"), "\u{178}".as_bytes());
+    }
+
+    #[test]
+    fn a_decomposed_name_finds_and_creates_the_latin1_one_on_the_volume() {
+        // The test volume has a file whose name starts with the byte 0xE9.
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        let found = dos.lock(&mut heap, &mut mem, "DH0:e\u{301}dit.txt", SHARED_LOCK);
+        assert!(found.is_ok(), "{found:?}");
+        // The path recorded for it is the disk's spelling, not the caller's.
+        assert_eq!(
+            dos.dev_canonical_name("DH0:e\u{301}dit.txt").as_deref(),
+            Some("DH0:\u{e9}dit.txt")
+        );
+        // A new file made under a decomposed name is listed precomposed.
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let made = dos.open(
+            &mut heap,
+            &mut mem,
+            "DH0:espan\u{303}a.country",
+            MODE_NEWFILE,
+        );
+        assert!(made.is_ok(), "{made:?}");
+        assert!(
+            dos.lock(&mut heap, &mut mem, "DH0:espa\u{f1}a.country", SHARED_LOCK)
+                .is_ok()
+        );
     }
 
     #[test]
