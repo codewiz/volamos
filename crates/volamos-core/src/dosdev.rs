@@ -2310,12 +2310,12 @@ mod tests {
             0
         }));
 
-        assert_eq!(dos.system(&command, true), 0);
+        assert_eq!(dos.system(&command, true, &HashMap::new()), 0);
         let sub = dos
             .lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
             .unwrap();
         dos.current_dir(addr_from_bptr(sub)).unwrap();
-        assert_eq!(dos.system(&command, true), 0);
+        assert_eq!(dos.system(&command, true, &HashMap::new()), 0);
         std::fs::remove_file(&program).unwrap();
 
         let seen = seen.borrow();

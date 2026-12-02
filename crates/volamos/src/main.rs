@@ -3307,7 +3307,7 @@ const MAX_NESTED_COMMANDS: u32 = 8;
 fn run_nested_program(
     program: &volamos_core::dosseg::ProgramSource,
     args: &[String],
-    local_vars: &std::collections::HashMap<String, Vec<u8>>,
+    local_vars: &[(Vec<u8>, Vec<u8>)],
     vfs_config: Option<VfsConfig>,
     stack_size: u32,
     layout: volamos_core::memmap::MemoryLayout,
@@ -3368,7 +3368,7 @@ fn run_nested_program(
     // The command's shell starts with a copy of the caller's local
     // variables (NP_CopyVars, see SystemRequest::local_vars).
     for (name, value) in local_vars {
-        runtime.set_local_var(name.as_bytes(), value);
+        runtime.set_local_var(name, value);
     }
     // A command can start commands of its own (`sc` runs `slink`), as the
     // program that started it does. Bounded, so a program that runs itself

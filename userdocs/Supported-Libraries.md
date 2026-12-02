@@ -135,11 +135,12 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   reads the command line from the process's `Input()` buffer, the way
   `RunCommand` actually populates it.
 - Environment variables: `GetVar`/`SetVar`/`DeleteVar`/`FindVar`, backed by
-  a real, directory-mapped `ENV:` volume. `FindVar` returns a guest
-  `struct LocalVar` for a local (`LV_VAR`) variable; a later `SetVar`
-  updates it in place and `DeleteVar` frees it. The structures are not linked into
-  `pr_LocalVars`, and an `LV_ALIAS` lookup reports "not found". clib2's
-  `setenv()`/`putenv()` need it. A program started with `System()`,
+  a real, directory-mapped `ENV:` volume. Each local (`LV_VAR`) variable
+  has a guest `struct LocalVar` in its process's `pr_LocalVars`, sorted by
+  name, which libnix's startup reads to build `environ` and `FindVar`
+  returns; a later `SetVar` updates it in place and `DeleteVar` unlinks
+  and frees it. An `LV_ALIAS` lookup reports "not found". clib2's
+  `setenv()`/`putenv()` need `FindVar`. A program started with `System()`,
   `Execute()` or `CreateNewProc()` gets a copy of its caller's local
   variables, unless the tag list has `NP_CopyVars, FALSE`. Changes it
   makes to its copy don't reach the caller.

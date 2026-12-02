@@ -3784,6 +3784,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         // `exectask::PR_ARGUMENTS_OFFSET`'s doc for why a real guest
         // startup may read this instead of (or in addition to) A0/D0.
         mem.write_u32(task + exectask::PR_ARGUMENTS_OFFSET, args_addr);
+        crate::execlist::init_list_header(&mut mem, task + exectask::PR_LOCALVARS_OFFSET);
 
         // The same text in the Input() buffer, where ReadArgs reads it,
         // as RunCommand puts it there on AmigaOS: see DosState::input_buf.
@@ -4661,6 +4662,14 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.dos
             .local_vars
             .insert(crate::dosvar::local_key(name), value.to_vec());
+        let process = self.tasks.current();
+        crate::dosvar::sync_local_var_node(
+            &mut self.heap,
+            &mut self.mem,
+            &mut self.dos,
+            process,
+            name,
+        );
     }
 
     /// Mutable access to the library table, so callers can register

@@ -256,7 +256,8 @@ is a raw disk to the guest, not a filesystem.
 
 Starts the program with the local shell variable `NAME` set to `VALUE`,
 as if it had called `SetVar(NAME, VALUE, -1, LV_VAR)` itself before
-doing anything else: `GetVar` and `FindVar` see it. Repeatable. Useful for tools that read their
+doing anything else: `GetVar`, `FindVar` and the process's `pr_LocalVars`
+(libnix's `getenv()`) see it. Repeatable. Useful for tools that read their
 configuration from variables, which would otherwise need a wrapper
 script just to call `SetVar`.
 

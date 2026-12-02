@@ -487,6 +487,10 @@ pub const PR_FLAGS_OFFSET: u32 = 192;
 /// MinList`, at 208, then `pr_ShellPrivate` 220). The error stream, or
 /// `0` to use `pr_COS`.
 pub const PR_CES_OFFSET: u32 = 224;
+/// `pr_LocalVars`: `struct MinList`, offset 208. Holds the `struct
+/// LocalVar` of each of the process's local variables, sorted by name
+/// (see `crate::dosvar`).
+pub const PR_LOCALVARS_OFFSET: u32 = 208;
 /// `PRF_FREECURRDIR`: unlock `pr_CurrentDir` at exit. Set when
 /// `CreateNewProc` installs a non-`ZERO` current directory (RKRM
 /// *AmigaDOS Manual*, "Process Flags"); a `NP_CurrentDir` of `0` leaves
@@ -1456,6 +1460,21 @@ pub(crate) fn spawn_process<C: Cpu>(
     // arranges for its command.
     if let Some(bytes) = &spec.args {
         child_state.input_buf = bytes.clone();
+    }
+    // The child's `pr_LocalVars`: a node of its own for each variable it
+    // got, named as the caller spelled it. If the heap is full, the child's
+    // `FindVar` builds it later.
+    let list = task + PR_LOCALVARS_OFFSET;
+    crate::execlist::init_list_header(ctx.mem, list);
+    let names = ctx.dos.local_var_names(ctx.mem);
+    for (name, content) in crate::dosvar::spelled_local_vars(&child_state.local_vars, &names) {
+        if let Ok(blocks) =
+            crate::dosvar::link_local_var_node(ctx.heap, ctx.mem, Some(list), &name, &content)
+        {
+            child_state
+                .local_var_nodes
+                .insert(crate::dosvar::local_key(&name), blocks);
+        }
     }
     ctx.mem.write_u32(task + PR_CURRENT_DIR_OFFSET, current_dir);
     ctx.mem.write_u32(task + PR_HOMEDIR_OFFSET, home_dir);
@@ -9457,6 +9476,34 @@ mod tests {
             &|marker| load_d0_from(marker).to_vec(),
         );
         assert_eq!(code, i32::from(b'p'), "NP_CopyVars defaults to TRUE");
+    }
+
+    #[test]
+    fn a_childs_copied_local_vars_are_in_its_pr_local_vars() {
+        // The child reads the name of the first node of its own
+        // pr_LocalVars, as libnix's startup walks the list for environ.
+        let case = ProcCase {
+            strings: vec![(0, b"V"), (8, b"parent")],
+            ..ProcCase::default()
+        };
+        let code = run_case(
+            case,
+            &|marker| set_local_var_words(marker, 0, 8),
+            &|marker| {
+                let mut w = vec![
+                    0x2078, 0x0004, // movea.l 4.w,a0 (ExecBase)
+                    0x2068, 0x0114, // movea.l 276(a0),a0 (ThisTask)
+                    0x2068, 0x00D0, // movea.l 208(a0),a0 (pr_LocalVars.mlh_Head)
+                    0x2068, 0x000A, // movea.l 10(a0),a0 (ln_Name)
+                    0x7000, // moveq #0,d0
+                    0x1010, // move.b (a0),d0
+                ];
+                w.extend_from_slice(&store_d0_at(marker));
+                w
+            },
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_eq!(code, i32::from(b'V'), "no node for the copied variable");
     }
 
     #[test]
