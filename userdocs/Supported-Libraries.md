@@ -302,7 +302,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   port blocks and switches to another task (a deadlock, with nothing
   else runnable and no pending timer request, fails loudly instead of
   hanging), so tasks started with `CreateNewProc` can pass messages.
-- Traps: `AllocTrap`/`FreeTrap` keep the task's `tc_TrapAlloc`; a
+- Traps: `AllocTrap`/`FreeTrap` keep the task's `tc_TrapAlloc`, where
+  `TRAP #15` is reserved from the start (`ExecBase.TaskTrapAlloc`), and
+  `AllocTrap(-1)` hands out the highest free trap, as on AmigaOS. A
   `TRAP` instruction is not delivered to `tc_TrapCode`.
 - Tasks and signals: `FindTask`/`SetSignal`/`SetExcept`/`Wait`/
   `Signal`/`AllocSignal`/`FreeSignal`/`Forbid`/`Permit`/`SetTaskPri`,

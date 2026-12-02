@@ -788,6 +788,12 @@ const EXEC_BASE_SOFTVER_OFFSET: u32 = 34;
 /// "System: <model> <fpu> ..." based on it.
 const EXEC_BASE_ATTNFLAGS_OFFSET: u32 = 296;
 
+/// Byte offset of `ExecBase.TaskTrapAlloc` (`UWORD`) from
+/// [`EXEC_LIBRARY_BASE`]: `MemList` ([`EXEC_BASE_MEMLIST_OFFSET`], 322)
+/// less 2. The traps a new task starts with
+/// ([`exectask::TRAP_SYSTEM_RESERVED`]).
+const EXEC_BASE_TASKTRAPALLOC_OFFSET: u32 = EXEC_BASE_MEMLIST_OFFSET - 2;
+
 /// Byte offset of `ExecBase.SysFlags` from [`EXEC_LIBRARY_BASE`]: a
 /// `UWORD` at `LibNode` (34) + `SoftVer`/`LowMemChkSum` (4) +
 /// `ChkBase` (4) + `ColdCapture`/`CoolCapture`/`WarmCapture` (12) +
@@ -3481,6 +3487,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         mem.write_u16(
             EXEC_LIBRARY_BASE + EXEC_BASE_ATTNFLAGS_OFFSET,
             config.attn_flags,
+        );
+        mem.write_u16(
+            EXEC_LIBRARY_BASE + EXEC_BASE_TASKTRAPALLOC_OFFSET,
+            exectask::TRAP_SYSTEM_RESERVED,
         );
         // A PAL machine: 50 Hz vertical/mains, 709379 Hz E clock --
         // the same rate ReadEClock() reports (ECLOCK_PAL_HZ).
