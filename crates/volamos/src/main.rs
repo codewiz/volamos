@@ -315,6 +315,9 @@ struct Options {
     /// `--read-only`/`READ_ONLY`: volume and assign names the guest may
     /// not change (issue #455); see `volamos_core::vfs`'s module docs.
     read_only: Vec<String>,
+    /// `--path`/`PATH`: the command search path, Amiga directories; see
+    /// `volamos_core::dispatch::Runtime::set_command_dirs`.
+    path: Vec<String>,
     /// `--timeout`/`TIMEOUT` and `--max-instructions`/`MAX_INSTRUCTIONS`
     /// (issue #453); see [`run_limits`].
     timeout: Option<f64>,
@@ -534,6 +537,11 @@ fn parse_max_instructions_arg(s: &str) -> Result<u64, String> {
     config::parse_instruction_count("--max-instructions", s)
 }
 
+/// Parses a `--path DIR` argument.
+fn parse_path_arg(s: &str) -> Result<String, String> {
+    config::path_dir(s).map_err(|e| e.replace("PATH", "--path"))
+}
+
 /// Parses a `--read-only NAME` argument.
 fn parse_read_only_arg(s: &str) -> Result<String, String> {
     config::read_only_name(s).map_err(|e| e.replace("READ_ONLY", "--read-only"))
@@ -742,6 +750,19 @@ struct Cli {
                       program reaches them."
     )]
     read_only: Vec<String>,
+
+    /// Add a directory to the command search path (repeatable)
+    #[arg(
+        long = "path",
+        value_name = "DIR",
+        value_parser = parse_path_arg,
+        help_heading = "Filesystem",
+        long_help = "Add Amiga directories to the command search path (repeatable). A bare command name given to System(), Execute() or \
+                      Run is looked for in the current directory, then in these directories \
+                      in the order given, then in C:, as a Shell does with the list the Path \
+                      command builds. A guest's own Path ADD/RESET edits the same list."
+    )]
+    path: Vec<String>,
 
     /// Stop the run after SECONDS of host time (exit 97)
     #[arg(
@@ -1635,6 +1656,7 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
         assigns: cli.assign,
         vars: cli.var,
         read_only: cli.read_only,
+        path: cli.path,
         timeout: cli.timeout,
         max_instructions: cli.max_instructions,
         cwd: cli.cwd,
@@ -2350,6 +2372,7 @@ fn resolve(
         assigns: overrides.assigns,
         vars: overrides.vars,
         read_only: overrides.read_only,
+        path: overrides.path,
         timeout: overrides.timeout,
         max_instructions: overrides.max_instructions,
         cwd: overrides.cwd,
@@ -3411,6 +3434,10 @@ fn build_runtime_with_vfs(
     for (name, value) in &opts.vars {
         runtime.set_local_var(name.as_bytes(), value.as_bytes());
     }
+    // After the volumes and disk images: a directory on one can be locked.
+    for dir in runtime.set_command_dirs(&opts.path) {
+        eprintln!("volamos: warning: --path/PATH: can't lock {dir}");
+    }
     if opts.net {
         runtime.enable_bsdsocket();
     }
@@ -3682,6 +3709,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             nested_limits.clone(),
             &volamos_core::dispatch::SharedMounts {
                 cwd: req.device_cwd,
+                command_dirs: req.command_dirs.clone(),
                 ..nested_mounts.clone()
             },
         )
@@ -5514,6 +5542,7 @@ mod tests {
             "-a",
             "--assign",
             "--read-only",
+            "--path",
             "--timeout",
             "--max-instructions",
             "--var",

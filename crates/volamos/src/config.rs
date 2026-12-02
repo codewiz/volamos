@@ -79,6 +79,11 @@ pub(crate) struct Overrides {
     /// `READ_ONLY`/`--read-only`: volume and assign names the guest may
     /// not change (issue #455). Repeatable; every source's names apply.
     pub(crate) read_only: Vec<String>,
+    /// `PATH`/`--path`: directories (Amiga paths) a bare command name is
+    /// looked for in between the current directory and `C:`. Repeatable; a
+    /// value may join several with `+`. A higher-priority source's
+    /// directories come first.
+    pub(crate) path: Vec<String>,
     /// `TIMEOUT`/`--timeout` (seconds of host time) and
     /// `MAX_INSTRUCTIONS`/`--max-instructions`: run limits (issue #453).
     pub(crate) timeout: Option<f64>,
@@ -224,6 +229,9 @@ pub(crate) fn parse(source: &str) -> Result<Overrides, String> {
                 let name = read_only_name(value).map_err(with_line)?;
                 overrides.read_only.push(name);
             }
+            "PATH" => {
+                overrides.path.push(path_dir(value).map_err(with_line)?);
+            }
             "VAR" => {
                 // Trimmed like the outer `KEY = VALUE`, so `VAR = A = 1`
                 // sets `A` to `1` rather than `A ` to ` 1`.
@@ -354,6 +362,7 @@ pub(crate) fn merge(higher: Overrides, lower: Overrides) -> Overrides {
             .into_iter()
             .chain(higher.read_only)
             .collect(),
+        path: higher.path.into_iter().chain(lower.path).collect(),
         timeout: higher.timeout.or(lower.timeout),
         max_instructions: higher.max_instructions.or(lower.max_instructions),
         cwd: higher.cwd.or(lower.cwd),
@@ -703,6 +712,16 @@ pub(crate) fn parse_instruction_count(key: &str, value: &str) -> Result<u64, Str
     }
 }
 
+/// A `PATH`/`--path` value: one Amiga directory path. (Not split on `+`:
+/// it is a legal character in an Amiga name, and the key is repeatable.)
+pub(crate) fn path_dir(value: &str) -> Result<String, String> {
+    let dir = value.trim();
+    if dir.is_empty() {
+        return Err(format!("PATH expects a directory path, got {value:?}"));
+    }
+    Ok(dir.to_string())
+}
+
 /// A `READ_ONLY`/`--read-only` value: a volume or assign name, with or
 /// without its trailing `:` (`SRC` and `SRC:` are the same).
 pub(crate) fn read_only_name(value: &str) -> Result<String, String> {
@@ -763,6 +782,23 @@ mod tests {
     fn whitespace_around_key_and_value_is_trimmed() {
         let overrides = parse("  STACK = 256K  \n").unwrap();
         assert_eq!(overrides.stack_size, Some(256 * 1024));
+    }
+
+    #[test]
+    fn path_lines_add_command_directories_in_order_and_higher_sources_come_first() {
+        let file = parse("PATH=SYS:Tools\nPATH=WORK:C++/bin\nPATH = SC:C\n").unwrap();
+        assert_eq!(file.path, ["SYS:Tools", "WORK:C++/bin", "SC:C"]);
+        let cli = parse("PATH=T:mine\n").unwrap();
+        // The CLI is the higher source: its directories are searched first.
+        assert_eq!(
+            merge(cli, file).path,
+            ["T:mine", "SYS:Tools", "WORK:C++/bin", "SC:C"]
+        );
+        let err = parse("PATH=  \n").unwrap_err();
+        assert!(
+            err.to_string().contains("PATH expects a directory path"),
+            "{err}"
+        );
     }
 
     #[test]

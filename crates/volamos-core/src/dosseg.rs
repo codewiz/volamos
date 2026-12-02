@@ -808,6 +808,10 @@ pub struct SystemRequest {
     /// directory needs nothing here; the runner builds the nested `Vfs`
     /// with it.
     pub device_cwd: Option<(usize, u32)>,
+    /// The calling process's command path (`cli_CommandDir`) as Amiga
+    /// paths, for the command's own CLI to start with, as a shell's command
+    /// inherits its path.
+    pub command_dirs: Vec<String>,
 }
 
 /// The host-side `System()`/`Execute()` runner callback's type -- what
@@ -1234,76 +1238,186 @@ impl DosState {
 
     /// Finds the program a command line names, the way the shell does: a
     /// bare name is looked up in the current directory first, then in
-    /// C:. (The CLI's Path list sits between the two on real AmigaOS;
-    /// this runtime has none.) SAS/C, for one, runs its linker as
+    /// the directories of the command path (`cli_CommandDir`, what the
+    /// `Path` command edits and `PATH=` in a config file starts), then in
+    /// C:. SAS/C, for one, runs its linker as
     /// "slink WITH ...".
     fn resolve_command(&mut self, program: &str) -> Result<ProgramSource, i32> {
-        // A program on a volume held in a disk image (issue #461): by its
-        // volume's name or an assign onto it, or by a bare name while the
-        // current directory is on one. A bare name that isn't there goes on
-        // to C:, as from a host current directory.
-        if let Some(found) = self.read_device_command(program) {
-            match found {
-                Ok(source) => return Ok(source),
-                Err(code) if program.contains(':') => return Err(code),
-                Err(code) if is_missing(code) => {}
-                Err(code) => return Err(code),
+        // A name with a volume in it is where it says.
+        if program.contains(':') {
+            if let Some(found) = self.read_device_command(program) {
+                return found;
+            }
+            let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
+            return vfs
+                .resolve(program, ResolveMode::MustExist)
+                .map(ProgramSource::Host)
+                .map_err(|e| map_vfs_error(&e));
+        }
+        // A bare name, as a shell looks for one: the current directory, then
+        // the directories of the command path, then C:.
+        //
+        // The current directory: on a volume held in a disk image (issue
+        // #461), or the host's. A directory by that name is not a command.
+        let mut host_error = None;
+        match self.read_device_command(program) {
+            Some(Ok(source)) => return Ok(source),
+            Some(Err(code)) if !is_missing(code) => return Err(code),
+            Some(Err(_)) => {}
+            None => {
+                if let Some(vfs) = self.vfs.as_ref() {
+                    match vfs.resolve(program, ResolveMode::MustExist) {
+                        Ok(path) if path.is_file() => return Ok(ProgramSource::Host(path)),
+                        Ok(_) => {}
+                        Err(crate::vfs::VfsError::DeviceVolume { .. }) => {}
+                        Err(e) => host_error = Some(map_vfs_error(&e)),
+                    }
+                }
             }
         }
-        // C: a multi-assign with a directory on such a volume among its
-        // others: each is tried in turn, as the host's are.
-        if !program.contains(':')
-            && self.vfs.as_ref().and_then(|v| v.assign_target_count("C")) > Some(1)
+        // An entry that can't be read is skipped, as a shell does.
+        for dir in self.command_dirs.clone() {
+            if let Ok(Some(source)) = self.find_in_dir(&dir, program) {
+                return Ok(source);
+            }
+        }
+        // C: -- a multi-assign with a directory on a volume held in a disk
+        // image among its others has each tried in turn, as the host's are.
+        if self.vfs.as_ref().and_then(|v| v.assign_target_count("C")) > Some(1)
             && let Some(targets) = self.vfs.as_ref().and_then(|v| v.assign_target_list("C"))
             && targets.iter().any(|t| self.names_device_volume(t))
         {
             for target in targets {
-                let path = if target.ends_with([':', '/']) {
-                    format!("{target}{program}")
-                } else {
-                    format!("{target}/{program}")
-                };
-                // A target on a volume held in a disk image has to name it:
-                // a relative one is the host's, not the device current
-                // directory's.
-                if target.contains(':')
-                    && self.names_device_volume(&target)
-                    && let Some(found) = self.read_device_command(&path)
-                {
-                    match found {
-                        Ok(source) => return Ok(source),
-                        Err(code) if is_missing(code) => {}
-                        Err(code) => return Err(code),
-                    }
-                } else if let Some(vfs) = self.vfs.as_ref()
-                    && let Ok(host) = vfs.resolve(&path, ResolveMode::MustExist)
-                    && host.is_file()
-                {
-                    return Ok(ProgramSource::Host(host));
+                if let Some(source) = self.find_in_dir(&target, program)? {
+                    return Ok(source);
                 }
             }
-            // Every directory was tried.
-            return Err(ERROR_OBJECT_NOT_FOUND);
+            return Err(host_error.unwrap_or(ERROR_OBJECT_NOT_FOUND));
         }
         // C: may itself be an assign onto such a volume.
-        if !program.contains(':')
-            && let Some(found) = self.read_device_command(&format!("C:{program}"))
-        {
+        if let Some(found) = self.read_device_command(&format!("C:{program}")) {
             match found {
                 Ok(source) => return Ok(source),
                 Err(code) if is_missing(code) => {}
                 Err(code) => return Err(code),
             }
         }
-        let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
-        match vfs.resolve(program, ResolveMode::MustExist) {
-            Ok(path) => Ok(ProgramSource::Host(path)),
-            Err(e) if program.contains(':') => Err(map_vfs_error(&e)),
-            Err(e) => vfs
-                .resolve(&format!("C:{program}"), ResolveMode::MustExist)
-                .map(ProgramSource::Host)
-                .map_err(|_| map_vfs_error(&e)),
+        if let Some(vfs) = self.vfs.as_ref()
+            && let Ok(path) = vfs.resolve(&format!("C:{program}"), ResolveMode::MustExist)
+        {
+            return Ok(ProgramSource::Host(path));
         }
+        Err(host_error.unwrap_or(ERROR_OBJECT_NOT_FOUND))
+    }
+
+    /// `program` in the directory `dir` (an Amiga path), on a volume held in
+    /// a disk image or on the host: the command found, or `None` if it isn't
+    /// there (a missing file, or a directory by that name); `Err` for a real
+    /// failure reading it.
+    fn find_in_dir(&mut self, dir: &str, program: &str) -> Result<Option<ProgramSource>, i32> {
+        let path = if dir.ends_with([':', '/']) {
+            format!("{dir}{program}")
+        } else {
+            format!("{dir}/{program}")
+        };
+        // A directory on such a volume has to name it: a relative one is the
+        // host's, not the device current directory's.
+        if dir.contains(':')
+            && self.names_device_volume(dir)
+            && let Some(found) = self.read_device_command(&path)
+        {
+            return match found {
+                Ok(source) => Ok(Some(source)),
+                Err(code) if is_missing(code) => Ok(None),
+                Err(code) => Err(code),
+            };
+        }
+        Ok(self.vfs.as_ref().and_then(|vfs| {
+            vfs.resolve(&path, ResolveMode::MustExist)
+                .ok()
+                .filter(|host| host.is_file())
+                .map(ProgramSource::Host)
+        }))
+    }
+
+    /// Reads the command path (`cli_CommandDir`) of the process `task` into
+    /// [`DosState::command_dirs`], so a `Path ADD` or `Path RESET` the guest
+    /// has done is what the next command is looked for in. A task without a
+    /// CLI has no command path.
+    pub(crate) fn refresh_command_dirs(&mut self, mem: &dyn AddressSpace, task: u32) {
+        self.command_dirs.clear();
+        if mem.read_u8(task + 8) != crate::exectask::NT_PROCESS {
+            return;
+        }
+        let cli = mem.read_u32(task + crate::exectask::PR_CLI_OFFSET);
+        if cli == 0 {
+            return;
+        }
+        let mut node = mem.read_u32(addr_from_bptr(cli) + crate::exectask::CLI_COMMAND_DIR_OFFSET);
+        let mut dirs = Vec::new();
+        // The list is the guest's: stop at a loop.
+        for _ in 0..1024 {
+            if node == 0 {
+                break;
+            }
+            let at = addr_from_bptr(node);
+            let lock = mem.read_u32(at + 4);
+            if lock != 0
+                && let Ok(name) = self.name_from_lock(addr_from_bptr(lock))
+            {
+                dirs.push(name);
+            }
+            node = mem.read_u32(at);
+        }
+        self.command_dirs = dirs;
+    }
+
+    /// Gives the process `task` the command path `dirs` as its
+    /// `cli_CommandDir`: a lock on each directory, in a node of the chain
+    /// the `Path` command reads and edits. Returns the directories that
+    /// could not be locked, which are left out.
+    pub(crate) fn seed_command_dirs(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        task: u32,
+        dirs: &[String],
+    ) -> Vec<String> {
+        self.command_dirs.clear();
+        if mem.read_u8(task + 8) != crate::exectask::NT_PROCESS {
+            return dirs.to_vec();
+        }
+        let cli = mem.read_u32(task + crate::exectask::PR_CLI_OFFSET);
+        if cli == 0 {
+            return dirs.to_vec();
+        }
+        let mut failed = Vec::new();
+        // Built from the last directory back, each node pointing at the one
+        // after it.
+        let mut next = 0;
+        for dir in dirs.iter().rev() {
+            let Ok(lock) = self.lock(heap, mem, dir, crate::doslock::SHARED_LOCK) else {
+                failed.push(dir.clone());
+                continue;
+            };
+            let Ok(node) = heap.alloc(mem, 8) else {
+                self.unlock(heap, addr_from_bptr(lock));
+                failed.push(dir.clone());
+                continue;
+            };
+            mem.write_u32(node, next);
+            mem.write_u32(node + 4, lock);
+            next = bptr_from_addr(node);
+        }
+        failed.reverse();
+        mem.write_u32(
+            addr_from_bptr(cli) + crate::exectask::CLI_COMMAND_DIR_OFFSET,
+            next,
+        );
+        // As the guest now has them: by the names the locks give, which a
+        // relative directory takes from where it was when it was locked.
+        self.refresh_command_dirs(mem, task);
+        failed
     }
 
     /// `name` read as a program off a volume held in a disk image, named by
@@ -1352,6 +1466,7 @@ impl DosState {
                 HashMap::new()
             },
             device_cwd,
+            command_dirs: self.command_dirs.clone(),
         };
         Ok(runner(&request))
     }
@@ -1470,6 +1585,7 @@ fn system_tag_list_handler<C: Cpu + 'static>(
         crate::exectask::tag_data(ctx.mem, tags, SYS_ASYNCH).is_some_and(|value| value != 0);
     let copy_vars = crate::exectask::tag_data(ctx.mem, tags, crate::exectask::NP_COPYVARS)
         .is_none_or(|value| value != 0);
+    ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
     let code = if asynch {
         match start_system_child(ctx, &command_line, tags, copy_vars) {
             Ok(()) => 0,
@@ -1568,10 +1684,16 @@ fn start_system_child<C: Cpu>(
         cli_command_name: Some(program.to_string()),
         seglist,
     };
-    if crate::exectask::spawn_process(ctx, spec).is_none() {
+    let Some(child) = crate::exectask::spawn_process(ctx, spec) else {
         let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist);
         return Err(ERROR_NO_FREE_STORE);
-    }
+    };
+    // The command's CLI starts with its caller's command path, as a shell's
+    // command does. `seed_command_dirs` leaves the caller's own list as it
+    // was in `command_dirs`.
+    let dirs = ctx.dos.command_dirs.clone();
+    ctx.dos.seed_command_dirs(ctx.heap, ctx.mem, child, &dirs);
+    ctx.dos.command_dirs = dirs;
     Ok(())
 }
 
@@ -1584,6 +1706,7 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     let _input_bptr = ctx.cpu.data_register(DataRegister(2)); // unused: see module docs
     let _output_bptr = ctx.cpu.data_register(DataRegister(3)); // unused: see module docs
     let command_line = crate::guestmem::guest_name(&read_c_string(ctx.mem, cmd_ptr));
+    ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
     let ok = ctx.dos.execute(&command_line);
     // A command that ejected a disk causes this runtime's change
     // interrupts as the call returns, not at its next request on the unit.
@@ -2557,6 +2680,132 @@ mod tests {
         assert!(
             matches!(&seen[1].0, ProgramSource::Device { name, .. } if name == "DH0:sub/nested.txt")
         );
+    }
+
+    #[test]
+    fn a_bare_command_is_looked_for_in_the_command_path_before_c() {
+        let (mut dos, seen) = device_system();
+        // C: has it too (the same file), and the path is searched first.
+        dos.vfs
+            .as_mut()
+            .unwrap()
+            .set_assign("C", vec!["DH0:".to_string()]);
+        dos.command_dirs = vec!["DH0:sub".to_string()];
+        assert_eq!(dos.system("nested.txt", true), 7);
+        // Not in the path: on to C:.
+        assert_eq!(dos.system("readme.txt", true), 7);
+        // Nowhere.
+        assert_eq!(dos.system("nowhere-at-all", true), -1);
+        let seen = seen.borrow();
+        let names: Vec<_> = seen.iter().map(|(p, _)| p.display()).collect();
+        assert_eq!(names, ["DH0:sub/nested.txt", "DH0:readme.txt"]);
+    }
+
+    #[test]
+    fn the_current_directory_comes_before_the_command_path_and_dirs_are_in_order() {
+        let (mut dos, seen) = device_system();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x8000);
+        // Both directories hold a `nested.txt`? Only `sub` does; `DH0:` has
+        // `readme.txt`. The path lists the root first, so `readme.txt` is
+        // found there, and `nested.txt` after it, in `sub`.
+        dos.command_dirs = vec!["DH0:".to_string(), "DH0:sub".to_string()];
+        assert_eq!(dos.system("readme.txt", true), 7);
+        assert_eq!(dos.system("nested.txt", true), 7);
+        // With the current directory on the volume, a name there wins over
+        // the path (`sub` is current: its own `nested.txt`).
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", crate::doslock::SHARED_LOCK)
+            .unwrap();
+        dos.current_dir(addr_from_bptr(sub)).unwrap();
+        dos.command_dirs = vec!["DH0:".to_string()];
+        assert_eq!(dos.system("nested.txt", true), 7);
+        let seen = seen.borrow();
+        let names: Vec<_> = seen.iter().map(|(p, _)| p.display()).collect();
+        assert_eq!(
+            names,
+            ["DH0:readme.txt", "DH0:sub/nested.txt", "DH0:sub/nested.txt"]
+        );
+    }
+
+    #[test]
+    fn a_host_directory_in_the_command_path_is_searched_and_skips_a_directory() {
+        let (mut dos, seen) = device_system();
+        let dir = std::env::temp_dir().join(format!("volamos-cmdpath-{}", std::process::id()));
+        fs::create_dir_all(dir.join("both")).unwrap(); // a directory, not a command
+        fs::write(dir.join("hostcmd"), tiny_single_hunk_file()).unwrap();
+        let sys_dir = format!("SYS:{}", dir.file_name().unwrap().to_string_lossy());
+        dos.command_dirs = vec![sys_dir, "DH0:".to_string()];
+        let host = dos.system("hostcmd", true);
+        // `both` is a directory in the first path entry: not a command, so
+        // the search goes on (and finds nothing named so on the image).
+        let dir_only = dos.system("both", true);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((host, dir_only), (7, -1));
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 1);
+        assert!(matches!(&seen[0].0, ProgramSource::Host(p) if p.ends_with("hostcmd")));
+    }
+
+    /// A process task with a CLI, for the command path's guest list.
+    fn process_with_cli(mem: &mut FlatMemory) -> u32 {
+        let (task, cli) = (0x6000u32, 0x6100u32);
+        mem.write_u8(task + 8, crate::exectask::NT_PROCESS);
+        mem.write_u32(task + crate::exectask::PR_CLI_OFFSET, bptr_from_addr(cli));
+        task
+    }
+
+    #[test]
+    fn the_command_path_is_a_cli_command_dir_list_a_guest_can_edit() {
+        let (mut dos, _) = device_system();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x8000);
+        let task = process_with_cli(&mut mem);
+        let failed = dos.seed_command_dirs(
+            &mut heap,
+            &mut mem,
+            task,
+            &[
+                "DH0:sub".to_string(),
+                "NOPE:x".to_string(),
+                "DH0:".to_string(),
+            ],
+        );
+        assert_eq!(
+            failed,
+            ["NOPE:x"],
+            "a directory that can't be locked is left out"
+        );
+        // What the `Path` command reads: two nodes, in order.
+        let head = mem.read_u32(0x6100 + crate::exectask::CLI_COMMAND_DIR_OFFSET);
+        assert_ne!(head, 0);
+        dos.command_dirs.clear();
+        dos.refresh_command_dirs(&mem, task);
+        assert_eq!(dos.command_dirs, ["DH0:sub", "DH0:"]);
+
+        // `Path RESET`: the guest empties the list.
+        mem.write_u32(0x6100 + crate::exectask::CLI_COMMAND_DIR_OFFSET, 0);
+        dos.refresh_command_dirs(&mem, task);
+        assert!(dos.command_dirs.is_empty());
+
+        // `Path ADD DH0:sub`: a node with a lock the guest took.
+        let lock = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", crate::doslock::SHARED_LOCK)
+            .unwrap();
+        let node = heap.alloc(&mut mem, 8).unwrap();
+        mem.write_u32(node, 0);
+        mem.write_u32(node + 4, lock);
+        mem.write_u32(
+            0x6100 + crate::exectask::CLI_COMMAND_DIR_OFFSET,
+            bptr_from_addr(node),
+        );
+        dos.refresh_command_dirs(&mem, task);
+        assert_eq!(dos.command_dirs, ["DH0:sub"]);
+
+        // A plain task (no CLI) has no command path, not the last one's.
+        mem.write_u8(0x6000 + 8, 1);
+        dos.refresh_command_dirs(&mem, task);
+        assert!(dos.command_dirs.is_empty());
     }
 
     #[test]

@@ -516,6 +516,10 @@ pub struct DosState {
     /// carries back on every subsequent overlay-node load) -- see
     /// `crate::dosseg`'s module docs.
     pub(crate) overlay_roots: HashMap<u32, crate::dosseg::OverlayRootState>,
+    /// The directories a bare command name is looked for in between the
+    /// current directory and `C:`: the calling process's `cli_CommandDir`
+    /// as [`DosState::refresh_command_dirs`] last read it, as Amiga paths.
+    pub(crate) command_dirs: Vec<String>,
     /// Currently loaded overlay nodes, keyed by the `BPTR` of each node's
     /// first segment (also a key of `seglists`) -- see `crate::dosseg`'s
     /// module docs on `UnLoadSeg` for overlay executables.
@@ -687,6 +691,7 @@ impl DosState {
             next_lock_id: 0,
             seglists: HashMap::new(),
             overlay_roots: HashMap::new(),
+            command_dirs: Vec::new(),
             overlay_nodes: HashMap::new(),
             overlay_root_tables: HashMap::new(),
             system_runner: None,

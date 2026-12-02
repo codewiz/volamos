@@ -510,6 +510,10 @@ pub const PR_EXITDATA_OFFSET: u32 = 200;
 /// `cli_CommandDir` 8): the return code of the last command the CLI ran.
 /// A process with its own CLI has it set to its return code as it ends.
 pub(crate) const CLI_RETURN_CODE_OFFSET: u32 = 12;
+/// `cli_CommandDir`: `BPTR`, offset 8 within `struct CommandLineInterface`:
+/// the head of the command search path, a chain of two-longword nodes
+/// (`BPTR` next, `BPTR` lock on a directory) that the `Path` command edits.
+pub(crate) const CLI_COMMAND_DIR_OFFSET: u32 = 8;
 /// `pr_Arguments`: `STRPTR`, offset 204 (`pr_HomeDir` 188 + 4, `pr_Flags`
 /// 192, `pr_ExitCode` 196, `pr_ExitData` 200, `pr_Arguments` 204). Per
 /// `<dos/dosextens.h>`: "Arguments passed to the process at start".
@@ -1706,6 +1710,22 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     // that too.
     let cli = crate::guestmem::addr_from_bptr(ctx.mem.read_u32(task + PR_CLI_OFFSET));
     if cli != 0 {
+        // Its command path (`cli_CommandDir`) goes with it: the lock and the
+        // node of each directory (`seed_command_dirs`, or a `Path ADD`).
+        let mut node = ctx.mem.read_u32(cli + CLI_COMMAND_DIR_OFFSET);
+        for _ in 0..1024 {
+            if node == 0 {
+                break;
+            }
+            let at = crate::guestmem::addr_from_bptr(node);
+            let (next, lock) = (ctx.mem.read_u32(at), ctx.mem.read_u32(at + 4));
+            if lock != 0 {
+                ctx.dos
+                    .unlock(ctx.heap, crate::guestmem::addr_from_bptr(lock));
+            }
+            let _ = ctx.heap.free(at);
+            node = next;
+        }
         let name_bstr =
             crate::guestmem::addr_from_bptr(ctx.mem.read_u32(cli + CLI_COMMAND_NAME_OFFSET));
         ctx.heap

@@ -2771,6 +2771,9 @@ pub struct SharedMounts {
     /// ([`crate::dosseg::SystemRequest::device_cwd`]), which a
     /// [`Runtime::shared_mounts`] taken before the guest ran does not know.
     pub cwd: Option<(usize, u32)>,
+    /// The command path (`cli_CommandDir`) a child's CLI starts with, as
+    /// Amiga paths ([`crate::dosseg::SystemRequest::command_dirs`]).
+    pub command_dirs: Vec<String>,
 }
 
 /// Ties a [`Cpu`] backend, its guest memory, and a [`LibraryTable`]
@@ -4881,6 +4884,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             disks: self.shared_disks(),
             volumes: self.dos.device_volumes(),
             cwd: self.dos.dev_cwd(),
+            command_dirs: self.dos.command_dirs.clone(),
         }
     }
 
@@ -4894,7 +4898,22 @@ impl<C: Cpu + 'static> Runtime<C> {
         if let Some((vol, handle)) = mounts.cwd {
             self.dos.dev_adopt_cwd(vol, handle);
         }
+        // After the volumes: a directory on one can be locked.
+        for dir in self.set_command_dirs(&mounts.command_dirs) {
+            eprintln!("volamos: warning: command path: can't lock {dir}");
+        }
         Ok(())
+    }
+
+    /// Gives the initial process the command path `dirs` (Amiga paths): its
+    /// `cli_CommandDir`, which the `Path` command shows and edits, and which
+    /// a bare command name given to `System()`/`Execute()`/`Run` is looked
+    /// for in after the current directory and before `C:`. Returns the
+    /// directories that could not be locked, which are left out. After the
+    /// volumes and any disk images are in place.
+    pub fn set_command_dirs(&mut self, dirs: &[String]) -> Vec<String> {
+        self.dos
+            .seed_command_dirs(&mut self.heap, &mut self.mem, self.task, dirs)
     }
 
     /// Mutable access to the guest heap, so handlers/tests can allocate

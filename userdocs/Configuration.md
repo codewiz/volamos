@@ -43,6 +43,7 @@ Each key mirrors a [CLI Reference](CLI-Reference.md) flag directly:
 | `DISK` | `-D`/`--disk` | `IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,mountall]`, repeatable; a relative `IMAGE` is taken from the config file's directory |
 | `ASSIGN` | `-a`/`--assign` | `NAME:target[+target...]`, repeatable |
 | `READ_ONLY` | `--read-only` | a volume or assign `NAME`, repeatable; see [Read-only volumes](Volumes-and-Assigns.md#read-only-volumes-read-only) |
+| `PATH` | `--path` | an Amiga directory for the command search path, repeatable; see [`--path`](CLI-Reference.md#-path-dir) |
 | `VAR` | `--var` | `NAME=VALUE` (so `VAR=NAME=VALUE`), repeatable |
 | `CWD` | `--cwd` | |
 | `AUTO_ASSIGN` | `--auto-assign` | |
@@ -139,6 +140,10 @@ same name wins) while `LIBS:` still resolves to
 `/home/me/amiga/libs` (only the global file mentions it, so it applies
 unchanged). Adding `-V SYS:/tmp/override` on the command line would
 win over both, same as any other flag.
+
+`PATH` entries from every source all apply too, the highest-precedence
+source's directories first (the command line, then `./.volamos`, and so on
+down), so a project can put its own tools ahead of a global setting.
 
 `VAR` works the same way: every source's variables are set, and where
 the same name appears in more than one source, the higher-precedence

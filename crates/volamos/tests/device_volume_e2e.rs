@@ -387,3 +387,86 @@ fn system_runs_an_overlay_executable_stored_on_a_host_volume() {
         .expect("failed to run the volamos binary");
     assert_eq!(output.status.code(), Some(42), "{output:?}");
 }
+
+/// The `systest` fixture with its command `TEST:echoargs sys arg` changed to
+/// the bare `echoargs sys arg` (padded with NULs to the same length, so
+/// nothing after it moves).
+fn systest_with_a_bare_command(dir: &TempDir) -> PathBuf {
+    let mut bytes = fs::read(SYSTEST).unwrap();
+    let old = b"TEST:echoargs sys arg";
+    let at = bytes
+        .windows(old.len())
+        .position(|w| w == old)
+        .expect("systest holds its command line");
+    let new = b"echoargs sys arg";
+    bytes[at..at + new.len()].copy_from_slice(new);
+    bytes[at + new.len()..at + old.len()].fill(0);
+    let path = dir.path().join("systest-bare");
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn a_bare_command_is_found_in_the_command_path_on_an_image() {
+    let dir = TempDir::new("path-image");
+    let image = make_adf_with_echoargs(&dir, "progs.adf");
+    let program = systest_with_a_bare_command(&dir);
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_volamos"))
+            .env("HOME", dir.path())
+            .current_dir(dir.path())
+            .args(["-D", &format!("{},mount=TEST", image.display())])
+            .args(extra)
+            .arg(&program)
+            .output()
+            .expect("failed to run the volamos binary")
+    };
+    // Not in the current directory or in C:, so not found...
+    assert_eq!(run(&[]).status.code(), Some(99));
+    // ...until the image's root is on the command path.
+    let output = run(&["--path", "TEST:"]);
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("sys arg \n"));
+}
+
+#[test]
+fn path_in_a_config_file_adds_command_directories_on_the_host_too() {
+    let dir = TempDir::new("path-config");
+    let progs = dir.path().join("progs");
+    fs::create_dir(&progs).unwrap();
+    fs::copy(ECHOARGS, progs.join("echoargs")).unwrap();
+    let program = systest_with_a_bare_command(&dir);
+    fs::write(
+        dir.path().join(".volamos"),
+        format!("VOLUME=TOOLS:{}\nPATH=TOOLS:\n", progs.display()),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .arg(&program)
+        .output()
+        .expect("failed to run the volamos binary");
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("sys arg \n"));
+}
+
+#[test]
+fn a_path_directory_that_cannot_be_locked_is_a_warning_not_an_error() {
+    let dir = TempDir::new("path-missing");
+    let program = systest_with_a_bare_command(&dir);
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .args(["--path", "NOWHERE:bin"])
+        .arg(&program)
+        .output()
+        .expect("failed to run the volamos binary");
+    // The command isn't anywhere, but the run was not refused.
+    assert_eq!(output.status.code(), Some(99), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("can't lock NOWHERE:bin"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
