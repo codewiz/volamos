@@ -91,7 +91,7 @@ const GVF_DONT_NULL_TERM: u32 = 0x0800;
 /// Reads global variable `name`'s content from `ENV:name` on `vfs`.
 fn global_get(vfs: Option<&Vfs>, name: &[u8]) -> Result<Vec<u8>, i32> {
     let vfs = vfs.ok_or(ERROR_OBJECT_NOT_FOUND)?;
-    let amiga_path = format!("ENV:{}", String::from_utf8_lossy(name));
+    let amiga_path = format!("ENV:{}", crate::guestmem::guest_name(name));
     let resolved = vfs
         .resolve_with_amiga_path(&amiga_path, ResolveMode::MustExist)
         .map_err(|e| map_vfs_error(&e))?;
@@ -102,7 +102,7 @@ fn global_get(vfs: Option<&Vfs>, name: &[u8]) -> Result<Vec<u8>, i32> {
 /// creating or overwriting the file.
 fn global_set(vfs: Option<&Vfs>, name: &[u8], content: &[u8]) -> Result<(), i32> {
     let vfs = vfs.ok_or(ERROR_OBJECT_NOT_FOUND)?;
-    let amiga_path = format!("ENV:{}", String::from_utf8_lossy(name));
+    let amiga_path = format!("ENV:{}", crate::guestmem::guest_name(name));
     let resolved = vfs
         .resolve_with_amiga_path(&amiga_path, ResolveMode::ParentMustExist)
         .map_err(|e| map_vfs_error(&e))?;
@@ -117,7 +117,7 @@ fn global_set(vfs: Option<&Vfs>, name: &[u8], content: &[u8]) -> Result<(), i32>
 /// is not an error here.
 fn global_delete(vfs: Option<&Vfs>, name: &[u8]) -> Result<(), i32> {
     let vfs = vfs.ok_or(ERROR_OBJECT_NOT_FOUND)?;
-    let amiga_path = format!("ENV:{}", String::from_utf8_lossy(name));
+    let amiga_path = format!("ENV:{}", crate::guestmem::guest_name(name));
     let resolved = match vfs.resolve_with_amiga_path(&amiga_path, ResolveMode::MustExist) {
         Ok(resolved) => resolved,
         Err(_) => return Ok(()),
@@ -578,6 +578,21 @@ mod tests {
         })
         .expect("build vfs");
         (FlatMemory::new(0x1000), DosState::new(Some(vfs)), tmp)
+    }
+
+    #[test]
+    fn a_latin1_global_name_is_a_file_of_that_name_in_env() {
+        let (mut mem, mut dos, tmp) = setup_with_env();
+        write_c_string(&mut mem, 0x100, b"caf\xE9");
+        write_c_string(&mut mem, 0x200, b"x");
+        set_var(&mem, &mut dos, 0x100, 0x200, -1, GVF_GLOBAL_ONLY).expect("set should succeed");
+        let names: Vec<String> = fs::read_dir(tmp.path().join("env"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["caf\u{e9}"], "not caf\u{fffd}");
+        let len = get_var(&mut mem, &mut dos, 0x100, 0x300, 8, GVF_GLOBAL_ONLY).unwrap();
+        assert_eq!(len, 1);
     }
 
     #[test]

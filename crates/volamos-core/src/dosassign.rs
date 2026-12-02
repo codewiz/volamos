@@ -60,7 +60,7 @@ const MAX_ASSIGN_NAME_LEN: usize = 30;
 fn assign_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let lock_bptr = ctx.cpu.data_register(DataRegister(2));
-    let name = String::from_utf8_lossy(&read_c_string(ctx.mem, name_ptr)).into_owned();
+    let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
 
     let result = (|| -> Result<(), i32> {
         if name.len() > MAX_ASSIGN_NAME_LEN {

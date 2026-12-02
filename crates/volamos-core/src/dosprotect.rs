@@ -102,7 +102,7 @@ pub(crate) fn set_protection(dos: &DosState, name: &str, mask: u32) -> Result<()
 fn set_protection_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let mask = ctx.cpu.data_register(DataRegister(2));
-    let name = String::from_utf8_lossy(&read_c_string(ctx.mem, name_ptr)).into_owned();
+    let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
 
     match set_protection(ctx.dos, &name, mask) {
         Ok(()) => ctx.cpu.set_data_register(DataRegister(0), DOSTRUE),

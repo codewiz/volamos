@@ -1209,7 +1209,7 @@ fn loadseg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
         ctx.dos
             .load_overlay_node(ctx.heap, ctx.mem, table_bptr, fh_bptr)
     } else {
-        let name = String::from_utf8_lossy(&read_c_string(ctx.mem, name_ptr)).into_owned();
+        let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
         ctx.dos.load_seg(ctx.heap, ctx.mem, &name)
     };
     match result {
@@ -1271,7 +1271,7 @@ fn system_tag_list_handler<C: Cpu + 'static>(
 ) -> Result<(), DispatchError> {
     let cmd_ptr = ctx.cpu.data_register(DataRegister(1));
     let tags = ctx.cpu.data_register(DataRegister(2));
-    let command_line = String::from_utf8_lossy(&read_c_string(ctx.mem, cmd_ptr)).into_owned();
+    let command_line = crate::guestmem::guest_name(&read_c_string(ctx.mem, cmd_ptr));
 
     let asynch =
         crate::exectask::tag_data(ctx.mem, tags, SYS_ASYNCH).is_some_and(|value| value != 0);
@@ -1386,7 +1386,7 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     let cmd_ptr = ctx.cpu.data_register(DataRegister(1));
     let _input_bptr = ctx.cpu.data_register(DataRegister(2)); // unused: see module docs
     let _output_bptr = ctx.cpu.data_register(DataRegister(3)); // unused: see module docs
-    let command_line = String::from_utf8_lossy(&read_c_string(ctx.mem, cmd_ptr)).into_owned();
+    let command_line = crate::guestmem::guest_name(&read_c_string(ctx.mem, cmd_ptr));
     let ok = ctx.dos.execute(&command_line);
     // A command that ejected a disk causes this runtime's change
     // interrupts as the call returns, not at its next request on the unit.

@@ -1464,6 +1464,20 @@ pub fn guest_range_mapped(mem: &dyn AddressSpace, addr: u32, len: u64) -> bool {
     }
 }
 
+/// A file or volume name the guest passed in, as text for the host-path
+/// layer. Valid UTF-8 is kept as it is, which is what a UTF-8 aware program
+/// (or a cross-compiled one) passes and always came through unchanged; any
+/// other byte string is read as Latin-1, the character set of an Amiga disk,
+/// so that `0xE9` is `\u{e9}` and not U+FFFD. A lossy UTF-8 decode turned every
+/// such byte into U+FFFD, and the file could neither be found nor created
+/// under its name (issue #461).
+pub fn guest_name(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
 /// Reads a NUL-terminated string starting at `addr` out of guest memory.
 /// The terminator is not included in the returned bytes.
 pub fn read_c_string(mem: &dyn AddressSpace, addr: u32) -> Vec<u8> {
@@ -1995,6 +2009,7 @@ mod layout_heap_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::memory::FlatMemory;
     use crate::sanitize::{PoisonReason, ShadowState};
 
@@ -2558,5 +2573,28 @@ mod tests {
         assert!(!guest_range_mapped(&mem, 0x10, 0x1000));
         assert!(!guest_range_mapped(&mem, 0x10, u64::from(u32::MAX)));
         assert!(!guest_range_mapped(&mem, 0, 1 << 32), "wider than u32");
+    }
+
+    #[test]
+    fn a_guest_name_keeps_utf8_and_reads_anything_else_as_latin1() {
+        assert_eq!(guest_name(b"plain.txt"), "plain.txt");
+        assert_eq!(
+            guest_name("caf\u{e9}".as_bytes()),
+            "caf\u{e9}",
+            "valid UTF-8 as it is"
+        );
+        assert_eq!(
+            guest_name(b"caf\xE9"),
+            "caf\u{e9}",
+            "a lone 0xE9 is e-acute"
+        );
+        assert_eq!(
+            guest_name(b"\xC3"),
+            "\u{c3}",
+            "a truncated UTF-8 sequence is Latin-1"
+        );
+        assert_eq!(guest_name(b"a\xFFb"), "a\u{ff}b");
+        assert_eq!(guest_name(b""), "");
+        assert!(!guest_name(b"\x80\x81\xFE").contains('\u{fffd}'));
     }
 }

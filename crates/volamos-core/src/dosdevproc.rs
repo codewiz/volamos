@@ -156,7 +156,7 @@ fn get_device_proc(
 fn get_device_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let prev = ctx.cpu.data_register(DataRegister(2));
-    let name = String::from_utf8_lossy(&read_c_string(ctx.mem, name_ptr)).into_owned();
+    let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
 
     match get_device_proc(ctx.heap, ctx.mem, ctx.dos, &name, prev) {
         Ok(addr) => ctx.cpu.set_data_register(DataRegister(0), addr),

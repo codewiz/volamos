@@ -399,7 +399,7 @@ fn match_first(
     pat_bytes: &[u8],
     ap_addr: u32,
 ) -> Result<(), i32> {
-    let pat_str = String::from_utf8_lossy(pat_bytes).into_owned();
+    let pat_str = crate::guestmem::guest_name(pat_bytes);
     let split_idx = pat_str.rfind([':', '/']);
     let (dir_part, display_dir_part, name_part) = match split_idx {
         Some(i) => {
@@ -425,8 +425,15 @@ fn match_first(
             (ensure_trailing_sep(&cwd), String::new(), pat_str.as_str())
         }
     };
+    // A name on a volume held in a disk image is Latin-1, so the pattern is
+    // too; a host name is UTF-8.
+    let pattern_bytes = if dos.names_device_volume(&pat_str) {
+        crate::dosdev::latin1_bytes(name_part)
+    } else {
+        name_part.as_bytes().to_vec()
+    };
     let (pattern_node, has_wild) =
-        dospattern::parse(name_part.as_bytes()).map_err(|_| crate::dosargs::ERROR_BAD_TEMPLATE)?;
+        dospattern::parse(&pattern_bytes).map_err(|_| crate::dosargs::ERROR_BAD_TEMPLATE)?;
 
     if !has_wild {
         let bptr = dos
@@ -998,6 +1005,17 @@ mod tests {
         );
         match_end(&mut heap, &mut mem, &mut dos, ap);
         assert!(dos.locks.is_empty() && dos.dev.locks.is_empty());
+    }
+
+    #[test]
+    fn a_latin1_pattern_matches_a_latin1_name_on_a_device_volume() {
+        let (mut heap, mut mem, mut dos) = setup_device();
+        let ap = alloc_ap(&mut heap, &mut mem, 64);
+        // The guest's bytes: 0xE9 then a wildcard.
+        match_first(&mut heap, &mut mem, &mut dos, b"DH0:\xE9#?", ap).expect("match");
+        assert_eq!(fib_name(&mem, ap), b"\xE9dit.txt");
+        assert_eq!(read_c_string(&mem, ap + AP_BUF_OFFSET), b"DH0:\xE9dit.txt");
+        match_end(&mut heap, &mut mem, &mut dos, ap);
     }
 
     #[test]

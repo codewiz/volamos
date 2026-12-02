@@ -24,7 +24,7 @@ const DOSFALSE: u32 = 0;
 fn set_comment_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let comment_ptr = ctx.cpu.data_register(DataRegister(2));
-    let name = String::from_utf8_lossy(&read_c_string(ctx.mem, name_ptr)).into_owned();
+    let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     let comment = read_c_string(ctx.mem, comment_ptr);
 
     let result = (|| -> Result<(), i32> {

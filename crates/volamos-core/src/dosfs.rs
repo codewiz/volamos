@@ -43,7 +43,7 @@ fn is_file_system_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
     } else {
         match &ctx.dos.vfs {
             Some(vfs) => {
-                let name = String::from_utf8_lossy(&path);
+                let name = crate::guestmem::guest_name(&path);
                 vfs.resolve(&name, ResolveMode::ParentMustExist).is_ok()
             }
             None => false,

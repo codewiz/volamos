@@ -1559,7 +1559,7 @@ impl DosState {
 /// `Open` (`D1` = name `CString*`, `D2` = access mode). `D0` = BPTR or 0.
 fn open_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
-    let name = String::from_utf8_lossy(&read_c_string(ctx.mem, name_ptr)).into_owned();
+    let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     let mode = ctx.cpu.data_register(DataRegister(2)) as i32;
     let mode_label = match mode {
         MODE_OLDFILE => "MODE_OLDFILE",
@@ -3144,6 +3144,52 @@ mod tests {
         assert_eq!(n, 5);
         assert!(dos.close(&mut heap, addr));
         assert_eq!(fs::read(tmp.path().join("new.txt")).unwrap(), b"hello");
+    }
+
+    /// Runs `Open(name, MODE_NEWFILE)` with the raw `name` bytes, in a runtime
+    /// whose `SYS:` is `tmp`, so that what the host sees can be looked at.
+    fn guest_creates_file_named(tmp: &TempDir, name: &[u8]) -> u32 {
+        let mut name = name.to_vec();
+        name.push(0);
+        let mut words = Vec::new();
+        let name_idx = words.len();
+        words.push(move_imm_to_d(1)); // D1 = name (patched below)
+        words.push(0);
+        words.push(0);
+        push_move_imm_to_d(&mut words, 2, MODE_NEWFILE as u32);
+        push_jsr(&mut words, 6, -30); // Open(a6): D0 = BPTR or 0
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+        let mut rt = runtime_with_program_and_extra(&words, name_addr, &name, Some(tmp.path()));
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed") as u32
+    }
+
+    #[test]
+    fn end_to_end_a_latin1_file_name_is_created_under_that_name_not_u_fffd() {
+        let tmp = TempDir::new("latin1-name");
+        // `SYS:caf` 0xE9 `.txt`: the byte string a Latin-1 program passes.
+        assert_ne!(guest_creates_file_named(&tmp, b"SYS:caf\xE9.txt"), 0);
+        let names: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["caf\u{e9}.txt"], "not caf\u{fffd}.txt");
+    }
+
+    #[test]
+    fn end_to_end_a_utf8_file_name_is_created_as_it_always_was() {
+        let tmp = TempDir::new("utf8-name");
+        assert_ne!(
+            guest_creates_file_named(&tmp, "SYS:caf\u{e9}.txt".as_bytes()),
+            0
+        );
+        let names: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["caf\u{e9}.txt"]);
     }
 
     #[test]

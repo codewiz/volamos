@@ -250,14 +250,16 @@ pub(crate) fn read_sidecar(target: &Path) -> Option<Meta> {
 /// Writes/overwrites `target`'s `.uaem` sidecar.
 pub(crate) fn write_sidecar(target: &Path, meta: &Meta) -> std::io::Result<()> {
     let flags = prot_to_flags(meta.prot);
-    let mut line = String::from_utf8_lossy(&flags).into_owned();
-    line.push(' ');
-    line.push_str(&format_timestamp(meta.date.0, meta.date.1, meta.date.2));
+    // Bytes, not text: a comment is whatever the guest gave (Latin-1, say),
+    // and read_sidecar returns the same bytes.
+    let mut line = flags.to_vec();
+    line.push(b' ');
+    line.extend_from_slice(format_timestamp(meta.date.0, meta.date.1, meta.date.2).as_bytes());
     if let Some(comment) = &meta.comment {
-        line.push(' ');
-        line.push_str(&String::from_utf8_lossy(comment));
+        line.push(b' ');
+        line.extend_from_slice(comment);
     }
-    line.push('\n');
+    line.push(b'\n');
     std::fs::write(sidecar_path(target), line)
 }
 
@@ -385,6 +387,19 @@ mod tests {
         let target = tmp.path().join("f.txt");
         fs::write(sidecar_path(&target), b"not a valid uaem line\n").unwrap();
         assert!(read_sidecar(&target).is_none());
+    }
+
+    #[test]
+    fn a_comment_with_latin1_bytes_round_trips_unchanged() {
+        let tmp = TempDir::new("write-read-latin1");
+        let target = tmp.path().join("f.txt");
+        let meta = Meta {
+            prot: 0,
+            date: (1, 2, 3),
+            comment: Some(b"caf\xE9 \xFF".to_vec()),
+        };
+        write_sidecar(&target, &meta).unwrap();
+        assert_eq!(read_sidecar(&target).unwrap(), meta);
     }
 
     #[test]

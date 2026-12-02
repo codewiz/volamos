@@ -886,6 +886,12 @@ impl DosState {
         )))
     }
 
+    /// Whether `name` is on a volume held in a disk image: names one, or has
+    /// no volume part while the current directory is on one.
+    pub(crate) fn names_device_volume(&self, name: &str) -> bool {
+        self.dev_target(name).is_some()
+    }
+
     /// Whether `addr` is a lock on a device volume.
     pub(crate) fn is_device_lock(&self, addr: u32) -> bool {
         self.dev.locks.contains_key(&addr)
@@ -1595,6 +1601,26 @@ mod tests {
         );
         let root = dos.parent_of_fh(&mut heap, &mut mem, top);
         assert_eq!(dos.name_from_lock(addr_from_bptr(root)).unwrap(), "DH0:");
+    }
+
+    #[test]
+    fn a_latin1_name_the_guest_passes_is_found_on_the_volume() {
+        use crate::guestmem::guest_name;
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        // The test volume has a file whose name starts with the byte 0xE9.
+        let by_bytes = guest_name(b"DH0:\xE9dit.txt");
+        assert_eq!(by_bytes, "DH0:\u{e9}dit.txt", "read as Latin-1, not U+FFFD");
+        let lock = dos.lock(&mut heap, &mut mem, &by_bytes, SHARED_LOCK);
+        assert!(lock.is_ok(), "{lock:?}");
+        // The same name as UTF-8 (a UTF-8 aware program) finds it too.
+        let utf8 = guest_name("DH0:\u{e9}dit.txt".as_bytes());
+        assert!(dos.lock(&mut heap, &mut mem, &utf8, SHARED_LOCK).is_ok());
+        // And it can be opened and read by that name.
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, &by_bytes, MODE_OLDFILE)
+                .unwrap(),
+        );
+        assert_eq!(dos.read(fh, 64).unwrap(), b"accented name");
     }
 
     #[test]

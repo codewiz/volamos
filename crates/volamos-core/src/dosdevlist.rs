@@ -380,10 +380,9 @@ fn find_dos_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
     let name = if name_ptr == 0 {
         None
     } else {
-        Some(
-            String::from_utf8_lossy(&crate::guestmem::read_c_string(ctx.mem, name_ptr))
-                .into_owned(),
-        )
+        Some(crate::guestmem::guest_name(
+            &crate::guestmem::read_c_string(ctx.mem, name_ptr),
+        ))
     };
     let result = find_dos_entry(ctx.mem, dlist, name.as_deref(), flags);
     ctx.cpu.set_data_register(DataRegister(0), result);

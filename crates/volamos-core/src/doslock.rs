@@ -1309,7 +1309,7 @@ pub(crate) fn fill_fib(
 /// `0` (+`IoErr()` set).
 fn lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
-    let name = String::from_utf8_lossy(&read_c_string(ctx.mem, name_ptr)).into_owned();
+    let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     let access_mode = ctx.cpu.data_register(DataRegister(2)) as i32;
     match ctx.dos.lock(ctx.heap, ctx.mem, &name, access_mode) {
         Ok(bptr) => ctx.cpu.set_data_register(DataRegister(0), bptr),
@@ -1325,7 +1325,7 @@ fn lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
 /// [`EXCLUSIVE_LOCK`] on the new directory) or `0` (+`IoErr()` set).
 fn create_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
-    let name = String::from_utf8_lossy(&read_c_string(ctx.mem, name_ptr)).into_owned();
+    let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     match ctx.dos.create_dir(ctx.heap, ctx.mem, &name) {
         Ok(bptr) => ctx.cpu.set_data_register(DataRegister(0), bptr),
         Err(code) => {
@@ -1352,7 +1352,7 @@ fn same_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 /// (+ `IoErr()` set on failure).
 fn delete_file_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
-    let name = String::from_utf8_lossy(&read_c_string(ctx.mem, name_ptr)).into_owned();
+    let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     match ctx.dos.delete_file(&name) {
         Ok(()) => ctx.cpu.set_data_register(DataRegister(0), DOSTRUE),
         Err(code) => {
@@ -1368,8 +1368,8 @@ fn delete_file_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 fn rename_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let old_ptr = ctx.cpu.data_register(DataRegister(1));
     let new_ptr = ctx.cpu.data_register(DataRegister(2));
-    let old_name = String::from_utf8_lossy(&read_c_string(ctx.mem, old_ptr)).into_owned();
-    let new_name = String::from_utf8_lossy(&read_c_string(ctx.mem, new_ptr)).into_owned();
+    let old_name = crate::guestmem::guest_name(&read_c_string(ctx.mem, old_ptr));
+    let new_name = crate::guestmem::guest_name(&read_c_string(ctx.mem, new_ptr));
     match ctx.dos.rename(&old_name, &new_name) {
         Ok(()) => ctx.cpu.set_data_register(DataRegister(0), DOSTRUE),
         Err(code) => {
@@ -1507,12 +1507,12 @@ fn change_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// [`DosState::make_link_hard`]/[`DosState::make_link_soft`]'s docs.
 fn make_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
-    let name = String::from_utf8_lossy(&read_c_string(ctx.mem, name_ptr)).into_owned();
+    let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     let dest = ctx.cpu.data_register(DataRegister(2));
     let soft = ctx.cpu.data_register(DataRegister(3)) != 0;
 
     let result = if soft {
-        let dest_path = String::from_utf8_lossy(&read_c_string(ctx.mem, dest)).into_owned();
+        let dest_path = crate::guestmem::guest_name(&read_c_string(ctx.mem, dest));
         ctx.dos.make_link_soft(&name, &dest_path)
     } else {
         ctx.dos.make_link_hard(&name, addr_from_bptr(dest))
@@ -1553,7 +1553,7 @@ fn read_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     let size = ctx.cpu.data_register(DataRegister(5)) as i32;
 
     let lock_addr = addr_from_bptr(lock_bptr);
-    let path = String::from_utf8_lossy(&read_c_string(ctx.mem, path_ptr)).into_owned();
+    let path = crate::guestmem::guest_name(&read_c_string(ctx.mem, path_ptr));
 
     let target = match ctx.dos.read_link(lock_addr, &path) {
         Ok(t) => t,

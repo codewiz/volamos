@@ -48,10 +48,8 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
 - Wildcards work: `MatchFirst`/`MatchNext` (so `List`, `Dir` and `Delete ALL`
   scan a mounted volume, `APF_DODIR` descent included) and `ExAll` list it, and
   `ExamineFH`, `ParentOfFH` and `DupLockFromFH` follow a file opened there.
-  Names on a disk are Latin-1, and the guest is given them byte for byte. A
-  name the guest passes in with a byte above `0x7F` is read as UTF-8 by
-  `dos.library`'s handlers before it gets here, so such a file can be listed but
-  not yet opened or locked by that name.
+  Names on a disk are Latin-1, and the guest is given them byte for byte, and
+  finds a file by the same bytes (see [Names with accents](#names-with-accents)).
 - A call that isn't routed there fails when it is given a name on the
   volume, a relative name while the current directory is on it, or a lock on
   it; for a name the error is 209 (`ERROR_ACTION_NOT_KNOWN`). It never falls
@@ -68,6 +66,26 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
 - Not here yet: links, `eac_MatchFunc`, notification, and `Format` and `Inhibit`
   of the volume from `dos.library` (the filesystem service has the last two; no
   `dos.library` call reaches them).
+
+## Names with accents
+
+An Amiga disk's file names are Latin-1: `caf` followed by the byte `0xE9` is
+`café`. A name the guest passes in is read as UTF-8 when it is valid UTF-8,
+which is what a UTF-8 aware or cross-compiled program sends and is how names
+have always come through; any other byte string is read as Latin-1, so the
+`0xE9` above is `é` and not an unknown character. On a host volume that is the
+host file `café` (the host's names are UTF-8). On a
+[disk-image volume](#disk-image-volumes) the name goes to the disk as Latin-1,
+so a file found by listing can be opened, locked or matched by the same bytes,
+and a pattern like `\xE9#?` matches it. A name the host layer shows the guest
+(a directory listing of a host volume) is still given as UTF-8, as it was.
+
+Three limits. A name that happens to be valid UTF-8 is taken as UTF-8 even on a
+disk image, so the two Latin-1 bytes `0xC3 0xA9` (`Ã©` on an Amiga) are read as
+`é` and reach the disk as `0xE9`. The text of a command line given to
+`System()` or `Execute()` is carried to the command as text, so a Latin-1
+argument reaches it as UTF-8. And a host volume lists names to the guest as
+UTF-8, so a Latin-1 name made there comes back as its UTF-8 spelling.
 
 ## Amiga path syntax
 

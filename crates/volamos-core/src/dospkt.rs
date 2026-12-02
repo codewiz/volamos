@@ -199,7 +199,7 @@ fn path_arg(
     lock_bptr: u32,
     name_bptr: u32,
 ) -> Result<String, i32> {
-    let name = String::from_utf8_lossy(&read_bstr(mem, addr_from_bptr(name_bptr))).into_owned();
+    let name = crate::guestmem::guest_name(&read_bstr(mem, addr_from_bptr(name_bptr)));
     dos.combine_lock_path(addr_from_bptr(lock_bptr), &name)
 }
 
@@ -592,7 +592,7 @@ fn service_action<C: Cpu>(
         ACTION_LOCATE_OBJECT => {
             let lock_addr = addr_from_bptr(arg1);
             let name_addr = addr_from_bptr(arg2);
-            let name = String::from_utf8_lossy(&read_bstr(ctx.mem, name_addr)).into_owned();
+            let name = crate::guestmem::guest_name(&read_bstr(ctx.mem, name_addr));
             match ctx
                 .dos
                 .locate_object(ctx.heap, ctx.mem, lock_addr, &name, arg3 as i32)
@@ -613,7 +613,7 @@ fn service_action<C: Cpu>(
             let fh_addr = addr_from_bptr(arg1);
             let lock_addr = addr_from_bptr(arg2);
             let name_addr = addr_from_bptr(arg3);
-            let name = String::from_utf8_lossy(&read_bstr(ctx.mem, name_addr)).into_owned();
+            let name = crate::guestmem::guest_name(&read_bstr(ctx.mem, name_addr));
             match ctx
                 .dos
                 .open_into_handle(fh_addr, lock_addr, &name, action as i32)
@@ -659,7 +659,7 @@ fn service_action<C: Cpu>(
         // corpus binary has needed more than that yet.
         ACTION_READ_LINK => {
             let lock_addr = addr_from_bptr(arg1);
-            let path = String::from_utf8_lossy(&read_c_string(ctx.mem, arg2)).into_owned();
+            let path = crate::guestmem::guest_name(&read_c_string(ctx.mem, arg2));
             let buf = arg3;
             let size = arg4 as i32;
             match ctx.dos.read_link(lock_addr, &path) {
@@ -735,8 +735,7 @@ fn service_action<C: Cpu>(
             let soft = arg4 == LINK_SOFT;
             bool_result(path_arg(ctx.dos, ctx.mem, arg1, arg2).and_then(|path| {
                 if soft {
-                    let target =
-                        String::from_utf8_lossy(&read_c_string(ctx.mem, arg3)).into_owned();
+                    let target = crate::guestmem::guest_name(&read_c_string(ctx.mem, arg3));
                     ctx.dos.make_link_soft(&path, &target)
                 } else {
                     ctx.dos.make_link_hard(&path, addr_from_bptr(arg3))
