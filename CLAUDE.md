@@ -177,8 +177,12 @@ Scope is the subsystem: `exec`, `dos`, `cli`, `backend`, `loader`,
 current `HEAD`: run the review, fix or answer each finding, commit, then
 record the reviewed commit with `git rev-parse HEAD >
 "$(git rev-parse --git-dir)/claude-code-review-head"` and retry. A
-commit made after the review makes the marker stale. A PR that needs no
-review (a typo, a dependency bump) can prefix the command with
+commit made after the review makes the marker stale. The `HEAD` checked is
+that of the directory the PR is made from: a `cd DIR &&` in front of
+`gh pr create` (a linked worktree, say) is followed, so the marker lives
+in that worktree's git dir. `.claude/hooks/test-check-code-review.sh
+.claude/hooks/check-code-review.sh` tests this. A PR that needs no review
+(a typo, a dependency bump) can prefix the command with
 `CLAUDE_SKIP_CODE_REVIEW=1`.
 
 Keep each commit focused. PRs should explain the user-visible behavior or
