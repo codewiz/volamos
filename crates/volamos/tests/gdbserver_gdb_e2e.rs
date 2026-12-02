@@ -399,3 +399,61 @@ fn gdb_reads_the_statics_of_a_module_that_exports_nothing_from_a_link_map() {
         "{output}"
     );
 }
+
+#[test]
+#[ignore = "needs m68k-amigaos-gdb: on the PATH, or named by VOLAMOS_TEST_GDB"]
+fn gdb_reads_structures_and_unions_with_no_tag_inside_others() {
+    let gdb = gdb().expect("no m68k-amigaos-gdb on the PATH and no VOLAMOS_TEST_GDB");
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    // At `printf()` of `sasc_anon.c`: `lo` has an anonymous union and an
+    // anonymous structure and enumeration among its members, `lu` a union
+    // with an anonymous structure, and `last` comes after them all in the
+    // function's own records. The globals are in BSS.
+    let (output, program_output, code) = run_session(
+        &gdb,
+        &format!("{fixtures}/sasc_anon"),
+        false,
+        &["-V", &format!("WORK:{fixtures}")],
+        &[
+            "break sasc_anon.c:39",
+            "continue",
+            "info locals",
+            "print lo.v",
+            "print lo.v.w.hi",
+            "print lo.pt",
+            "print lo.state",
+            "print lu.s",
+            "print lu.in",
+            "print gu",
+            "print sizeof(go)",
+            "ptype go.v",
+            "delete",
+            "continue",
+        ],
+    );
+    let expected = [
+        "Breakpoint 1, main () at ",
+        "lu = {s = {a = 65538, b = 3}, whole = 65538, in = {c1 = 0 '\\000', s1 = 1}}",
+        "lo = {tag = 1, v = {w = {lo = 3, hi = 4}, l = 196612}, pt = {x = 5, y = 6}, state = ON, tail = 9}",
+        "last = 5",
+        "= {w = {lo = 3, hi = 4}, l = 196612}",
+        "= 4",
+        "= {x = 5, y = 6}",
+        "= ON",
+        "= {a = 65538, b = 3}",
+        "= {c1 = 0 '\\000', s1 = 1}",
+        "= {s = {a = 7, b = 0}, whole = 7, in = {c1 = 0 '\\000', s1 = 0}}",
+        "= 24",
+        "type = union {",
+        "exited normally",
+    ];
+    let mut rest = output.as_str();
+    for text in expected {
+        let Some(at) = rest.find(text) else {
+            panic!("{text:?} missing, or out of order, in gdb's output:\n{output}");
+        };
+        rest = &rest[at + text.len()..];
+    }
+    assert_eq!(program_output, "65538 5\n");
+    assert_eq!(code, Some(0));
+}

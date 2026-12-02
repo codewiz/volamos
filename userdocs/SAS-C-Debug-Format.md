@@ -324,7 +324,7 @@ A `MEM` is like an ID, but its flag bits are **not** the same:
 | Flag | ID | MEM |
 | --- | --- | --- |
 | `0x01` | | a structure, union or enumeration: its TAG's offset follows the name |
-| `0x02` | next | |
+| `0x02` | next | "aggrn": a type with no tag, which follows (below) |
 | `0x04` | a structure, union or enumeration (offset follows) | pointer |
 | `0x08` | "aggrn" | context: CTX records follow |
 | `0x10` | pointer | next |
@@ -344,6 +344,45 @@ The pointer and array levels of a member are written as in an ID, with the
 flag `0x04` for an outermost pointer and CTX records after the MEM, so a
 member can be `char name[8]`, `int *ips[2]`, `char **words` or
 `int (*fn)(void *)`, and a member can have a typedef type.
+
+#### Types with no tag inside others
+
+A member whose type is a structure, union or enumeration that has no tag
+(`struct { int x; int y; } pt;`, `union { long l; short w; } v;`,
+`enum { OFF, ON } state;`) has the flag `0x02` ("aggrn") and no offset of a
+TAG: its type is the **TAG that follows the member** (and its CTX records, for
+`struct { char c; } arr[2];` or `struct { int p; } *ptr;`), written *inside the
+chain of members*:
+
+```text
+  32--TAG : se  next  attr0x10000000  size12
+  45--MEM : t  next  attr0x2  field1660  offset0
+  58--MEM : pt  aggrn  attr0x0  field1660  offset4
+  71--TAG :   attr0x10000090  size8
+  84--MEM : x  next  attr0x2  field1660  offset0
+  97--MEM : y  attr0x2  field1660  offset4
+ 110--TAG : SymbolicTag  stag71
+```
+
+The nameless TAG is followed by its own members, which may nest the same way,
+and only then comes the next member of the enclosing structure, if the member
+that has the tag also has the "next" flag (`first` and `second` in `struct {
+int t; struct {...} first; union {...} second; int tail; }`). A reader that
+goes from member to member by their lengths is lost at the first one. A
+function's own tags nest the same way, so what follows them (its typedefs,
+`static`s and locals) is further on than the end of the last member.
+
+A chain of TAGs holds, besides TAGs, **5-byte `SymbolicTag` records**: a u8 of
+flags (`0x04`, and `0x02` "next"), then the u32 offset of a nameless TAG that
+is nested in another's members, one after the TAG that has it (or, for a
+typedef, after its structure's). They are told apart from a TAG by not having
+flag `0x08`, which every TAG has (`0x18`, `0x1a`). Nothing needs them to find a
+type.
+
+A C11 nameless member (`struct { short c; short d; };` in a union, with no
+declarator) is **not** a member for SAS/C 6.58 at all: the compiler drops it, and
+leaves its tag in the debug information with nothing that refers to it, so
+`sizeof` and gdb agree that the union does not have those fields.
 
 A pointer to the structure itself (`struct node *next`) is just a MEM with
 the pointer and structure flags and the offset of its own TAG, so a decoder

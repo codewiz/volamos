@@ -95,6 +95,18 @@
 //! flags is set, by its members; an enumeration by its enumerators, as IDs
 //! whose last field is the value.
 //!
+//! A member whose type is a structure, union or enumeration with no tag
+//! (`struct { int x; } pt;`, `union { long l; short w; } v;`) has the flag
+//! 0x02 ("aggrn", the member's twin of an ID's 0x08): its type is the TAG
+//! that follows the member, and its CTX records if it has any, *inside the
+//! chain of members* and not after it. That TAG has no name and is followed by
+//! its own members (which may nest the same way), and then the parent's next
+//! member, if the member has the "next" flag. A chain of TAGs has, besides
+//! TAGs (flags with 0x08 set), 5-byte `SymbolicTag` records (`u8` flags, 0x04
+//! and 0x02 for "next", then a `u32`: the offset of an anonymous TAG): one for
+//! each tag nested in another's members, listed after the TAG that has them.
+//! They are not needed to find a type.
+//!
 //! A BLK (a block with variables of its own) is a `u8` of flags (0x10 it has
 //! variables, 0x20 a link to the block before it, 0x40 a link to the last
 //! block inside it), a `u16`, the `u16` offset of its variables (a chain of
@@ -323,6 +335,20 @@ const MEM_FLAGS: Flags = Flags {
 const ID_AGGRN: u8 = 0x08;
 /// A MEM's: a bit-field.
 const MEM_BITFIELD: u8 = 0x40;
+/// A MEM's: its type is the tagless TAG that follows it.
+const MEM_AGGRN: u8 = 0x02;
+/// A record in a chain of TAGs that is only a pointer to a tag nested in
+/// another's members (and has not the `TAG_PRESENT` bit a TAG has).
+const TAG_SYMBOLIC: u8 = 0x04;
+const TAG_PRESENT: u8 = 0x08;
+/// A TAG's, and a `SymbolicTag`'s, "another follows in the chain".
+const TAG_NEXT: u8 = 0x02;
+/// The length of a `SymbolicTag` record.
+const SYMBOLIC_SIZE: usize = 5;
+/// The most tags one inside another: no real declaration is this deep, and a
+/// damaged block that nests as deep as it has bytes would otherwise recurse as
+/// far.
+const MAX_NESTING: usize = 16;
 const ID_NEXT: u8 = ID_FLAGS.next;
 const TAG_MEMBERS: u8 = 0x10;
 const CTX_FUNCTION: u8 = 0x01;
@@ -475,7 +501,7 @@ impl Types {
         let fb = kind.flags();
         if let Some(fb) = fb {
             let known = match kind {
-                Record::Member => MEM_BITFIELD,
+                Record::Member => MEM_BITFIELD | MEM_AGGRN,
                 _ => ID_AGGRN,
             } | fb.aggr
                 | fb.pointer
@@ -485,6 +511,14 @@ impl Types {
             if flags & !known != 0 {
                 return Err(Unsupported);
             }
+        }
+        // A tagless type follows the member: it has no TAG or typedef of its
+        // own named, and is not a bit-field.
+        if kind == Record::Member
+            && flags & MEM_AGGRN != 0
+            && flags & (MEM_FLAGS.aggr | MEM_FLAGS.typedef | MEM_BITFIELD) != 0
+        {
+            return Err(Unsupported);
         }
         let has = |bit: fn(&Flags) -> u8| fb.is_some_and(|f| flags & bit(f) != 0);
         let name = string_at(&self.strings, usize::from(u16_at(area, at + 3)?));
@@ -568,7 +602,9 @@ impl Types {
             Type::Typedef(raw.extra.ok_or(Unsupported)?)
         } else if flags & fb.aggr != 0 {
             Type::Tagged(raw.extra.ok_or(Unsupported)?)
-        } else if kind == Record::Id && flags & ID_AGGRN != 0 {
+        } else if (kind == Record::Id && flags & ID_AGGRN != 0)
+            || (kind == Record::Member && flags & MEM_AGGRN != 0)
+        {
             Type::Tagged(following)
         } else if raw.attr as u8 == VOID_CODE {
             Type::Void
@@ -650,7 +686,8 @@ impl Types {
             if tag.flags & TAG_MEMBERS != 0 {
                 loop {
                     let m = self.read(at, Record::Member)?;
-                    let ty = self.type_of(&m, Record::Member, 0)?;
+                    // A tagless type follows its member.
+                    let ty = self.type_of(&m, Record::Member, (at + m.length) as u32)?;
                     let (offset, bits) = match m.bits {
                         Some((bit_offset, size, byte)) => (
                             byte,
@@ -668,6 +705,9 @@ impl Types {
                         bits,
                     });
                     at += m.length;
+                    if m.flags & MEM_AGGRN != 0 {
+                        at = self.tag_end(at, 1)?;
+                    }
                     if m.flags & MEM_FLAGS.next == 0 {
                         break;
                     }
@@ -691,6 +731,38 @@ impl Types {
             },
         );
         Ok(())
+    }
+
+    /// The offset after the TAG at `at`, its members or enumerators, and the
+    /// tagless TAGs nested in them, which `nesting` levels of them contain it.
+    fn tag_end(&self, at: usize, nesting: usize) -> Result<usize> {
+        if nesting > MAX_NESTING {
+            return Err(Unsupported);
+        }
+        let tag = self.read(at, Record::Tag)?;
+        let mut at = at + tag.length;
+        if tag.flags & TAG_MEMBERS == 0 {
+            return Ok(at);
+        }
+        let aggregate = (tag.attr >> 24) & TAG_AGGREGATE != 0;
+        loop {
+            if aggregate {
+                let m = self.read(at, Record::Member)?;
+                at += m.length;
+                if m.flags & MEM_AGGRN != 0 {
+                    at = self.tag_end(at, nesting + 1)?;
+                }
+                if m.flags & MEM_FLAGS.next == 0 {
+                    return Ok(at);
+                }
+            } else {
+                let e = self.read(at, Record::Id)?;
+                at += e.length;
+                if e.flags & ID_NEXT == 0 {
+                    return Ok(at);
+                }
+            }
+        }
     }
 
     /// Resolves `ty` and everything it refers to, or fails if any of it can't
@@ -792,27 +864,21 @@ fn read_ids(types: &mut Types, at: usize) -> (Vec<Var>, Option<usize>) {
 fn skip_tags(types: &Types, at: usize) -> Option<usize> {
     let mut at = at;
     loop {
-        let tag = types.read(at, Record::Tag).ok()?;
-        at += tag.length;
-        if tag.flags & TAG_MEMBERS != 0 {
-            let aggregate = (tag.attr >> 24) & TAG_AGGREGATE != 0;
-            loop {
-                if aggregate {
-                    let m = types.read(at, Record::Member).ok()?;
-                    at += m.length;
-                    if m.flags & MEM_FLAGS.next == 0 {
-                        break;
-                    }
-                } else {
-                    let e = types.read(at, Record::Id).ok()?;
-                    at += e.length;
-                    if e.flags & ID_NEXT == 0 {
-                        break;
-                    }
-                }
+        let flags = *types.area.get(at)?;
+        if flags & TAG_SYMBOLIC != 0 && flags & TAG_PRESENT == 0 {
+            // A pointer to a tagless tag nested in another's members. Nothing
+            // else is known to be set in one.
+            if flags & !(TAG_SYMBOLIC | TAG_NEXT) != 0 {
+                return None;
             }
+            at = at.checked_add(SYMBOLIC_SIZE)?;
+            if at > types.area.len() {
+                return None;
+            }
+        } else {
+            at = types.tag_end(at, 0).ok()?;
         }
-        if tag.flags & ID_NEXT == 0 {
+        if flags & TAG_NEXT == 0 {
             return Some(at);
         }
     }
@@ -1454,6 +1520,195 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a", "b"]
         );
+    }
+
+    /// The tag a member's anonymous type is, with the members it has.
+    fn anonymous<'a>(m: &'a Module, member: &Member) -> &'a Tagged {
+        let Type::Tagged(o) = member.ty else {
+            panic!("{} is not a tagged type: {:?}", member.name, member.ty)
+        };
+        let t = m.types.tagged(o).expect("a decoded tag");
+        assert_eq!(t.name, "", "{} has no tag name", member.name);
+        t
+    }
+
+    fn members_of(t: &Tagged) -> Vec<(&str, u32)> {
+        t.members
+            .iter()
+            .map(|x| (x.name.as_str(), x.offset))
+            .collect()
+    }
+
+    #[test]
+    fn a_member_may_be_a_structure_or_union_with_no_tag_and_it_follows_the_member() {
+        let m = parse_hex(data::ANM);
+        let multi = tagged_named(&m, "multi");
+        assert_eq!((multi.kind, multi.size), (Kind::Struct, 26));
+        // The anonymous types are between the members, and every member
+        // after them is still found at its own offset.
+        assert_eq!(
+            members_of(multi),
+            [
+                ("t", 0),
+                ("first", 4),
+                ("second", 12),
+                ("arr", 16),
+                ("ptr", 18),
+                ("tail", 22)
+            ]
+        );
+        let by_name = |n: &str| multi.members.iter().find(|x| x.name == n).unwrap();
+
+        let first = anonymous(&m, by_name("first"));
+        assert_eq!((first.kind, first.size), (Kind::Struct, 8));
+        assert_eq!(members_of(first), [("a", 0), ("b", 4)]);
+
+        // An anonymous union with an anonymous structure in it.
+        let second = anonymous(&m, by_name("second"));
+        assert_eq!((second.kind, second.size), (Kind::Union, 4));
+        assert_eq!(members_of(second), [("l", 0), ("w", 0)]);
+        let w = anonymous(&m, &second.members[1]);
+        assert_eq!((w.kind, w.size), (Kind::Struct, 4));
+        assert_eq!(members_of(w), [("hi", 0), ("lo", 2)]);
+
+        // An array of one, and a pointer to one: the CTX records of the
+        // member are before the tag.
+        let Type::Array(element, Some(2)) = &by_name("arr").ty else {
+            panic!("arr is {:?}", by_name("arr").ty)
+        };
+        let Type::Tagged(o) = **element else {
+            panic!("arr's elements are {element:?}")
+        };
+        assert_eq!(members_of(m.types.tagged(o).unwrap()), [("c", 0)]);
+        let Type::Pointer(pointee) = &by_name("ptr").ty else {
+            panic!("ptr is {:?}", by_name("ptr").ty)
+        };
+        let Type::Tagged(o) = **pointee else {
+            panic!("ptr points at {pointee:?}")
+        };
+        assert_eq!(members_of(m.types.tagged(o).unwrap()), [("p", 0)]);
+
+        // The variable is not left out for them.
+        let gm: Vec<_> = m.globals.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(gm, ["gm"]);
+    }
+
+    #[test]
+    fn a_typedef_of_an_anonymous_structure_may_have_anonymous_members_too() {
+        let m = parse_hex(data::ANL);
+        let (name, ty) = m.types.typedef(32).expect("the typedef at 32");
+        assert_eq!(name, "TT");
+        let Type::Tagged(o) = *ty else {
+            panic!("TT is {ty:?}")
+        };
+        let tt = m.types.tagged(o).unwrap();
+        assert_eq!((tt.kind, tt.size), (Kind::Struct, 6));
+        assert_eq!(members_of(tt), [("a", 0), ("u", 4)]);
+        let u = anonymous(&m, &tt.members[1]);
+        assert_eq!((u.kind, u.size), (Kind::Union, 2));
+        assert_eq!(members_of(u), [("c", 0), ("s", 0)]);
+        assert_eq!(m.globals.len(), 1, "gt");
+    }
+
+    #[test]
+    fn a_functions_tags_with_anonymous_members_are_skipped_to_find_its_variables() {
+        let m = parse_hex(data::ANL);
+        let f = &m.functions[0];
+        // `struct loc` has an anonymous structure in it, and `anon_local`'s
+        // anonymous union has one: the chain of TAGs has the records that
+        // point at them as well, before the variables that follow.
+        assert_eq!(
+            all(&f.autos, &m.types),
+            [
+                "l:struct loc@sp-12",
+                "anon_local:union @sp-16",
+                "after:int@reg6"
+            ]
+        );
+        let loc = tagged_named(&m, "loc");
+        assert_eq!(members_of(loc), [("k", 0), ("pt", 4)]);
+        assert_eq!(
+            members_of(anonymous(&m, &loc.members[1])),
+            [("x", 0), ("y", 4)]
+        );
+        // `main`, after them, is still found.
+        assert_eq!(m.functions.len(), 2);
+    }
+
+    #[test]
+    fn a_member_may_be_an_anonymous_enumeration() {
+        let m = parse_hex(data::ANE);
+        let holder = tagged_named(&m, "holder");
+        assert_eq!(
+            members_of(holder),
+            [("lvl", 0), ("c", 4), ("next", 8), ("zz", 12)]
+        );
+        let lvl = anonymous(&m, &holder.members[0]);
+        assert_eq!((lvl.kind, lvl.size), (Kind::Enum, 4));
+        assert_eq!(
+            lvl.enumerators,
+            [("LO".to_string(), 0), ("HI".to_string(), 1)]
+        );
+        // The members after it are the ones of `holder`.
+        assert_eq!(
+            anonymous(&m, &holder.members[3])
+                .members
+                .iter()
+                .map(|x| x.name.as_str())
+                .collect::<Vec<_>>(),
+            ["z"]
+        );
+        let f = &m.functions[0];
+        assert_eq!(
+            all(&f.autos, &m.types),
+            [
+                "e:enum @reg7",
+                "fp:enum fwd*@reg13",
+                "ws:struct @sp-4",
+                "last:int@reg6"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_member_cannot_be_tagless_and_name_a_tag_a_typedef_or_be_a_bit_field() {
+        let record = |flags: u8| {
+            let mut area = vec![flags, 0, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0, 0];
+            area.extend([0; 6]);
+            Types::new(area, b"m\0".to_vec())
+        };
+        assert!(record(MEM_AGGRN).read(0, Record::Member).is_ok());
+        for other in [MEM_FLAGS.aggr, MEM_FLAGS.typedef, MEM_BITFIELD] {
+            assert!(
+                record(MEM_AGGRN | other).read(0, Record::Member).is_err(),
+                "{other:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_in_a_chain_of_tags_with_unknown_flags_ends_the_walk() {
+        // A SymbolicTag with a flag nothing knows: not skipped by guessing.
+        let types = Types::new(vec![0x24, 0, 0, 0, 0x20], b"\0".to_vec());
+        assert_eq!(skip_tags(&types, 0), None);
+        // A plain one ends the chain after its 5 bytes.
+        let types = Types::new(vec![0x04, 0, 0, 0, 0x20], b"\0".to_vec());
+        assert_eq!(skip_tags(&types, 0), Some(5));
+    }
+
+    #[test]
+    fn tags_nested_deeper_than_any_declaration_are_not_decoded() {
+        // A member that says its type follows, and a tag that has that member
+        // again: each 13 bytes. Nothing real nests this far, and a block that
+        // does must not recurse as far as it is long.
+        let mut area = Vec::new();
+        for _ in 0..40 {
+            // TAG: members, a structure; MEM: "aggrn", the last member.
+            area.extend([0x18, 0, 0, 0, 0, 0x10, 0, 0, 0x90, 0, 0, 0, 4]);
+            area.extend([MEM_AGGRN, 0, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0, 0]);
+        }
+        let types = Types::new(area, b"\0".to_vec());
+        assert!(types.tag_end(0, 0).is_err());
     }
 
     #[test]

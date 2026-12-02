@@ -1480,6 +1480,23 @@ assigned to `fixtures/` so the debug information names `WORK:sasc_statics.c`;
 there is no generator. Used by `debugelf`'s tests and, with an
 `m68k-amigaos-gdb`, by `crates/volamos/tests/gdbserver_gdb_e2e.rs`.
 
+## SAS/C anonymous types fixture: `sasc_anon`
+
+`sasc_anon.c` built and linked with the real SAS/C 6.58 (`sc DEBUG=FULL`,
+`slink ... ADDSYM`), for the structures and unions with no tag inside
+others that the `SRC6` block writes inline in their member chains
+(`userdocs/SAS-C-Debug-Format.md`): a `union` with an anonymous structure and
+union in it, and a `struct` with an anonymous union that has an anonymous
+structure in it, an anonymous structure and an anonymous enumeration, with
+members after them, as globals (BSS) and as locals of `main()`. Prints
+`65538 5` and exits 0. Source of truth: `sasc_anon.c`, built with SAS/C itself
+under volamos with `WORK:` assigned to `fixtures/` so the debug information
+names `WORK:sasc_anon.c`; there is no generator. Used by
+`crates/volamos/tests/gdbserver_gdb_e2e.rs`, which needs an
+`m68k-amigaos-gdb` and is ignored by default for that; the decoder's own unit
+tests use the `SRC6` blocks of smaller programs
+(`crates/volamos-core/src/sasc_testdata.rs`).
+
 ## SAS/C debug fixture: `sasc_debug`
 
 `sasc_debug.c` built and linked with the real SAS/C 6.58 (`sc DEBUG=FULL`,
