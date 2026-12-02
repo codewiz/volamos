@@ -221,7 +221,10 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   by node through the overlay manager's `LoadSeg(NULL, table, fh)`; a
   node can be `UnLoadSeg`ed when a sibling displaces it, and unloading
   the root frees every loaded node, the overlay tables, and closes the
-  overlay file.
+  overlay file. An overlay executable runs from
+  `System()`/`Execute()` too, from a host directory or a volume mounted from a
+  [disk image](Volumes-and-Assigns.md#disk-image-volumes) (a nested command
+  used to be loaded flat, so its overlay manager found no file handle).
 - Hunk memory flags: `LoadSeg` and overlay programs place each hunk in
   the kind of memory its size longword asks for. A `HUNKF_CHIP` hunk (data
   for the custom chips) is in chip RAM, so `TypeOfMem` on it reports a

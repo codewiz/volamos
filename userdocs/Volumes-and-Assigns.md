@@ -43,8 +43,8 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   (`NAME:C/Dir`, or a bare name while the current directory is on it, and a
   bare name that isn't there goes on to `C:` as usual) read it off the image.
   The command starts in its caller's directory, and `PROGDIR:` is the
-  directory it was run from. An overlay executable on a volume doesn't work
-  yet.
+  directory it was run from. An overlay executable works there too: its
+  manager reads the nodes it needs through a file handle on the image.
 - An assign can point onto a volume, with `-a C:DH0:C` or a guest's `Assign`:
   `C:foo` is then `DH0:C/foo` for every call that reaches the volume, and a
   bare command name is looked for in `C:` there, so a mounted Workbench disk

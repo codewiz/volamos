@@ -109,6 +109,15 @@
 //! cost of one redundant full-file read per node load. Revisit if a
 //! corpus binary's overlay tree is large/deep enough for that to matter.
 //!
+//! An overlay root read off a volume held in a disk image (issue #461) has
+//! no host file to re-read: its bytes are kept ([`OverlaySource::Image`])
+//! and the manager's `FileHandle` is a device file handle, whose `Seek`
+//! reports the node's offset exactly as a host handle's does. A nested
+//! `System()`/`Execute()` run loads an overlay root the same way
+//! ([`crate::dispatch::Runtime::load_top_level_program`] and
+//! `load_top_level_device_program`) instead of flat, whether the file is on
+//! the host or an image.
+//!
 //! **`UnLoadSeg` on overlay executables.** A node returned by an
 //! overlay-continuation `LoadSeg` is a seglist of its own
 //! ([`DosState::overlay_nodes`] records which root and hunks it covers), so
@@ -503,15 +512,27 @@ mod overlay_header {
     pub(super) const GV_OFFSET: u32 = 0x14;
 }
 
+/// Where an overlay root's file is read from when the manager asks for
+/// another node.
+#[derive(Debug, Clone)]
+enum OverlaySource {
+    /// A host file, read again each time.
+    Host(PathBuf),
+    /// A file read off a volume held in a disk image (issue #461), kept
+    /// whole: there is no host file to read again. The manager's own
+    /// `FileHandle` is a device file handle that `Seek`s in the image.
+    Image(std::rc::Rc<Vec<u8>>),
+}
+
 /// Live state for one `LoadSeg`ed overlay root, keyed (in
 /// [`DosState::overlay_roots`]) by the `BPTR` of its `oh_Segments` array
 /// -- see the module docs.
 #[derive(Debug)]
 pub struct OverlayRootState {
-    /// Host path to re-read from on every subsequent node load (see the
-    /// module docs for why this re-reads rather than tracking a live
+    /// Where the file's bytes come from on every subsequent node load (see
+    /// the module docs for why this re-reads rather than tracking a live
     /// cursor).
-    host_path: PathBuf,
+    source: OverlaySource,
     /// Guest address of the `oh_Segments` array's first slot (not its
     /// `BPTR` -- the map key already carries that).
     segments_array_addr: u32,
@@ -584,7 +605,7 @@ fn build_overlay_root_seglist(
     file: &HunkFile,
     overlay: &loader::OverlayInfo,
     file_handle_bptr: u32,
-    host_path: PathBuf,
+    source: OverlaySource,
     heap: &mut GuestHeap,
     mem: &mut dyn AddressSpace,
 ) -> Result<(SegList, OverlayRootState), OverlayRootError> {
@@ -678,7 +699,7 @@ fn build_overlay_root_seglist(
     mem.write_u32(hunk0_payload.wrapping_add(overlay_header::GV_OFFSET), 0);
 
     let state = OverlayRootState {
-        host_path,
+        source,
         segments_array_addr: segments_addr,
         ovtab_addr,
         file_handle_bptr,
@@ -816,12 +837,34 @@ impl DosState {
         name: &str,
     ) -> Result<u32, i32> {
         if let Some(read) = self.dev_read_file(name) {
-            // A program on a volume held in a disk image (issue #461). An
-            // overlay root needs a host file its manager seeks in, which
-            // such a volume has none of.
-            let hunk_file = loader::parse(&read?).map_err(|_| ERROR_FILE_NOT_OBJECT)?;
-            if hunk_file.overlay.is_some() {
-                return Err(ERROR_FILE_NOT_OBJECT);
+            // A program on a volume held in a disk image (issue #461).
+            let bytes = read?;
+            let hunk_file = loader::parse(&bytes).map_err(|_| ERROR_FILE_NOT_OBJECT)?;
+            if let Some(overlay) = &hunk_file.overlay {
+                // The manager `Seek`s and reads a `FileHandle` for the
+                // file, so open one (a device file handle) and keep the
+                // bytes for the nodes it asks for.
+                let file_handle_bptr = self.open(heap, mem, name, MODE_OLDFILE)?;
+                let (seglist, state) = build_overlay_root_seglist(
+                    &hunk_file,
+                    overlay,
+                    file_handle_bptr,
+                    OverlaySource::Image(std::rc::Rc::new(bytes)),
+                    heap,
+                    mem,
+                )
+                .map_err(|e| {
+                    // The root is not coming; don't leave its file open.
+                    self.close(heap, addr_from_bptr(file_handle_bptr));
+                    e.dos_error()
+                })?;
+                let segments_bptr = bptr_from_addr(state.segments_array_addr);
+                self.overlay_roots.insert(segments_bptr, state);
+                self.overlay_root_tables
+                    .insert(seglist.first_bptr, segments_bptr);
+                self.seglists
+                    .insert(seglist.first_bptr, seglist.alloc_addrs);
+                return Ok(seglist.first_bptr);
             }
             let seglist = build_seglist(&hunk_file, heap, mem).map_err(|_| ERROR_NO_FREE_STORE)?;
             self.seglists
@@ -845,11 +888,15 @@ impl DosState {
                 &hunk_file,
                 overlay,
                 file_handle_bptr,
-                host_path,
+                OverlaySource::Host(host_path),
                 heap,
                 mem,
             )
-            .map_err(|e| e.dos_error())?;
+            .map_err(|e| {
+                // The root is not coming; don't leave its file open.
+                self.close(heap, addr_from_bptr(file_handle_bptr));
+                e.dos_error()
+            })?;
             let segments_bptr = bptr_from_addr(state.segments_array_addr);
             self.overlay_roots.insert(segments_bptr, state);
             self.overlay_root_tables
@@ -888,11 +935,15 @@ impl DosState {
                 &hunk_file,
                 overlay,
                 file_handle_bptr,
-                host_path.to_path_buf(),
+                OverlaySource::Host(host_path.to_path_buf()),
                 heap,
                 mem,
             )
-            .map_err(|e| e.dos_error())?;
+            .map_err(|e| {
+                // The root is not coming; don't leave its file open.
+                self.close(heap, addr_from_bptr(file_handle_bptr));
+                e.dos_error()
+            })?;
             let segments_bptr = bptr_from_addr(state.segments_array_addr);
             self.overlay_roots.insert(segments_bptr, state);
             self.overlay_root_tables
@@ -938,15 +989,22 @@ impl DosState {
             .overlay_roots
             .get(&table_bptr)
             .ok_or(ERROR_OBJECT_NOT_FOUND)?;
-        let host_path = state.host_path.clone();
+        let source = state.source.clone();
 
         let fh_addr = addr_from_bptr(fh_bptr);
         // A zero-delta OFFSET_CURRENT Seek reports (without moving) the
         // position the manager itself just Seek()ed fh to.
         let position = self.seek(fh_addr, 0, OFFSET_CURRENT)?;
 
-        let bytes = std::fs::read(&host_path).map_err(|e| map_io_error(&e))?;
-        let node = loader::parse_overlay_node(&bytes, position as usize)
+        let host_bytes;
+        let bytes: &[u8] = match &source {
+            OverlaySource::Host(path) => {
+                host_bytes = std::fs::read(path).map_err(|e| map_io_error(&e))?;
+                &host_bytes
+            }
+            OverlaySource::Image(bytes) => bytes,
+        };
+        let node = loader::parse_overlay_node(bytes, position as usize)
             .map_err(|_| ERROR_FILE_NOT_OBJECT)?;
 
         // Pass 1: allocate every new hunk (mirroring build_seglist's own
@@ -2187,6 +2245,92 @@ mod tests {
         );
     }
 
+    /// A writable FFS image mounted as `DH0:`, with `bytes` stored in it as
+    /// `DH0:prog`.
+    fn dos_with_program_on_image(
+        bytes: &[u8],
+        heap: &mut GuestHeap,
+        mem: &mut FlatMemory,
+    ) -> DosState {
+        let disk = crate::diskimage::MemBlockDevice::from_bytes(
+            crate::ffsvol::tests::build_test_volume(),
+            false,
+        );
+        let vol = crate::ffsvol::FfsVolume::open(
+            std::rc::Rc::new(std::cell::RefCell::new(disk)),
+            true,
+            None,
+        )
+        .unwrap();
+        let tmp = std::env::temp_dir();
+        let mut dos = DosState::new(Some(vfs_over(&tmp)));
+        dos.mount_device_volume("DH0", std::rc::Rc::new(std::cell::RefCell::new(vol)))
+            .unwrap();
+        let fh = addr_from_bptr(
+            dos.open(heap, mem, "DH0:prog", crate::dosfile::MODE_NEWFILE)
+                .unwrap(),
+        );
+        assert_eq!(dos.write(fh, bytes).unwrap(), bytes.len());
+        assert!(dos.close(heap, fh));
+        dos
+    }
+
+    #[test]
+    fn an_overlay_executable_on_a_disk_image_loads_its_nodes_from_the_image() {
+        let (bytes, node_offset) = overlay_root_and_one_node_file();
+        let mut heap = GuestHeap::new(0x1000, 0x8000);
+        let mut mem = FlatMemory::new(0x1_0000);
+        let mut dos = dos_with_program_on_image(&bytes, &mut heap, &mut mem);
+
+        let root_bptr = dos
+            .load_seg(&mut heap, &mut mem, "DH0:prog")
+            .expect("an overlay root loads off an image");
+        let hunk0_payload = dos.seglists[&root_bptr][0] + SEG_HEADER_SIZE;
+        let fh_bptr = mem.read_u32(hunk0_payload + 8);
+        let segments_bptr = mem.read_u32(hunk0_payload + 0x10);
+        assert_ne!(fh_bptr, 0, "oh_FileHandle is a real handle on the image");
+        let segments_addr = addr_from_bptr(segments_bptr);
+        assert_eq!(
+            mem.read_u32(segments_addr + 4),
+            0,
+            "the node isn't loaded yet"
+        );
+
+        // What the manager does: `Seek` the handle to the node, then ask.
+        let fh_addr = addr_from_bptr(fh_bptr);
+        dos.seek(fh_addr, node_offset as i32, OFFSET_BEGINNING)
+            .expect("the handle seeks in the image");
+        let node_bptr = dos
+            .load_overlay_node(&mut heap, &mut mem, segments_bptr, fh_bptr)
+            .expect("the node loads from the image");
+        assert_eq!(mem.read_u32(segments_addr + 4), node_bptr);
+        let node_payload = addr_from_bptr(node_bptr) + NEXT_SEG_OFFSET;
+        assert_eq!(mem.read_u32(node_payload), hunk0_payload);
+
+        // Unloading the root closes the manager's handle on the image.
+        dos.unload_seg(&mut heap, &mut mem, root_bptr).unwrap();
+        assert!(dos.read(fh_addr, 1).is_err(), "oh_FileHandle was closed");
+    }
+
+    #[test]
+    fn a_refused_overlay_root_on_an_image_leaves_no_file_open() {
+        let (mut bytes, _) = overlay_root_and_one_node_file();
+        // Spoil oh_Magic so the root is refused after its file was opened.
+        let at = bytes
+            .windows(4)
+            .position(|w| w == [0, 0, 0xAB, 0xCD])
+            .unwrap();
+        bytes[at..at + 4].copy_from_slice(&[0, 0, 0, 0]);
+        let mut heap = GuestHeap::new(0x1000, 0x8000);
+        let mut mem = FlatMemory::new(0x1_0000);
+        let mut dos = dos_with_program_on_image(&bytes, &mut heap, &mut mem);
+        assert_eq!(
+            dos.load_seg(&mut heap, &mut mem, "DH0:prog"),
+            Err(ERROR_FILE_NOT_OBJECT)
+        );
+        assert!(dos.handles.is_empty(), "the root's file handle was closed");
+    }
+
     #[test]
     fn load_overlay_node_unknown_table_fails_with_object_not_found() {
         let mut heap = GuestHeap::new(0x1000, 0x2000);
@@ -3411,9 +3555,15 @@ mod tests {
         for hunk0 in [overlay_hunk0(0x1234), vec![0u8; 8]] {
             let file = overlay_root_file(hunk0, 2);
             let overlay = file.overlay.as_ref().unwrap();
-            let err =
-                build_overlay_root_seglist(&file, overlay, 0, PathBuf::new(), &mut heap, &mut mem)
-                    .unwrap_err();
+            let err = build_overlay_root_seglist(
+                &file,
+                overlay,
+                0,
+                OverlaySource::Host(PathBuf::new()),
+                &mut heap,
+                &mut mem,
+            )
+            .unwrap_err();
             assert!(matches!(err, OverlayRootError::BadHeader), "{err:?}");
         }
     }
@@ -3426,9 +3576,15 @@ mod tests {
         let mut mem = FlatMemory::new(0x8000);
         let file = overlay_root_file(overlay_hunk0(overlay_header::MAGIC_VALUE), 0x4000_0001);
         let overlay = file.overlay.as_ref().unwrap();
-        let err =
-            build_overlay_root_seglist(&file, overlay, 0, PathBuf::new(), &mut heap, &mut mem)
-                .unwrap_err();
+        let err = build_overlay_root_seglist(
+            &file,
+            overlay,
+            0,
+            OverlaySource::Host(PathBuf::new()),
+            &mut heap,
+            &mut mem,
+        )
+        .unwrap_err();
         assert!(matches!(err, OverlayRootError::Heap), "{err:?}");
     }
 

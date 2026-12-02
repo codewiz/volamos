@@ -3144,12 +3144,21 @@ fn build_nested_runtime(
     }
     enable_fetch_stall_for_cpu(&mut mem, cpu_type, cache, mem_wait);
     sanitize.install_debug_ports(&mut mem, cpu_type);
-    let load_result = loader::load(&hunk_file, &mut mem, TRAP_TABLE_END).ok()?;
-    check_ram_fits(load_result.end, stack_size, ram_size).ok()?;
+    // An overlay executable is loaded through the guest heap once the
+    // runtime exists (below), as the top-level run does it: its manager
+    // reads a `FileHandle` of its own file, which `loader::load` can't give.
+    let overlay = hunk_file.overlay.is_some();
+    let (entry, load_end) = if overlay {
+        (0, TRAP_TABLE_END)
+    } else {
+        let load_result = loader::load(&hunk_file, &mut mem, TRAP_TABLE_END).ok()?;
+        (load_result.entry, load_result.end)
+    };
+    check_ram_fits(load_end, stack_size, ram_size).ok()?;
 
     let config = StartConfig {
-        entry: load_result.entry,
-        load_end: load_result.end,
+        entry,
+        load_end,
         args: args.to_vec(),
         raw_command_line: None,
         stack_size,
@@ -3248,6 +3257,18 @@ fn build_nested_runtime(
     // System()/Execute() run opens it again: its runtime starts with none.
     if let Some(name) = cpu_library {
         runtime.prepare_cpu_library(name).ok()?;
+    }
+    if overlay {
+        // After the volumes and the Vfs are in place: the loader opens the
+        // file through them.
+        match program {
+            volamos_core::dosseg::ProgramSource::Host(host_path) => {
+                runtime.load_top_level_program(host_path).ok()?;
+            }
+            volamos_core::dosseg::ProgramSource::Device { name, .. } => {
+                runtime.load_top_level_device_program(name).ok()?;
+            }
+        }
     }
 
     Some(runtime)

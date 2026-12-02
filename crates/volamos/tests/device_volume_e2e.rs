@@ -312,3 +312,78 @@ fn system_finds_a_program_through_an_assign_onto_a_mounted_image() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("sys arg \n"), "{stdout:?}");
 }
+
+/// A minimal overlay executable (`HUNK_OVERLAY`): a root node whose first
+/// hunk is the 24-byte `OverlayHeader` the loader fills in, a jump over it,
+/// and code that exits 0 only if the loader patched `oh_FileHandle` (a flat
+/// load leaves it 0, so exits 5); and one overlay node that is never asked for.
+fn overlay_program() -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut put = |v: u32| buf.extend_from_slice(&v.to_be_bytes());
+    put(0x3F3); // HUNK_HEADER
+    put(0);
+    put(2); // the whole tree: the root's hunk and the node's
+    put(0);
+    put(0);
+    put(10); // hunk 0: 10 longwords
+    put(0x3E9); // HUNK_CODE
+    put(10);
+    put(0x6000_0016); // oh_Jump: bra.w over the header (to offset 24)
+    put(0x0000_ABCD); // oh_Magic
+    put(0); // oh_FileHandle (the loader's)
+    put(0); // oh_OVTab
+    put(0); // oh_Segments
+    put(0); // oh_GV
+    put(0x203A_FFEE); // move.l -18(pc),d0   (oh_FileHandle)
+    put(0x4A80_6704); // tst.l d0 ; beq.s +4
+    put(0x7000_4E75); // moveq #0,d0 ; rts
+    put(0x7005_4E75); // moveq #5,d0 ; rts
+    put(0x3F2); // HUNK_END
+    put(0x3F5); // HUNK_OVERLAY
+    put(0);
+    put(1);
+    put(0x3F3); // the node
+    put(0);
+    put(2);
+    put(1);
+    put(1);
+    put(1);
+    put(0x3E9);
+    put(1);
+    put(0x7000_4E75);
+    put(0x3F2);
+    put(0x3F6); // HUNK_BREAK
+    buf
+}
+
+#[test]
+fn system_runs_an_overlay_executable_stored_on_a_mounted_image() {
+    let dir = TempDir::new("overlay-image");
+    let opts = FormatOptions::new(Variant::Ffs, BLOCKS, b"Vol");
+    let mut pop = Populator::new(Mem(vec![0; BLOCKS as usize * 512]), &opts).unwrap();
+    let root = pop.root_lba();
+    pop.create_file(root, b"echoargs", &Metadata::new(), &overlay_program())
+        .unwrap();
+    let image = dir.path().join("ovl.adf");
+    fs::write(&image, pop.finish().unwrap().0).unwrap();
+    // systest exits 42 if System() of TEST:echoargs returned 0, 99 if the
+    // command could not be run.
+    let output = run(&dir, SYSTEST, &format!("{},mount=TEST", image.display()));
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+}
+
+#[test]
+fn system_runs_an_overlay_executable_stored_on_a_host_volume() {
+    let dir = TempDir::new("overlay-host");
+    let progs = dir.path().join("progs");
+    fs::create_dir(&progs).unwrap();
+    fs::write(progs.join("echoargs"), overlay_program()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .args(["-V", &format!("TEST:{}", progs.display())])
+        .arg(SYSTEST)
+        .output()
+        .expect("failed to run the volamos binary");
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+}
