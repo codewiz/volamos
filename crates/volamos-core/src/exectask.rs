@@ -55,7 +55,8 @@
 //!                                       CheckSignal/host-break folding)
 //!     ULONG  tc_SigExcept;        +30  MAINTAINED (SetExcept; never
 //!                                       actually delivered -- see below)
-//!     UWORD  tc_TrapAlloc;        +34  (never written; stays 0)
+//!     UWORD  tc_TrapAlloc;        +34  MAINTAINED (AllocTrap/FreeTrap; a
+//!                                       TRAP is not delivered to tc_TrapCode)
 //!     UWORD  tc_TrapAble;         +36  (never written; stays 0)
 //!     APTR   tc_ExceptData;       +38  (never written; stays 0)
 //!     APTR   tc_ExceptCode;       +42  (never written; stays 0)
@@ -306,6 +307,10 @@ pub const TC_SIGRECVD: u32 = 26;
 /// `tc_SigExcept`: `ULONG`, offset 30. Maintained by
 /// [`set_except_handler`]; never actually delivered -- see module docs.
 pub const TC_SIGEXCEPT: u32 = 30;
+/// `tc_TrapAlloc`: `UWORD`, offset 34, bit N for `TRAP #N`. Maintained by
+/// [`alloc_trap_handler`]/[`free_trap_handler`]; a `TRAP` instruction is
+/// not delivered to `tc_TrapCode`.
+pub const TC_TRAPALLOC: u32 = 34;
 /// `tc_SPReg`: `APTR`, offset 54 -- the task's saved stack pointer. Only
 /// read by this module, by [`add_task_handler`]: `AddTask` builds the new
 /// task's initial stack "starting at the SPREG location specified in the
@@ -635,6 +640,12 @@ pub const SIGBREAKF_CTRL_F: u32 = 1 << 15;
 /// same as real `AllocSignal` would).
 pub const SIG_SYSTEM_RESERVED: u32 = 0x0000_FFFF;
 
+/// Initial value of `tc_TrapAlloc`, and `ExecBase.TaskTrapAlloc`: `TRAP
+/// #15` is reserved. On AmigaOS (an A4000 under amiberry),
+/// `TaskTrapAlloc`, a CLI process, a `CreateNewProc` child and an
+/// `AddTask` task built with 0 all have `0x8000`.
+pub const TRAP_SYSTEM_RESERVED: u16 = 0x8000;
+
 /// Fixed process name written to the fake current task's `ln_Name`.
 /// This runtime doesn't model AmigaOS's real process-naming rules
 /// (derived from the program's own filename); a constant, recognizable
@@ -951,8 +962,10 @@ pub fn create_current_task<M: AddressSpace>(
     mem.write_u32(task + LN_NAME, name_addr);
 
     // tc_SigAlloc: the 16 system-reserved low signal bits start
-    // pre-allocated, matching real AmigaOS's initial state.
+    // pre-allocated, matching real AmigaOS's initial state; so is TRAP
+    // #15 in tc_TrapAlloc.
     mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
+    mem.write_u16(task + TC_TRAPALLOC, TRAP_SYSTEM_RESERVED);
 
     // tc_SPLower/tc_SPUpper: this run's actual stack region bounds (see
     // this function's doc).
@@ -1124,6 +1137,7 @@ fn create_task<M: AddressSpace>(
     mem.write_u32(task + LN_NAME, name_addr);
 
     mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
+    mem.write_u16(task + TC_TRAPALLOC, TRAP_SYSTEM_RESERVED);
     mem.write_u32(task + TC_SPLOWER, sp_lower);
     mem.write_u32(task + TC_SPUPPER, sp_upper);
     init_msg_port_fields(mem, task + PR_MSGPORT_OFFSET, task);
@@ -1937,6 +1951,54 @@ fn free_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     Ok(())
 }
 
+/// `AllocTrap` (LVO -342): `D0`'s low word, as a signed `WORD`, is the
+/// trap number `0..16`, or a negative number for any free one. `D0` = the
+/// number of the trap handed out (the highest free one, as `AllocSignal`
+/// hands out signals), `D0` unchanged when the requested one was free, or
+/// `-1`. As on AmigaOS (an A4000 under amiberry): `AllocTrap(-1)` gives 14
+/// to a new task, `0x0000FFFF` means any, `0x8000000F` asks for trap 15,
+/// and `0x00010003` takes trap 3 and returns `0x00010003`.
+fn alloc_trap_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let requested = ctx.cpu.data_register(DataRegister(0)) as u16 as i16;
+    let task = ctx.current_task;
+    let alloc = ctx.mem.read_u16(task + TC_TRAPALLOC);
+
+    let found = if requested < 0 {
+        (0..16).rev().find(|&bit| alloc & (1 << bit) == 0)
+    } else if requested < 16 {
+        let bit = requested as u32;
+        (alloc & (1 << bit) == 0).then_some(bit)
+    } else {
+        None
+    };
+
+    match found {
+        Some(bit) => {
+            ctx.mem.write_u16(task + TC_TRAPALLOC, alloc | (1 << bit));
+            if requested < 0 {
+                ctx.cpu.set_data_register(DataRegister(0), bit);
+            }
+        }
+        None => ctx.cpu.set_data_register(DataRegister(0), u32::MAX), // -1
+    }
+    Ok(())
+}
+
+/// `FreeTrap` (LVO -348): `D0`'s low word is a trap number from
+/// [`alloc_trap_handler`]. A negative one, or one from 16 up, is a no-op,
+/// as on AmigaOS.
+fn free_trap_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let trap_num = i32::from(ctx.cpu.data_register(DataRegister(0)) as u16 as i16);
+    if !(0..16).contains(&trap_num) {
+        return Ok(());
+    }
+    let task = ctx.current_task;
+    let alloc = ctx.mem.read_u16(task + TC_TRAPALLOC);
+    ctx.mem
+        .write_u16(task + TC_TRAPALLOC, alloc & !(1 << trap_num));
+    Ok(())
+}
+
 /// `Wait` (LVO -318): `D0` = signal set to wait for. See the module
 /// docs' "`Wait`: trapping unrunnable blocking waits" section, and
 /// [`crate::taskswitch`]'s module doc for the issue #121 blocking path
@@ -2210,6 +2272,7 @@ fn add_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
     ctx.mem.write_u32(sp, final_pc);
     ctx.mem.write_u8(task + LN_TYPE, NT_TASK);
     ctx.mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
+    ctx.mem.write_u16(task + TC_TRAPALLOC, TRAP_SYSTEM_RESERVED);
     ctx.mem.write_u8(task + TC_IDNESTCNT, 0xFF);
     ctx.mem.write_u8(task + TC_TDNESTCNT, 0xFF);
     ctx.mem.write_u8(task + TC_STATE, TS_READY);
@@ -3632,6 +3695,8 @@ pub fn register_exectask_handlers<C: Cpu + 'static>(
     reg_exec!("Signal", signal_handler::<C>);
     reg_exec!("AllocSignal", alloc_signal_handler::<C>);
     reg_exec!("FreeSignal", free_signal_handler::<C>);
+    reg_exec!("AllocTrap", alloc_trap_handler::<C>);
+    reg_exec!("FreeTrap", free_trap_handler::<C>);
     reg_exec!("StackSwap", stack_swap_handler::<C>);
     reg_exec!("AddTask", add_task_handler::<C>);
     reg_exec!("RemTask", rem_task_handler::<C>);
@@ -5033,6 +5098,127 @@ mod tests {
         assert_eq!(
             code, 31,
             "AllocSignal(-1) should hand out the highest free bit first"
+        );
+    }
+
+    #[test]
+    fn alloc_trap_any_hands_out_the_highest_free_trap() {
+        let _guard = lock_host_break();
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            words.push(move_imm_to_d(0)); // D0 = -1 (any)
+            words.push(0xFFFF);
+            words.push(0xFFFF);
+            words.extend_from_slice(&jsr_disp16_a6(-342)); // AllocTrap(-1)
+        }
+        words.push(RTS);
+
+        let mut rt = exec_program(&words);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        // TRAP #15 is reserved, so 14 and then 13, as on AmigaOS.
+        assert_eq!(code, 13, "the second AllocTrap(-1) should get TRAP #13");
+    }
+
+    #[test]
+    fn alloc_trap_of_a_taken_trap_fails() {
+        let _guard = lock_host_break();
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            words.push(move_imm_to_d(0)); // D0 = 3
+            words.push(0);
+            words.push(3);
+            words.extend_from_slice(&jsr_disp16_a6(-342)); // AllocTrap(3)
+        }
+        words.push(RTS);
+
+        let mut rt = exec_program(&words);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, -1, "TRAP #3 is taken by the first AllocTrap(3)");
+    }
+
+    #[test]
+    fn free_trap_makes_the_trap_available_again() {
+        let _guard = lock_host_break();
+        let mut words = Vec::new();
+        for lvo in [-342, -348, -342] {
+            words.push(move_imm_to_d(0)); // D0 = 5
+            words.push(0);
+            words.push(5);
+            words.extend_from_slice(&jsr_disp16_a6(lvo)); // AllocTrap/FreeTrap(5)
+        }
+        words.push(RTS);
+
+        let mut rt = exec_program(&words);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, 5, "AllocTrap(5) after FreeTrap(5) should succeed");
+    }
+
+    #[test]
+    fn alloc_trap_and_free_trap_keep_tc_trap_alloc() {
+        // AllocTrap(2) and AllocTrap(16), then FreeTrap of a trap never
+        // allocated (5), of 16 and of -1: only TRAP #2 stays allocated.
+        let _guard = lock_host_break();
+        let mut words = Vec::new();
+        let calls = [
+            (-342, 2u32),
+            (-342, 16),
+            (-348, 5),
+            (-348, 16),
+            (-348, 0xFFFF_FFFF),
+        ];
+        for (lvo, n) in calls {
+            words.push(move_imm_to_d(0));
+            words.push((n >> 16) as u16);
+            words.push(n as u16);
+            words.extend_from_slice(&jsr_disp16_a6(lvo));
+            if (lvo, n) == (-342, 16) {
+                words.push(move_d0_to_d(2)); // D2 = AllocTrap(16)
+            }
+        }
+        words.push(0x2002); // move.l d2,d0
+        words.push(RTS);
+
+        let mut rt = exec_program(&words);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, -1, "there is no TRAP #16");
+        let mem = rt.memory();
+        let task = mem.read_u32(EXEC_LIBRARY_BASE + 276); // ThisTask
+        assert_eq!(
+            mem.read_u16(task + TC_TRAPALLOC),
+            TRAP_SYSTEM_RESERVED | 1 << 2
+        );
+    }
+
+    #[test]
+    fn alloc_trap_reads_only_the_low_word_of_d0() {
+        // As on AmigaOS: 0x8000000F asks for the reserved TRAP #15 and
+        // fails, 0x0000FFFF means any (14), and 0x00010003 takes TRAP #3
+        // and comes back unchanged.
+        let _guard = lock_host_break();
+        let mut words = Vec::new();
+        for (n, keep) in [(0x8000_000Fu32, 1), (0x0000_FFFF, 2), (0x0001_0003, 3)] {
+            words.push(move_imm_to_d(0));
+            words.push((n >> 16) as u16);
+            words.push(n as u16);
+            words.extend_from_slice(&jsr_disp16_a6(-342)); // AllocTrap
+            words.push(move_d0_to_d(keep));
+        }
+        words.push(RTS);
+
+        let mut rt = exec_program(&words);
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed");
+        let regs = [1, 2, 3].map(|n| rt.cpu().data_register(DataRegister(n)));
+        assert_eq!(regs, [u32::MAX, 14, 0x0001_0003]);
+        let mem = rt.memory();
+        let task = mem.read_u32(EXEC_LIBRARY_BASE + 276); // ThisTask
+        assert_eq!(
+            mem.read_u16(task + TC_TRAPALLOC),
+            TRAP_SYSTEM_RESERVED | 1 << 14 | 1 << 3
         );
     }
 
@@ -9303,5 +9489,29 @@ mod tests {
             &|marker| load_d0_from(marker).to_vec(),
         );
         assert_eq!(code, 7, "CreateNewProc copies pr_FileSystemTask");
+    }
+
+    /// `AllocTrap(n)`, switching `A6` to exec.library first.
+    fn alloc_trap_words(n: u32) -> Vec<u16> {
+        let mut w = movea_exec_base_to_a6().to_vec();
+        w.extend_from_slice(&imm_to_d(0, n));
+        w.extend_from_slice(&jsr_disp16_a6(-342));
+        w
+    }
+
+    #[test]
+    fn a_childs_traps_are_its_own() {
+        // The parent's AllocTrap(-1) takes TRAP #14; the child's still
+        // gets TRAP #14, from its own tc_TrapAlloc.
+        let code = run_parent_and_child(
+            &alloc_trap_words(0xFFFF_FFFF),
+            &|marker| {
+                let mut w = alloc_trap_words(0xFFFF_FFFF);
+                w.extend_from_slice(&store_d0_at(marker));
+                w
+            },
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_eq!(code, 14, "the child's mask is not the parent's");
     }
 }
