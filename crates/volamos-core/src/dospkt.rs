@@ -355,6 +355,29 @@ fn lock_host_dir(dos: &crate::dosfile::DosState, lock_bptr: u32) -> Option<std::
         .ok()
 }
 
+/// `ACTION_DISK_INFO`/`ACTION_INFO` to the volume `port` is the task of: fills
+/// the `InfoData` at `info`. A volume mounted from a disk image answers from
+/// its filesystem (issue #461); a host volume from its directory.
+fn volume_info<C: Cpu>(ctx: &mut HandlerContext<'_, C>, port: u32, info: u32) -> (u32, u32) {
+    let volume = crate::dosdevlist::volume_for_task_id(ctx.dos, port);
+    if let Some(name) = volume.as_deref()
+        && let Some(done) = ctx.dos.dev_info_named(ctx.heap, ctx.mem, name, info)
+    {
+        return done_to_result(done);
+    }
+    let dir = volume.as_deref().and_then(|v| volume_host_dir(ctx.dos, v));
+    fill_info_data(ctx.dos, ctx.heap, ctx.mem, info, dir.as_deref(), volume);
+    (DOSTRUE, 0)
+}
+
+/// A packet's `(dp_Res1, dp_Res2)` for a call that answered `Ok` or an error code.
+fn done_to_result(done: Result<(), i32>) -> (u32, u32) {
+    match done {
+        Ok(()) => (DOSTRUE, 0),
+        Err(code) => (DOSFALSE, code as u32),
+    }
+}
+
 /// `DoPkt` (`D1` = port, `D2` = action, `D3`-`D7` = `arg1`-`arg5`).
 ///
 /// The volume-info actions are answered here, gated on the port
@@ -379,32 +402,8 @@ fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
 
     let known_volume = crate::dosdevlist::volume_for_task_id(ctx.dos, port).is_some();
     let (res1, res2) = match action {
-        ACTION_DISK_INFO if known_volume => {
-            let volume = crate::dosdevlist::volume_for_task_id(ctx.dos, port);
-            let dir = volume.as_deref().and_then(|v| volume_host_dir(ctx.dos, v));
-            fill_info_data(
-                ctx.dos,
-                ctx.heap,
-                ctx.mem,
-                addr_from_bptr(arg1),
-                dir.as_deref(),
-                volume,
-            );
-            (DOSTRUE, 0)
-        }
-        ACTION_INFO if known_volume => {
-            let volume = crate::dosdevlist::volume_for_task_id(ctx.dos, port);
-            let dir = volume.as_deref().and_then(|v| volume_host_dir(ctx.dos, v));
-            fill_info_data(
-                ctx.dos,
-                ctx.heap,
-                ctx.mem,
-                addr_from_bptr(arg2),
-                dir.as_deref(),
-                volume,
-            );
-            (DOSTRUE, 0)
-        }
+        ACTION_DISK_INFO if known_volume => volume_info(ctx, port, addr_from_bptr(arg1)),
+        ACTION_INFO if known_volume => volume_info(ctx, port, addr_from_bptr(arg2)),
         // Every volume this runtime knows about is backed by a real
         // host directory, i.e. is always "a file system" -- see the
         // RKRM's own IsFileSystem() fallback note (crate::dosfs's

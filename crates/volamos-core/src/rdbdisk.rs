@@ -212,11 +212,21 @@ pub(crate) mod fixtures {
     /// A 16 MiB disk with `DH0` (4 MiB) and `DH1` (the next 2 MiB), and
     /// optionally a driver for `DOS\1`.
     pub fn disk(drivers: Vec<FileSystemSpec>) -> MemBlockDevice {
+        disk_of(&[("DH0", 4, DOS1), ("DH1", 2, DOS1)], drivers)
+    }
+
+    /// A 16 MiB disk with the partitions `(drive name, size in MiB, DosType)`,
+    /// one after another, and optionally drivers.
+    pub fn disk_of(parts: &[(&str, u64, u32)], drivers: Vec<FileSystemSpec>) -> MemBlockDevice {
         let mut dev = MemBlockDevice::new(16 * MB / 512, false);
-        let mut layout = RdbBuilder::for_size(16 * MB, 512)
-            .unwrap()
-            .partition(PartitionSpec::by_size(4 * MB).named("DH0").dos_type(DOS1))
-            .partition(PartitionSpec::by_size(2 * MB).named("DH1").dos_type(DOS1));
+        let mut layout = RdbBuilder::for_size(16 * MB, 512).unwrap();
+        for &(name, mib, dos_type) in parts {
+            layout = layout.partition(
+                PartitionSpec::by_size(mib * MB)
+                    .named(name)
+                    .dos_type(dos_type),
+            );
+        }
         for d in drivers {
             layout = layout.filesystem(d);
         }

@@ -4723,6 +4723,13 @@ impl<C: Cpu + 'static> Runtime<C> {
             spec.removable,
             geometry,
         );
+        if spec.mount_all {
+            let dev = self
+                .disks
+                .device_of(unit)
+                .expect("the unit was added just above");
+            warnings.extend(self.mount_all_partitions(&spec.path, dev, !spec.read_only)?);
+        }
         if let Some(name) = &spec.mount {
             let dev = self
                 .disks
@@ -4737,6 +4744,86 @@ impl<C: Cpu + 'static> Runtime<C> {
                 .mount_device_volume(name, std::rc::Rc::new(std::cell::RefCell::new(vol)))?;
         }
         Ok((unit, warnings))
+    }
+
+    /// `,mountall`: mounts every OFS/FFS partition of the RDB on `dev` as a
+    /// volume under its drive name. A disk with no partition table is an
+    /// error; a partition that isn't an OFS/FFS filesystem, has a name that
+    /// can't be a volume's, or can't be mounted (damaged, or its name taken)
+    /// is a warning, so the rest still are.
+    fn mount_all_partitions(
+        &mut self,
+        path: &std::path::Path,
+        dev: crate::diskimage::SharedBlockDevice,
+        writable: bool,
+    ) -> Result<Vec<String>, String> {
+        let table = crate::rdbdisk::PartitionTable::read(&mut *dev.borrow_mut())
+            .map_err(|e| format!("{}: can't read the partition table: {e}", path.display()))?
+            .ok_or_else(|| {
+                format!(
+                    "{}: mountall needs a disk with a partition table; use mount=NAME for \
+                     one without",
+                    path.display()
+                )
+            })?;
+        let mut warnings = Vec::new();
+        let mut mounted = 0;
+        let mut seen: Vec<String> = Vec::new();
+        for partition in table.partitions() {
+            let name = &partition.name;
+            if amiga_ffs::Variant::from_dostype(partition.dos_type).is_none() {
+                // Not a filesystem this can read (PFS, SFS, ...): say so,
+                // or the partition just seems to be missing.
+                warnings.push(format!(
+                    "{}: partition {name} isn't OFS or FFS (DosType {:#010X}), not mounted",
+                    path.display(),
+                    partition.dos_type
+                ));
+                continue;
+            }
+            // A name no path can reach, or one that opening by name would
+            // resolve to another partition.
+            if name.is_empty() || name.contains([':', '/']) {
+                warnings.push(format!(
+                    "{}: a partition's name {name:?} can't be a volume name, not mounted",
+                    path.display()
+                ));
+                continue;
+            }
+            if seen.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                warnings.push(format!(
+                    "{}: another partition is already called {name}, not mounted",
+                    path.display()
+                ));
+                continue;
+            }
+            seen.push(name.clone());
+            let result = crate::ffsvol::FfsVolume::open(dev.clone(), writable, Some(name))
+                .map_err(|e| e.to_string())
+                .and_then(|vol| {
+                    self.dos
+                        .mount_device_volume(name, std::rc::Rc::new(std::cell::RefCell::new(vol)))
+                });
+            match result {
+                Ok(()) => mounted += 1,
+                Err(e) => warnings.push(format!(
+                    "{}: can't mount partition {name}: {e}",
+                    path.display()
+                )),
+            }
+        }
+        if mounted == 0 {
+            return Err(format!(
+                "{}: mountall found no partition it could mount{}",
+                path.display(),
+                if warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", warnings.join("; "))
+                }
+            ));
+        }
+        Ok(warnings)
     }
 
     /// The `scsi.device` units and the device volumes, to hand to a nested
@@ -9025,6 +9112,191 @@ mod tests {
         let path = dir.0.join("disk.hdf");
         fs::write(&path, dev.bytes()).unwrap();
         crate::diskimage::DiskImageSpec::parse(&path.display().to_string()).unwrap()
+    }
+
+    /// An in-memory block device for `amiga-ffs` to format a partition on.
+    struct PartMem(Vec<u8>);
+
+    impl amiga_ffs::BlockSource for PartMem {
+        type Error = std::convert::Infallible;
+        fn block_size(&self) -> usize {
+            512
+        }
+        fn read_block(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
+            let at = lba as usize * 512;
+            buf.copy_from_slice(&self.0[at..at + 512]);
+            Ok(())
+        }
+        fn block_count(&self) -> Option<u64> {
+            Some(self.0.len() as u64 / 512)
+        }
+    }
+
+    impl amiga_ffs::BlockSink for PartMem {
+        type Error = std::convert::Infallible;
+        fn block_size(&self) -> usize {
+            512
+        }
+        fn write_block(&mut self, lba: u64, buf: &[u8]) -> Result<(), Self::Error> {
+            let at = lba as usize * 512;
+            self.0[at..at + 512].copy_from_slice(buf);
+            Ok(())
+        }
+        fn block_count(&self) -> Option<u64> {
+            Some(self.0.len() as u64 / 512)
+        }
+    }
+
+    /// The RDB test disk with an FFS volume in each of its partitions, each
+    /// holding a file named for it (`DH0` has `dh0.txt`), written to
+    /// `dir/disk.hdf`; the partitions in `unformatted` are left blank.
+    fn formatted_rdb_image(dir: &DiskDir, unformatted: &[&str]) -> std::path::PathBuf {
+        formatted_rdb_image_of(
+            dir,
+            unformatted,
+            &[
+                ("DH0", 4, crate::rdbdisk::fixtures::DOS1),
+                ("DH1", 2, crate::rdbdisk::fixtures::DOS1),
+            ],
+        )
+    }
+
+    /// [`formatted_rdb_image`] for partitions of the given names, sizes and types.
+    fn formatted_rdb_image_of(
+        dir: &DiskDir,
+        unformatted: &[&str],
+        specs: &[(&str, u64, u32)],
+    ) -> std::path::PathBuf {
+        use crate::diskimage::BlockDevice as _;
+        let mut dev = crate::rdbdisk::fixtures::disk_of(specs, vec![]);
+        let parts: Vec<(String, u64, u64)> = crate::rdbdisk::PartitionTable::read(&mut dev)
+            .unwrap()
+            .unwrap()
+            .partitions()
+            .iter()
+            .map(|p| (p.name.clone(), p.start_lba, p.block_len))
+            .collect();
+        for (name, start, len) in parts {
+            let ffs = specs
+                .iter()
+                .any(|&(n, _, t)| n == name && amiga_ffs::Variant::from_dostype(t).is_some());
+            if unformatted.contains(&name.as_str()) || !ffs {
+                continue;
+            }
+            let label = format!("Vol{name}");
+            let opts =
+                amiga_ffs::FormatOptions::new(amiga_ffs::Variant::Ffs, len, label.as_bytes());
+            let mut pop =
+                amiga_ffs::populate::Populator::new(PartMem(vec![0; len as usize * 512]), &opts)
+                    .unwrap();
+            let root = pop.root_lba();
+            pop.create_file(
+                root,
+                format!("{}.txt", name.to_lowercase()).as_bytes(),
+                &amiga_ffs::Metadata::new(),
+                name.as_bytes(),
+            )
+            .unwrap();
+            let image = pop.finish().unwrap().0;
+            dev.write_blocks(start, &image).unwrap();
+        }
+        let path = dir.0.join("disk.hdf");
+        fs::write(&path, dev.bytes()).unwrap();
+        path
+    }
+
+    fn names_of(rt: &Runtime<M68kCpu>) -> Vec<String> {
+        let mut names = rt.dos.device_volume_names();
+        names.sort();
+        names
+    }
+
+    /// Test: `mountall` mounts each filesystem partition under its drive
+    /// name, and the guest reads a file out of each.
+    #[test]
+    fn mountall_mounts_every_partition_of_the_rdb_under_its_drive_name() {
+        let dir = DiskDir::new("mountall");
+        let path = formatted_rdb_image(&dir, &[]);
+        let mut rt = bare_runtime();
+        let spec = crate::diskimage::DiskImageSpec::parse(&format!("{},mountall", path.display()))
+            .unwrap();
+        let (_, warnings) = rt.add_disk_image(&spec).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(names_of(&rt), ["DH0", "DH1"]);
+
+        let fh = rt.dos.open(
+            &mut rt.heap,
+            &mut rt.mem,
+            "DH1:dh1.txt",
+            crate::dosfile::MODE_OLDFILE,
+        );
+        let fh = crate::guestmem::addr_from_bptr(fh.expect("a file on the second partition"));
+        assert_eq!(rt.dos.read(fh, 16).unwrap(), b"DH1");
+    }
+
+    /// Test: a partition that isn't a formatted filesystem is reported and
+    /// the others still mount.
+    #[test]
+    fn mountall_skips_a_partition_it_cannot_mount_with_a_warning() {
+        let dir = DiskDir::new("mountall-blank");
+        let path = formatted_rdb_image(&dir, &["DH1"]);
+        let mut rt = bare_runtime();
+        let spec = crate::diskimage::DiskImageSpec::parse(&format!("{},mountall", path.display()))
+            .unwrap();
+        let (_, warnings) = rt.add_disk_image(&spec).unwrap();
+        assert_eq!(names_of(&rt), ["DH0"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("DH1"), "{warnings:?}");
+    }
+
+    /// Test: a partition of another filesystem (PFS3 here) and ones whose
+    /// names can't be volume names are each said to be skipped.
+    #[test]
+    fn mountall_says_why_it_leaves_a_partition_out() {
+        let dir = DiskDir::new("mountall-skips");
+        let pfs3 = 0x5046_5303;
+        let path = formatted_rdb_image_of(
+            &dir,
+            &[],
+            &[
+                ("DH0", 4, crate::rdbdisk::fixtures::DOS1),
+                ("DH1", 2, pfs3),
+                ("dh0", 2, crate::rdbdisk::fixtures::DOS1),
+            ],
+        );
+        let mut rt = bare_runtime();
+        let spec = crate::diskimage::DiskImageSpec::parse(&format!("{},mountall", path.display()))
+            .unwrap();
+        let (_, warnings) = rt.add_disk_image(&spec).unwrap();
+        assert_eq!(names_of(&rt), ["DH0"]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("DH1") && warnings[0].contains("isn't OFS or FFS"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains("dh0") && warnings[1].contains("already called"),
+            "{warnings:?}"
+        );
+    }
+
+    /// Test: with nothing to mount it is an error, and so is a disk with no
+    /// partition table.
+    #[test]
+    fn mountall_with_nothing_to_mount_is_an_error() {
+        let dir = DiskDir::new("mountall-none");
+        let path = formatted_rdb_image(&dir, &["DH0", "DH1"]);
+        let spec = crate::diskimage::DiskImageSpec::parse(&format!("{},mountall", path.display()))
+            .unwrap();
+        let err = bare_runtime().add_disk_image(&spec).unwrap_err();
+        assert!(err.contains("no partition it could mount"), "{err}");
+
+        let plain = dir.0.join("plain.adf");
+        fs::write(&plain, vec![0u8; 512 * 64]).unwrap();
+        let spec = crate::diskimage::DiskImageSpec::parse(&format!("{},mountall", plain.display()))
+            .unwrap();
+        let err = bare_runtime().add_disk_image(&spec).unwrap_err();
+        assert!(err.contains("needs a disk with a partition table"), "{err}");
     }
 
     /// Test: an image with a healthy partition table is attached with

@@ -362,7 +362,7 @@ impl BlockDevice for MemBlockDevice {
 }
 
 /// A parsed `-D`/`--disk` argument:
-/// `IMAGE[,rw][,ro][,removable][,unit=N][,mount=NAME][,part=NAME]`.
+/// `IMAGE[,rw][,ro][,removable][,unit=N][,mount=NAME][,part=NAME][,mountall]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskImageSpec {
     pub path: PathBuf,
@@ -377,6 +377,9 @@ pub struct DiskImageSpec {
     /// `,part=NAME`: which partition of the disk's RDB `mount=` mounts, by its
     /// drive name; the first filesystem partition when not given.
     pub partition: Option<String>,
+    /// `,mountall`: mount every OFS/FFS partition of the disk's RDB, each
+    /// under its own drive name (`DH0:`, `DH1:`, ...).
+    pub mount_all: bool,
 }
 
 /// The highest unit number accepted: `scsi.device` encodes target in the
@@ -400,11 +403,13 @@ impl DiskImageSpec {
         let mut removable = false;
         let mut mount = None;
         let mut partition = None;
+        let mut mount_all = false;
         for option in fields {
             match option {
                 "rw" => read_only = false,
                 "ro" => read_only = true,
                 "removable" => removable = true,
+                "mountall" => mount_all = true,
                 _ if option.starts_with("mount=") || option.starts_with("part=") => {
                     let (key, value) = option.split_once('=').expect("checked above");
                     if value.is_empty() || value.contains([':', '/']) {
@@ -422,7 +427,7 @@ impl DiskImageSpec {
                     let number = option.strip_prefix("unit=").ok_or_else(|| {
                         format!(
                             "unknown disk option {option:?} (expected rw, ro, removable, unit=N, \
-                             mount=NAME or part=NAME)"
+                             mount=NAME, part=NAME or mountall)"
                         )
                     })?;
                     let number: u32 = number
@@ -440,15 +445,21 @@ impl DiskImageSpec {
         }
         // A mounted volume holds the disk itself and would go on serving,
         // and writing, a disk the guest had ejected from the unit.
-        if removable && mount.is_some() {
+        if removable && (mount.is_some() || mount_all) {
             return Err(format!(
-                "mount= can't be used with removable: a mounted volume doesn't follow the \
+                "mount= and mountall can't be used with removable: a mounted volume doesn't follow the \
                  unit's media changes: {spec:?}"
             ));
         }
         if partition.is_some() && mount.is_none() {
             return Err(format!(
                 "part= needs mount=NAME to say what to mount: {spec:?}"
+            ));
+        }
+        if mount_all && (mount.is_some() || partition.is_some()) {
+            return Err(format!(
+                "mountall mounts every partition under its own name, so it can't be \
+                 combined with mount= or part=: {spec:?}"
             ));
         }
         Ok(Self {
@@ -458,6 +469,7 @@ impl DiskImageSpec {
             removable,
             mount,
             partition,
+            mount_all,
         })
     }
 }
@@ -482,6 +494,19 @@ mod tests {
         assert!(spec.removable);
         assert!(!DiskImageSpec::parse("a.hdf").unwrap().removable);
         assert!(DiskImageSpec::parse("a.hdf,rw,ro").unwrap().read_only);
+    }
+
+    #[test]
+    fn mountall_takes_no_name_and_excludes_mount_part_and_removable() {
+        assert!(DiskImageSpec::parse("a.hdf,mountall").unwrap().mount_all);
+        assert!(!DiskImageSpec::parse("a.hdf").unwrap().mount_all);
+        for bad in [
+            "a.hdf,mountall,mount=DH0",
+            "a.hdf,mountall,part=DH0",
+            "a.hdf,mountall,removable",
+        ] {
+            assert!(DiskImageSpec::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

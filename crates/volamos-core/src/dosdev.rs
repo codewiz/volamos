@@ -1129,13 +1129,46 @@ impl DosState {
         lock_addr: u32,
         info: u32,
     ) -> Option<Result<(), i32>> {
-        const ID_VOLUMENODE_OFFSET: u32 = 28;
         let vol = match self.dev.locks.get(&lock_addr) {
             Some(lock) => lock.vol,
             // No lock means the current directory's volume.
             None if lock_addr == 0 => self.dev.cwd?.vol,
             None => return None,
         };
+        Some(self.dev_info_of(heap, mem, vol, info))
+    }
+
+    /// `ACTION_DISK_INFO` for the device volume called `name` (any case), as
+    /// `DoPkt` to that volume's `dol_Task` asks for it; `None` if there is
+    /// no such volume.
+    pub(crate) fn dev_info_named(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        name: &str,
+        info: u32,
+    ) -> Option<Result<(), i32>> {
+        let vol = self
+            .dev
+            .volumes
+            .iter()
+            .position(|v| v.name.eq_ignore_ascii_case(name))?;
+        Some(self.dev_info_of(heap, mem, vol, info))
+    }
+
+    /// The names of the volumes mounted from disk images, for the `DosList`.
+    pub(crate) fn device_volume_names(&self) -> Vec<String> {
+        self.dev.volumes.iter().map(|v| v.name.clone()).collect()
+    }
+
+    fn dev_info_of(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        vol: usize,
+        info: u32,
+    ) -> Result<(), i32> {
+        const ID_VOLUMENODE_OFFSET: u32 = 28;
         let mut s = Scratch::new(0);
         let (res1, res2) = self.dev_call(
             vol,
@@ -1144,7 +1177,7 @@ impl DosState {
             &mut s,
         );
         if res1 != DOSTRUE {
-            return Some(Err(res2 as i32));
+            return Err(res2 as i32);
         }
         for i in 0..INFO_LEN {
             mem.write_u8(info.wrapping_add(i), s.0[(INFO_AT + i) as usize]);
@@ -1155,7 +1188,7 @@ impl DosState {
             info.wrapping_add(ID_VOLUMENODE_OFFSET),
             crate::guestmem::bptr_from_addr(node),
         );
-        Some(Ok(()))
+        Ok(())
     }
 }
 

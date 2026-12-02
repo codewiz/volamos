@@ -221,11 +221,13 @@ fn build_dos_list(
 
     let mut entries = Vec::new();
     if flags & LDF_VOLUMES != 0 {
-        let volumes: Vec<String> = dos
+        let mut volumes: Vec<String> = dos
             .vfs
             .as_ref()
             .map(|vfs| vfs.volumes().iter().map(|(name, _)| name.clone()).collect())
             .unwrap_or_default();
+        // The volumes mounted from disk images (issue #461) are volumes too.
+        volumes.extend(dos.device_volume_names());
         for name in volumes {
             let addr = heap.alloc(&mut *mem, DOSLIST_SIZE).ok()?;
             allocated.push(addr);
@@ -535,6 +537,48 @@ mod tests {
         assert_eq!(second_name, b"WORK");
 
         assert_eq!(next_dos_entry(&mem, second, LDF_VOLUMES), 0, "end of list");
+    }
+
+    #[test]
+    fn a_volume_mounted_from_a_disk_image_is_on_the_list_with_its_own_task_and_info() {
+        let (mut heap, mut mem, mut dos) = setup(&["SYS"]);
+        let disk = crate::diskimage::MemBlockDevice::from_bytes(
+            crate::ffsvol::tests::build_test_volume(),
+            false,
+        );
+        let vol = crate::ffsvol::FfsVolume::open(
+            std::rc::Rc::new(std::cell::RefCell::new(disk)),
+            false,
+            None,
+        )
+        .unwrap();
+        dos.mount_device_volume("DH0", std::rc::Rc::new(std::cell::RefCell::new(vol)))
+            .unwrap();
+
+        let header = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES);
+        let sys = next_dos_entry(&mem, header, LDF_VOLUMES);
+        let dh0 = next_dos_entry(&mem, sys, LDF_VOLUMES);
+        assert_ne!(dh0, 0, "the image's volume follows the host ones");
+        assert_eq!(
+            read_bstr(&mem, addr_from_bptr(mem.read_u32(dh0 + DOL_NAME_OFFSET))),
+            b"DH0"
+        );
+        assert_eq!(next_dos_entry(&mem, dh0, LDF_VOLUMES), 0);
+
+        // Its dol_Task names it, so a DoPkt(ACTION_DISK_INFO) to it reaches
+        // the filesystem (`volume_for_task_id` is how DoPkt finds the volume).
+        let task = mem.read_u32(dh0 + DOL_TASK_OFFSET);
+        let name = volume_for_task_id(&dos, task).expect("a task id for DH0");
+        dos.dev_info_named(&mut heap, &mut mem, &name, 0x1_8000)
+            .expect("DH0 is a device volume")
+            .unwrap();
+        assert_eq!(mem.read_u32(0x1_8000 + 12), 2000, "id_NumBlocks");
+        let node = addr_from_bptr(mem.read_u32(0x1_8000 + 28));
+        assert_eq!(
+            read_bstr(&mem, addr_from_bptr(mem.read_u32(node + DOL_NAME_OFFSET))),
+            b"DH0",
+            "id_VolumeNode names the volume"
+        );
     }
 
     #[test]

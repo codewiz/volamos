@@ -225,3 +225,29 @@ fn mounting_a_removable_unit_is_refused() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn mountall_on_a_disk_with_no_partition_table_is_an_error_that_says_so() {
+    let dir = TempDir::new("mountall-adf");
+    let image = make_adf(&dir, "vol.adf");
+    let output = run(&dir, DIRTEST, &format!("{},mountall", image.display()));
+    assert_eq!(output.status.code(), Some(RUNTIME_ERROR), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("needs a disk with a partition table") && stderr.contains("vol.adf"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn mountall_cannot_be_combined_with_a_name() {
+    let dir = TempDir::new("mountall-name");
+    let image = make_adf(&dir, "vol.adf");
+    let output = run(
+        &dir,
+        DIRTEST,
+        &format!("{},mountall,mount=TEST", image.display()),
+    );
+    assert_ne!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("mountall"));
+}

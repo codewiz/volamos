@@ -157,7 +157,7 @@ A name that isn't a volume or assign is an error (exit `98`), and one
 with a path in it (`WORK:sub`) a usage error (exit `2`). The `.volamos`
 key is `READ_ONLY`.
 
-## `-D`, `--disk IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME]`
+## `-D`, `--disk IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,mountall]`
 
 Exposes a raw disk image to the guest as a `scsi.device` unit. `IMAGE`
 is an ADF, HDF or hard-disk image file, or the same compressed with gzip
@@ -209,6 +209,13 @@ volamos -D disk.hdf,rw some-disk-tool 0
   `C`, a `-V` or `-a` name), and `,mount=` can't be combined with
   `,removable`: a mounted volume doesn't follow the unit's media changes.
   See [Disk-image volumes](Volumes-and-Assigns.md#disk-image-volumes).
+- **`,mountall`** mounts every OFS/FFS partition of the disk's Rigid Disk Block,
+  each under its own drive name (`DH0:`, `DH1:`, ...), as a real Amiga does with
+  the partitions on its drive. A partition that is some other filesystem is left
+  alone, and one that can't be mounted (damaged, or its name already taken by a
+  volume or assign) is a `volamos: warning:` on stderr while the rest still
+  mount; if none can be, or the disk has no partition table, it is an error
+  (exit `98`). It can't be combined with `,mount=`, `,part=` or `,removable`.
 - The `.volamos` key is `DISK`, with the same value; a relative path is
   taken from the config file's directory.
 

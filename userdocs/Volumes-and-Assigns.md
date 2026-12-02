@@ -61,11 +61,13 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
 - A `System()`/`Execute()` child shares the mounted volume and starts in its
   parent's directory on it, but handles it leaves open stay open for the rest
   of the run (and so keep the object from being deleted or renamed).
-- Not here yet: links, `eac_MatchFunc`, notification, `Format` and `Inhibit` of the
-  volume from `dos.library` (the filesystem service has the last two; no
-  `dos.library` call reaches them), a volume on a `DosList` of its own (so
-  `Info` with no arguments doesn't list it), and several partitions of one disk
-  at once.
+- Several partitions of one disk can be mounted at once, with `,mountall` or
+  one `-D` per partition (`,mount=WORK,part=DH1`). Each is a volume on the
+  `DosList`, so `Info` and `LockDosList` list it, and `Info` reports its own
+  size and name.
+- Not here yet: links, `eac_MatchFunc`, notification, and `Format` and `Inhibit`
+  of the volume from `dos.library` (the filesystem service has the last two; no
+  `dos.library` call reaches them).
 
 ## Amiga path syntax
 
