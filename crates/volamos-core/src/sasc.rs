@@ -204,6 +204,8 @@ pub struct Tagged {
     pub members: Vec<Member>,
     /// Of an enumeration: each name and value.
     pub enumerators: Vec<(String, i32)>,
+    /// Declared and not defined (`struct node;`): it has no members, and no size.
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,6 +366,18 @@ const VOID_CODE: u8 = 0x07;
 /// A TAG's attr has this in its top byte if it is a structure or a union;
 /// an enumeration has not.
 const TAG_AGGREGATE: u32 = 0x10;
+/// Whether a TAG's attr is of a structure or a union and not an enumeration.
+fn is_aggregate(attr: u32, size: i32) -> bool {
+    (attr >> 24) & TAG_AGGREGATE != 0 || (is_incomplete(attr, size) && attr & 0xFF < 2)
+}
+
+/// Whether a TAG's attr says it is declared and not defined (`struct node;`,
+/// then `struct node *p;`): 0x00500000 plus 0, 1 or 2 for a structure, a union
+/// or an enumeration, and a size of 0. It has the members flag all the same, but
+/// nothing follows it that is its members. A defined enumeration has 2 alone.
+fn is_incomplete(attr: u32, size: i32) -> bool {
+    (attr >> 16) & 0xFF == 0x50 && (attr >> 24) == 0 && attr & 0xFF < 3 && size == 0
+}
 /// In a bit-field's attr: signed, and unsigned. Neither is also unsigned:
 /// SAS/C treats a plain `int` bit-field as unsigned.
 const BITS_SIGNED: u32 = 0x40;
@@ -667,11 +681,11 @@ impl Types {
         let mut at = offset as usize + tag.length;
         let mut members = Vec::new();
         let mut enumerators = Vec::new();
-        let kind = if (tag.attr >> 24) & TAG_AGGREGATE == 0 {
+        let kind = if !is_aggregate(tag.attr, tag.last) {
             // An enumeration: its enumerators follow as IDs, the value in
             // the place of the stack offset. One that is declared and not
             // defined has none, and what follows is not its.
-            if tag.flags & TAG_MEMBERS != 0 {
+            if tag.flags & TAG_MEMBERS != 0 && !is_incomplete(tag.attr, tag.last) {
                 loop {
                     let e = self.read(at, Record::Id)?;
                     enumerators.push((e.name, e.last));
@@ -683,7 +697,7 @@ impl Types {
             }
             Kind::Enum
         } else {
-            if tag.flags & TAG_MEMBERS != 0 {
+            if tag.flags & TAG_MEMBERS != 0 && !is_incomplete(tag.attr, tag.last) {
                 loop {
                     let m = self.read(at, Record::Member)?;
                     // A tagless type follows its member.
@@ -728,6 +742,7 @@ impl Types {
                 size: tag.last as u32,
                 members,
                 enumerators,
+                incomplete: is_incomplete(tag.attr, tag.last),
             },
         );
         Ok(())
@@ -741,10 +756,10 @@ impl Types {
         }
         let tag = self.read(at, Record::Tag)?;
         let mut at = at + tag.length;
-        if tag.flags & TAG_MEMBERS == 0 {
+        if tag.flags & TAG_MEMBERS == 0 || is_incomplete(tag.attr, tag.last) {
             return Ok(at);
         }
-        let aggregate = (tag.attr >> 24) & TAG_AGGREGATE != 0;
+        let aggregate = is_aggregate(tag.attr, tag.last);
         loop {
             if aggregate {
                 let m = self.read(at, Record::Member)?;
@@ -1663,7 +1678,7 @@ mod tests {
             all(&f.autos, &m.types),
             [
                 "e:enum @reg7",
-                "fp:enum fwd*@reg13",
+                "fp:struct fwd*@reg13",
                 "ws:struct @sp-4",
                 "last:int@reg6"
             ]
@@ -1694,6 +1709,56 @@ mod tests {
         // A plain one ends the chain after its 5 bytes.
         let types = Types::new(vec![0x04, 0, 0, 0, 0x20], b"\0".to_vec());
         assert_eq!(skip_tags(&types, 0), Some(5));
+    }
+
+    #[test]
+    fn a_tag_declared_and_not_defined_is_an_incomplete_structure_union_or_enumeration() {
+        let m = parse_hex(data::INC);
+        // It has the members flag, but no members follow it.
+        for (name, kind) in [
+            ("sfwd", Kind::Struct),
+            ("ufwd", Kind::Union),
+            ("efwd", Kind::Enum),
+        ] {
+            let t = tagged_named(&m, name);
+            assert_eq!((t.kind, t.size, t.incomplete), (kind, 0, true), "{name}");
+            assert!(t.members.is_empty() && t.enumerators.is_empty(), "{name}");
+        }
+        let holder = tagged_named(&m, "holder");
+        assert!(!holder.incomplete);
+        assert_eq!(members_of(holder), [("a", 0), ("b", 4)]);
+        let mut globals: Vec<String> = m
+            .globals
+            .iter()
+            .map(|g| format!("{}:{}", g.name, type_name(&g.ty, &m.types)))
+            .collect();
+        globals.sort();
+        assert_eq!(
+            globals,
+            [
+                "gh:struct holder",
+                "pe:enum efwd*",
+                "ps:struct sfwd*",
+                "pu:union ufwd*"
+            ]
+        );
+        let f = &m.functions[0];
+        assert_eq!(all(&f.params, &m.types), ["p:struct sfwd*@reg13"]);
+        assert_eq!(
+            all(&f.autos, &m.types),
+            ["q:union ufwd*@sp-4", "after:int@reg7"]
+        );
+    }
+
+    #[test]
+    fn nothing_after_an_incomplete_tag_is_its_members_in_a_chain_of_tags() {
+        // The TAG has the members flag (0x10) as a defined one does; what follows
+        // is a SymbolicTag, which is the next record of the chain.
+        let mut area = vec![0x1a, 0, 0, 0, 0, 0, 0x50, 0, 0, 0, 0, 0, 0];
+        area.extend([0x04, 0, 0, 0, 0x20]);
+        let types = Types::new(area, b"\0".to_vec());
+        assert_eq!(types.tag_end(0, 0), Ok(13));
+        assert_eq!(skip_tags(&types, 0), Some(18));
     }
 
     #[test]

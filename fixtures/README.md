@@ -1497,6 +1497,17 @@ names `WORK:sasc_anon.c`; there is no generator. Used by
 tests use the `SRC6` blocks of smaller programs
 (`crates/volamos-core/src/sasc_testdata.rs`).
 
+## SAS/C incomplete types fixture: `sasc_incomplete`
+
+`sasc_incomplete.c` built and linked with the real SAS/C 6.58 (`sc DEBUG=FULL`,
+`slink ... ADDSYM`), for pointers to a `struct`, a `union` and an `enum` that
+are declared and not defined (`userdocs/SAS-C-Debug-Format.md`), as a global, a
+member, a parameter and a local, with a `struct` declared first and defined
+later. Prints `2` and exits 0. Source of truth: `sasc_incomplete.c`, built
+with SAS/C itself under volamos with `WORK:` assigned to `fixtures/`; there is
+no generator. Used by `crates/volamos/tests/gdbserver_gdb_e2e.rs`, which
+needs an `m68k-amigaos-gdb` and is ignored by default for that.
+
 ## SAS/C debug fixture: `sasc_debug`
 
 `sasc_debug.c` built and linked with the real SAS/C 6.58 (`sc DEBUG=FULL`,

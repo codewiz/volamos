@@ -457,3 +457,55 @@ fn gdb_reads_structures_and_unions_with_no_tag_inside_others() {
     assert_eq!(program_output, "65538 5\n");
     assert_eq!(code, Some(0));
 }
+
+#[test]
+#[ignore = "needs m68k-amigaos-gdb: on the PATH, or named by VOLAMOS_TEST_GDB"]
+fn gdb_reads_pointers_to_structures_declared_and_not_defined() {
+    let gdb = gdb().expect("no m68k-amigaos-gdb on the PATH and no VOLAMOS_TEST_GDB");
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+    // At `return` in `use()`: its parameter and local are pointers to a
+    // structure and a union that are only declared, and `after` comes after
+    // them. `struct late`, declared first and defined later, is one structure.
+    let (output, program_output, code) = run_session(
+        &gdb,
+        &format!("{fixtures}/sasc_incomplete"),
+        false,
+        &["-V", &format!("WORK:{fixtures}")],
+        &[
+            "break sasc_incomplete.c:27",
+            "continue",
+            "info args",
+            "info locals",
+            "print gh",
+            "print *gh.o",
+            "print *gh.l",
+            "print gp",
+            "ptype gh.u",
+            "delete",
+            "continue",
+        ],
+    );
+    let expected = [
+        "Breakpoint 1, use (p=0x0)",
+        "p = 0x0",
+        "q = 0x0",
+        "after = 2",
+        "= {o = 0x0, u = 0x0, e = 0x0, l = 0x",
+        "= <incomplete type>",
+        "= {a = 4, next = 0x0}",
+        "(struct opaque *) 0x0",
+        "type = union uopaque {",
+        "<incomplete type>",
+        "exited normally",
+    ];
+    let mut rest = output.as_str();
+    for text in expected {
+        let Some(at) = rest.find(text) else {
+            panic!("{text:?} missing, or out of order, in gdb's output:\n{output}");
+        };
+        rest = &rest[at + text.len()..];
+    }
+    assert!(!output.contains("enum opaque"), "{output}");
+    assert_eq!(program_output, "2\n");
+    assert_eq!(code, Some(0));
+}

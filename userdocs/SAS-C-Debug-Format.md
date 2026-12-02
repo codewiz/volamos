@@ -309,6 +309,13 @@ is in the attr:
 | top byte has `0x10` (`0x10000090`, `0x10200090`) | a structure |
 | the same, with bit `0x01` of the low byte (`0x10000091`) | a **union** |
 | no `0x10` in the top byte, low byte `02` (`0x00000002`) | an **enumeration** |
+| `0x00500000` plus `00`, `01` or `02` in the low byte, and a size of 0 | a structure, union or enumeration that is **declared and not defined** (`struct node;` and then `struct node *p;`) |
+
+A tag that is declared and not defined has the members flag (`0x10`) like a
+defined one, and **nothing follows it**: what comes next is another record, not
+its members, and it is told by its attr. A tag declared first and defined later
+is one TAG, the defined one. gdb is given a declaration for it, so `print *p`
+says `<incomplete type>`.
 
 A structure or a union is followed, if bit `0x10` of its flags is set, by its
 members, one `MEM` after another until one without the "next" flag. The members

@@ -567,6 +567,7 @@ const DW_AT_EXTERNAL: u8 = 0x3F;
 const DW_AT_FRAME_BASE: u8 = 0x40;
 const DW_AT_TYPE: u8 = 0x49;
 const DW_AT_DATA_MEMBER_LOCATION: u8 = 0x38;
+const DW_AT_DECLARATION: u8 = 0x3C;
 const DW_FORM_ADDR: u8 = 0x01;
 const DW_FORM_BLOCK1: u8 = 0x0A;
 const DW_FORM_DATA1: u8 = 0x0B;
@@ -606,6 +607,10 @@ const AB_ENUM: u8 = 21;
 const AB_ENUMERATOR: u8 = 22;
 const AB_MEMBER_BITS: u8 = 23;
 const AB_BLOCK: u8 = 24;
+/// A structure, a union and an enumeration declared and not defined.
+const AB_STRUCT_DECLARATION: u8 = 25;
+const AB_UNION_DECLARATION: u8 = 26;
+const AB_ENUM_DECLARATION: u8 = 27;
 
 /// `.debug_abbrev`: the shapes of the entries `debug_info` writes.
 fn abbreviations() -> Vec<u8> {
@@ -792,6 +797,21 @@ fn abbreviations() -> Vec<u8> {
             (DW_AT_DATA_BIT_OFFSET, DW_FORM_DATA4),
         ],
     );
+    for (code, tag) in [
+        (AB_STRUCT_DECLARATION, DW_TAG_STRUCTURE_TYPE),
+        (AB_UNION_DECLARATION, DW_TAG_UNION_TYPE),
+        (AB_ENUM_DECLARATION, DW_TAG_ENUMERATION_TYPE),
+    ] {
+        abbrev(
+            code,
+            tag,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRING),
+                (DW_AT_DECLARATION, DW_FORM_FLAG),
+            ],
+        );
+    }
     out.push(0);
     out
 }
@@ -907,6 +927,20 @@ impl TypeDies<'_> {
                     .tagged(*o)
                     .expect("checked")
                     .clone();
+                if t.incomplete {
+                    // gdb says "incomplete type" for one, and not that it has
+                    // no fields.
+                    body.push(match t.kind {
+                        Kind::Struct => AB_STRUCT_DECLARATION,
+                        Kind::Union => AB_UNION_DECLARATION,
+                        Kind::Enum => AB_ENUM_DECLARATION,
+                    });
+                    cstr(&t.name, &mut body);
+                    body.push(1);
+                    self.at.insert(key.clone(), UNIT_HEADER + here as u32);
+                    self.dies.extend(body);
+                    return key;
+                }
                 body.push(match t.kind {
                     Kind::Struct => AB_STRUCT,
                     Kind::Union => AB_UNION,
@@ -2340,6 +2374,25 @@ mod tests {
         );
         let name = type_of(&unit, child(main, "name"));
         assert_eq!(type_of(&unit, name).name(), "char");
+    }
+
+    #[test]
+    fn a_tag_declared_and_not_defined_is_a_declaration_with_no_size_or_members() {
+        let (unit, _) = unit_for(src6::INC, 0x40, &[]);
+        let f = child(&unit, "f");
+        // `struct sfwd *p`, and `union ufwd *q`.
+        let sfwd = type_of(&unit, type_of(&unit, child(f, "p")));
+        assert_eq!(
+            (sfwd.tag, sfwd.name()),
+            (DW_TAG_STRUCTURE_TYPE, "sfwd".to_string())
+        );
+        assert_eq!(sfwd.num(DW_AT_DECLARATION), 1);
+        assert!(sfwd.attr(DW_AT_BYTE_SIZE).is_none() && sfwd.children.is_empty());
+        let ufwd = type_of(&unit, type_of(&unit, child(f, "q")));
+        assert_eq!(
+            (ufwd.tag, ufwd.num(DW_AT_DECLARATION)),
+            (DW_TAG_UNION_TYPE, 1)
+        );
     }
 
     #[test]
