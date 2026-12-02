@@ -799,8 +799,10 @@ pub struct SystemRequest {
     /// `SystemTagList`/`CreateNewProc`), so the shell starts with a copy
     /// of the caller's variables. Empty when the caller passed
     /// `NP_CopyVars, FALSE`. A copy, not a share: nothing the nested
-    /// program sets or deletes reaches the caller.
-    pub local_vars: HashMap<String, Vec<u8>>,
+    /// program sets or deletes reaches the caller. Each `(name, value)`
+    /// pair has the name as the caller spelled it, which libnix's
+    /// case-sensitive `getenv()` needs.
+    pub local_vars: Vec<(Vec<u8>, Vec<u8>)>,
     /// The calling process's current directory when it is on a volume held
     /// in a disk image (issue #461), as
     /// [`crate::dispatch::SharedMounts::cwd`] carries it: the command
@@ -1450,8 +1452,14 @@ impl DosState {
     /// module docs' scope-cut note on why this is a clean failure rather
     /// than a loud one). `copy_vars` is `NP_CopyVars`: whether the
     /// request carries the caller's local variables (see
-    /// [`SystemRequest::local_vars`]).
-    fn resolve_and_run(&mut self, command_line: &str, copy_vars: bool) -> Result<i32, i32> {
+    /// [`SystemRequest::local_vars`]), spelled as in `names`
+    /// ([`DosState::local_var_names`]).
+    fn resolve_and_run(
+        &mut self,
+        command_line: &str,
+        copy_vars: bool,
+        names: &HashMap<String, Vec<u8>>,
+    ) -> Result<i32, i32> {
         let mut parts = command_line.split_whitespace();
         let program = parts.next().ok_or(ERROR_OBJECT_NOT_FOUND)?;
         let args: Vec<String> = parts.map(str::to_string).collect();
@@ -1465,9 +1473,9 @@ impl DosState {
             program: program_source,
             args,
             local_vars: if copy_vars {
-                self.local_vars.clone()
+                crate::dosvar::spelled_local_vars(&self.local_vars, names)
             } else {
-                HashMap::new()
+                Vec::new()
             },
             device_cwd,
             command_dirs: self.command_dirs.clone(),
@@ -1478,9 +1486,15 @@ impl DosState {
     /// `System()`/`SystemTagList()`: returns the invoked command's exit
     /// code, or `-1` with `IoErr()` set if it couldn't be run at all
     /// (see [`Self::resolve_and_run`]). `copy_vars` is the tag list's
-    /// `NP_CopyVars` (default TRUE).
-    pub fn system(&mut self, command_line: &str, copy_vars: bool) -> i32 {
-        match self.resolve_and_run(command_line, copy_vars) {
+    /// `NP_CopyVars` (default TRUE), `names` the caller's variable names
+    /// ([`DosState::local_var_names`]).
+    pub fn system(
+        &mut self,
+        command_line: &str,
+        copy_vars: bool,
+        names: &HashMap<String, Vec<u8>>,
+    ) -> i32 {
+        match self.resolve_and_run(command_line, copy_vars, names) {
             Ok(code) => code,
             Err(io_err) => {
                 self.set_io_err(io_err);
@@ -1496,8 +1510,8 @@ impl DosState {
     /// always gets a copy of the caller's local variables. The autodoc
     /// doesn't say so; real Kickstart 3.1 (40.63) does it
     /// (`fixtures/gen_vartest.py`, under Copperline).
-    pub fn execute(&mut self, command_line: &str) -> bool {
-        match self.resolve_and_run(command_line, true) {
+    pub fn execute(&mut self, command_line: &str, names: &HashMap<String, Vec<u8>>) -> bool {
+        match self.resolve_and_run(command_line, true, names) {
             Ok(_code) => true,
             Err(io_err) => {
                 self.set_io_err(io_err);
@@ -1599,7 +1613,12 @@ fn system_tag_list_handler<C: Cpu + 'static>(
             }
         }
     } else {
-        let code = ctx.dos.system(&command_line, copy_vars);
+        let names = if copy_vars {
+            ctx.dos.local_var_names(ctx.mem)
+        } else {
+            HashMap::new()
+        };
+        let code = ctx.dos.system(&command_line, copy_vars, &names);
         ctx.disks.notice_changes(ctx.mem, ctx.tasks);
         code
     };
@@ -1711,7 +1730,8 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     let _output_bptr = ctx.cpu.data_register(DataRegister(3)); // unused: see module docs
     let command_line = crate::guestmem::guest_name(&read_c_string(ctx.mem, cmd_ptr));
     ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
-    let ok = ctx.dos.execute(&command_line);
+    let names = ctx.dos.local_var_names(ctx.mem);
+    let ok = ctx.dos.execute(&command_line, &names);
     // A command that ejected a disk causes this runtime's change
     // interrupts as the call returns, not at its next request on the unit.
     ctx.disks.notice_changes(ctx.mem, ctx.tasks);
@@ -2529,7 +2549,7 @@ mod tests {
         let tmp = TempDir::new("system-no-runner");
         fs::write(tmp.path().join("prog"), tiny_single_hunk_file()).unwrap();
         let mut dos = DosState::new(Some(vfs_over(tmp.path())));
-        let code = dos.system("SYS:prog", true);
+        let code = dos.system("SYS:prog", true, &HashMap::new());
         assert_eq!(code, -1);
         assert_eq!(dos.io_err(), ERROR_OBJECT_NOT_FOUND);
     }
@@ -2537,7 +2557,7 @@ mod tests {
     #[test]
     fn system_unresolvable_program_returns_minus_one() {
         let mut dos = DosState::new(None);
-        let code = dos.system("SYS:nope", true);
+        let code = dos.system("SYS:nope", true, &HashMap::new());
         assert_eq!(code, -1);
         assert_eq!(dos.io_err(), ERROR_OBJECT_NOT_FOUND);
     }
@@ -2575,7 +2595,10 @@ mod tests {
     #[test]
     fn system_runs_a_program_stored_on_a_device_volume_from_its_bytes() {
         let (mut dos, seen) = device_system();
-        assert_eq!(dos.system("DH0:sub/nested.txt a b", true), 7);
+        assert_eq!(
+            dos.system("DH0:sub/nested.txt a b", true, &HashMap::new()),
+            7
+        );
         let seen = seen.borrow();
         let (program, _) = &seen[0];
         let ProgramSource::Device { name, bytes } = program else {
@@ -2596,7 +2619,7 @@ mod tests {
             .lock(&mut heap, &mut mem, "DH0:sub", crate::doslock::SHARED_LOCK)
             .unwrap();
         dos.current_dir(addr_from_bptr(sub)).unwrap();
-        assert_eq!(dos.system("nested.txt", true), 7);
+        assert_eq!(dos.system("nested.txt", true, &HashMap::new()), 7);
         let seen = seen.borrow();
         let ProgramSource::Device { name, .. } = &seen[0].0 else {
             panic!("expected a device program");
@@ -2617,8 +2640,8 @@ mod tests {
             .set_assign("C", vec!["DH0:sub".to_string()]);
         // A bare name is looked for in the current directory (on the host,
         // where there is nothing), then in C:.
-        assert_eq!(dos.system("nested.txt x", true), 7);
-        assert_eq!(dos.system("C:nested.txt", true), 7);
+        assert_eq!(dos.system("nested.txt x", true, &HashMap::new()), 7);
+        assert_eq!(dos.system("C:nested.txt", true, &HashMap::new()), 7);
         let seen = seen.borrow();
         for (program, _) in seen.iter() {
             let ProgramSource::Device { name, bytes } = program else {
@@ -2642,11 +2665,11 @@ mod tests {
             .unwrap()
             .set_assign("C", vec!["SYS:".to_string(), "DH0:sub".to_string()]);
         // On the host (the first target)...
-        assert_eq!(dos.system(&host, true), 7);
+        assert_eq!(dos.system(&host, true, &HashMap::new()), 7);
         // ...and, not being there, on the image (the second).
-        assert_eq!(dos.system("nested.txt", true), 7);
+        assert_eq!(dos.system("nested.txt", true, &HashMap::new()), 7);
         // Nowhere.
-        assert_eq!(dos.system("nowhere-at-all", true), -1);
+        assert_eq!(dos.system("nowhere-at-all", true, &HashMap::new()), -1);
         fs::remove_file(&host_path).unwrap();
         let seen = seen.borrow();
         assert_eq!(seen.len(), 2);
@@ -2668,13 +2691,13 @@ mod tests {
             .as_mut()
             .unwrap()
             .set_assign("C", vec![sys_dir, "DH0:".to_string()]);
-        let first = dos.system("readme.txt", true);
+        let first = dos.system("readme.txt", true, &HashMap::new());
         // Image first: its program is found before the host is looked at.
         dos.vfs
             .as_mut()
             .unwrap()
             .set_assign("C", vec!["DH0:sub".to_string(), "SYS:".to_string()]);
-        let second = dos.system("nested.txt", true);
+        let second = dos.system("nested.txt", true, &HashMap::new());
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!((first, second), (7, 7));
         let seen = seen.borrow();
@@ -2695,11 +2718,11 @@ mod tests {
             .unwrap()
             .set_assign("C", vec!["DH0:".to_string()]);
         dos.command_dirs = vec!["DH0:sub".to_string()];
-        assert_eq!(dos.system("nested.txt", true), 7);
+        assert_eq!(dos.system("nested.txt", true, &HashMap::new()), 7);
         // Not in the path: on to C:.
-        assert_eq!(dos.system("readme.txt", true), 7);
+        assert_eq!(dos.system("readme.txt", true, &HashMap::new()), 7);
         // Nowhere.
-        assert_eq!(dos.system("nowhere-at-all", true), -1);
+        assert_eq!(dos.system("nowhere-at-all", true, &HashMap::new()), -1);
         let seen = seen.borrow();
         let names: Vec<_> = seen.iter().map(|(p, _)| p.display()).collect();
         assert_eq!(names, ["DH0:sub/nested.txt", "DH0:readme.txt"]);
@@ -2711,7 +2734,7 @@ mod tests {
         dos.command_dirs = vec!["DH0:".to_string()];
         // `sub/nested.txt` is in `DH0:`, but `sub/...` is relative to the
         // current directory, which is not on the image.
-        assert_eq!(dos.system("sub/nested.txt", true), -1);
+        assert_eq!(dos.system("sub/nested.txt", true, &HashMap::new()), -1);
         assert!(seen.borrow().is_empty());
     }
 
@@ -2724,8 +2747,8 @@ mod tests {
         // `readme.txt`. The path lists the root first, so `readme.txt` is
         // found there, and `nested.txt` after it, in `sub`.
         dos.command_dirs = vec!["DH0:".to_string(), "DH0:sub".to_string()];
-        assert_eq!(dos.system("readme.txt", true), 7);
-        assert_eq!(dos.system("nested.txt", true), 7);
+        assert_eq!(dos.system("readme.txt", true, &HashMap::new()), 7);
+        assert_eq!(dos.system("nested.txt", true, &HashMap::new()), 7);
         // With the current directory on the volume, a name there wins over
         // the path (`sub` is current: its own `nested.txt`).
         let sub = dos
@@ -2733,7 +2756,7 @@ mod tests {
             .unwrap();
         dos.current_dir(addr_from_bptr(sub)).unwrap();
         dos.command_dirs = vec!["DH0:".to_string()];
-        assert_eq!(dos.system("nested.txt", true), 7);
+        assert_eq!(dos.system("nested.txt", true, &HashMap::new()), 7);
         let seen = seen.borrow();
         let names: Vec<_> = seen.iter().map(|(p, _)| p.display()).collect();
         assert_eq!(
@@ -2750,10 +2773,10 @@ mod tests {
         fs::write(dir.join("hostcmd"), tiny_single_hunk_file()).unwrap();
         let sys_dir = format!("SYS:{}", dir.file_name().unwrap().to_string_lossy());
         dos.command_dirs = vec![sys_dir, "DH0:".to_string()];
-        let host = dos.system("hostcmd", true);
+        let host = dos.system("hostcmd", true, &HashMap::new());
         // `both` is a directory in the first path entry: not a command, so
         // the search goes on (and finds nothing named so on the image).
-        let dir_only = dos.system("both", true);
+        let dir_only = dos.system("both", true, &HashMap::new());
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!((host, dir_only), (7, -1));
         let seen = seen.borrow();
@@ -2825,7 +2848,7 @@ mod tests {
     #[test]
     fn a_missing_program_on_a_device_volume_is_object_not_found() {
         let (mut dos, seen) = device_system();
-        assert_eq!(dos.system("DH0:nothing", true), -1);
+        assert_eq!(dos.system("DH0:nothing", true, &HashMap::new()), -1);
         assert_eq!(dos.io_err(), ERROR_OBJECT_NOT_FOUND);
         assert!(seen.borrow().is_empty());
     }
@@ -2844,7 +2867,7 @@ mod tests {
             assert_eq!(req.args, vec!["one".to_string(), "two".to_string()]);
             42
         }));
-        let code = dos.system("SYS:prog one two", true);
+        let code = dos.system("SYS:prog one two", true, &HashMap::new());
         assert_eq!(code, 42);
     }
 
@@ -2854,7 +2877,7 @@ mod tests {
         fs::write(tmp.path().join("prog"), tiny_single_hunk_file()).unwrap();
         let mut dos = DosState::new(Some(vfs_over(tmp.path())));
         dos.system_runner = Some(Box::new(|_req: &SystemRequest| 7));
-        assert!(dos.execute("SYS:prog"));
+        assert!(dos.execute("SYS:prog", &HashMap::new()));
     }
 
     #[test]
@@ -2862,12 +2885,14 @@ mod tests {
         let tmp = TempDir::new("system-copies-vars");
         fs::write(tmp.path().join("prog"), tiny_single_hunk_file()).unwrap();
         let mut dos = DosState::new(Some(vfs_over(tmp.path())));
-        dos.local_vars.insert("V".to_string(), b"x".to_vec());
+        dos.local_vars.insert("MIXED".to_string(), b"x".to_vec());
         dos.system_runner = Some(Box::new(|req: &SystemRequest| {
-            assert_eq!(req.local_vars.get("V").map(Vec::as_slice), Some(&b"x"[..]));
+            // Named as the caller spelled it.
+            assert_eq!(req.local_vars, [(b"Mixed".to_vec(), b"x".to_vec())]);
             0
         }));
-        assert_eq!(dos.system("SYS:prog", true), 0);
+        let names = HashMap::from([("MIXED".to_string(), b"Mixed".to_vec())]);
+        assert_eq!(dos.system("SYS:prog", true, &names), 0);
     }
 
     #[test]
@@ -2880,7 +2905,7 @@ mod tests {
             assert!(req.local_vars.is_empty());
             0
         }));
-        assert_eq!(dos.system("SYS:prog", false), 0);
+        assert_eq!(dos.system("SYS:prog", false, &HashMap::new()), 0);
         assert_eq!(
             dos.local_vars.get("V").map(Vec::as_slice),
             Some(&b"x"[..]),
@@ -2895,16 +2920,17 @@ mod tests {
         let mut dos = DosState::new(Some(vfs_over(tmp.path())));
         dos.local_vars.insert("V".to_string(), b"x".to_vec());
         dos.system_runner = Some(Box::new(|req: &SystemRequest| {
-            assert_eq!(req.local_vars.get("V").map(Vec::as_slice), Some(&b"x"[..]));
+            // No node to spell it from: named by its key.
+            assert_eq!(req.local_vars, [(b"V".to_vec(), b"x".to_vec())]);
             0
         }));
-        assert!(dos.execute("SYS:prog"));
+        assert!(dos.execute("SYS:prog", &HashMap::new()));
     }
 
     #[test]
     fn execute_without_runner_returns_false_with_ioerr() {
         let mut dos = DosState::new(None);
-        assert!(!dos.execute("SYS:prog"));
+        assert!(!dos.execute("SYS:prog", &HashMap::new()));
         assert_eq!(dos.io_err(), ERROR_OBJECT_NOT_FOUND);
     }
 

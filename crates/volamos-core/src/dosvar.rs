@@ -40,18 +40,22 @@
 //! [`crate::dosproc`]'s process state, a `System()`/`Execute()` nested
 //! run via [`crate::dosseg::SystemRequest::local_vars`].
 //!
-//! `FindVar` returns a guest `struct LocalVar` (`<dos/var.h>`: a 14-byte
-//! `struct Node`, `lv_Flags` at 14, `lv_Value` at 16, `lv_Len` at 20), which
-//! the host-side store has no use for, so one is built on the first
-//! `FindVar` of a variable and handed out again (same address). A later
-//! `SetVar` of the variable rewrites `lv_Value`/`lv_Len` in place, so a
-//! pointer a guest kept stays readable; only `DeleteVar` frees it. `ln_Name`
-//! is the upper-cased name, `lv_Value` a `NUL`-terminated copy of the
-//! content, `lv_Len` its length without the `NUL`, and `ln_Type` is
-//! `LV_VAR`. The nodes are **not** linked into `pr_LocalVars` (that list
-//! stays empty, as before) and only `LV_VAR` can be found: an `LV_ALIAS`
-//! lookup fails like any missing variable. Needed by clib2's `setenv()`
-//! (so `putenv()`), which looks the variable up before setting it.
+//! Each local variable also has a guest `struct LocalVar` (`<dos/var.h>`:
+//! a 14-byte `struct Node`, `lv_Flags` at 14, `lv_Value` at 16, `lv_Len` at
+//! 20) linked into its process's `pr_LocalVars`, sorted by name ignoring
+//! case as AROS's `SetVar` keeps the list: libnix's startup walks that
+//! list to build `environ`, and `FindVar` returns the node. `SetVar`,
+//! `Runtime::set_local_var` (`--var`, and the variables a `System()` run
+//! inherits) and `CreateNewProc`'s copy for `NP_CopyVars` build it; a
+//! later `SetVar` rewrites `lv_Value`/`lv_Len` in place, so a pointer a
+//! guest kept stays readable, and `DeleteVar` unlinks and frees it.
+//! `ln_Name` is the name as the program spelled it when the variable was
+//! created, `lv_Value` a `NUL`-terminated copy of the content, `lv_Len`
+//! its length without the `NUL`, and `ln_Type` is `LV_VAR`. A variable set
+//! while the heap was full has no node until `FindVar` builds it. A task
+//! that is not a process has no `pr_LocalVars`, so its nodes are not
+//! linked. Only `LV_VAR` can be found: an `LV_ALIAS` lookup fails like any
+//! missing variable.
 //!
 //! Variable names are matched case-insensitively (upper-cased before
 //! use as the [`DosState::local_vars`] key, or resolved case-
@@ -69,10 +73,14 @@ use crate::dosargs::ERROR_BAD_NUMBER;
 use crate::dosfile::{
     DosState, ERROR_NO_FREE_STORE, ERROR_OBJECT_NOT_FOUND, map_io_error, map_vfs_error,
 };
+use crate::execlist::remove_impl;
+use crate::exectask::{NT_PROCESS, PR_LOCALVARS_OFFSET};
 use crate::guestmem::{GuestHeap, read_c_string, write_c_string};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
 use crate::vfs::{ResolveMode, Vfs};
+use std::cmp::Ordering;
+use std::collections::HashMap;
 
 /// The key a local variable is stored under: names are case-insensitive.
 pub(crate) fn local_key(raw_name: &[u8]) -> String {
@@ -147,7 +155,8 @@ fn set_var_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
 
     let result = set_var(ctx.mem, ctx.dos, name_ptr, buffer_ptr, size, flags);
     if result.is_ok() && flags & GVF_GLOBAL_ONLY == 0 {
-        sync_local_var_node(ctx.heap, ctx.mem, ctx.dos, name_ptr);
+        let raw_name = read_c_string(ctx.mem, name_ptr);
+        sync_local_var_node(ctx.heap, ctx.mem, ctx.dos, ctx.current_task, &raw_name);
     }
     let value = match result {
         Ok(()) => DOSTRUE,
@@ -288,7 +297,8 @@ fn delete_var_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
 
     let result = set_var(ctx.mem, ctx.dos, name_ptr, 0, 0, flags);
     if result.is_ok() && flags & GVF_GLOBAL_ONLY == 0 {
-        sync_local_var_node(ctx.heap, ctx.mem, ctx.dos, name_ptr);
+        let raw_name = read_c_string(ctx.mem, name_ptr);
+        sync_local_var_node(ctx.heap, ctx.mem, ctx.dos, ctx.current_task, &raw_name);
     }
     let value = match result {
         Ok(()) => DOSTRUE,
@@ -301,23 +311,163 @@ fn delete_var_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
     Ok(())
 }
 
-/// Brings the `FindVar` node of a local variable (if one was handed
-/// out) in line with the variable after a `SetVar`/`DeleteVar`: a deleted
-/// variable's blocks are freed, a changed one gets its value rewritten in
-/// place (in a larger buffer if the old one is too small), so the node
-/// address a guest holds stays valid.
-fn sync_local_var_node(
+/// `task`'s `pr_LocalVars`, or `None` if `task` is not a process: a
+/// `struct Task` has no `pr_LocalVars`.
+pub(crate) fn local_var_list(mem: &dyn AddressSpace, task: u32) -> Option<u32> {
+    (mem.read_u8(task + 8) == NT_PROCESS).then_some(task + PR_LOCALVARS_OFFSET)
+}
+
+/// Compares the guest string at `addr` with `name` as `Stricmp` does,
+/// folded to lower case, without copying either.
+fn stricmp_guest(mem: &dyn AddressSpace, addr: u32, name: &[u8]) -> Ordering {
+    let mut i = 0;
+    loop {
+        let a = mem
+            .read_u8(addr.wrapping_add(i as u32))
+            .to_ascii_lowercase();
+        let b = name.get(i).map_or(0, u8::to_ascii_lowercase);
+        if a != b || a == 0 {
+            return a.cmp(&b);
+        }
+        i += 1;
+    }
+}
+
+/// Links `node` into `list` before the first node whose name sorts after
+/// `name`, ignoring case as `Stricmp` does (folded to lower case), so the
+/// list stays sorted as AROS's `SetVar` keeps `pr_LocalVars`.
+fn insert_sorted(mem: &mut dyn AddressSpace, list: u32, node: u32, name: &[u8]) {
+    let last = mem.read_u32(list + 8); // mlh_TailPred
+    let mut next = if last == list || stricmp_guest(mem, mem.read_u32(last + 10), name).is_le() {
+        // Empty, or `name` sorts last, as each name of an inherited
+        // environment does (see `spelled_local_vars`): append.
+        list + 4 // the tail sentinel
+    } else {
+        mem.read_u32(list) // mlh_Head
+    };
+    while mem.read_u32(next) != 0 {
+        if stricmp_guest(mem, mem.read_u32(next + 10), name).is_gt() {
+            break;
+        }
+        next = mem.read_u32(next);
+    }
+    // Before `next`, which may be the list's tail sentinel.
+    let pred = mem.read_u32(next + 4);
+    mem.write_u32(node, next); // ln_Succ
+    mem.write_u32(node + 4, pred); // ln_Pred
+    mem.write_u32(pred, node);
+    mem.write_u32(next + 4, node);
+}
+
+/// Builds the guest `struct LocalVar` of a local variable called `name`,
+/// spelled as the program gave it, holding `content`, and links it into
+/// `list` (a process's `pr_LocalVars`; `None` leaves it unlinked). Returns
+/// the blocks [`DosState::local_var_nodes`] keeps: the node, the name, the
+/// value and the value buffer's capacity.
+pub(crate) fn link_local_var_node(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    list: Option<u32>,
+    name: &[u8],
+    content: &[u8],
+) -> Result<[u32; 4], i32> {
+    let len = content.len() as u32;
+    let mut blocks = Vec::with_capacity(3);
+    for size in [LOCAL_VAR_SIZE, name.len() as u32 + 1, len + 1] {
+        match heap.alloc(mem, size) {
+            Ok(addr) => blocks.push(addr),
+            Err(_) => {
+                for addr in blocks {
+                    let _ = heap.free(addr);
+                }
+                return Err(ERROR_NO_FREE_STORE);
+            }
+        }
+    }
+    let (node, name_addr, value) = (blocks[0], blocks[1], blocks[2]);
+    write_c_string(mem, name_addr, name);
+    for (i, &b) in content.iter().enumerate() {
+        mem.write_u8(value + i as u32, b);
+    }
+    mem.write_u8(value + len, 0);
+    for off in 0..LOCAL_VAR_SIZE {
+        mem.write_u8(node + off, 0); // ln_Type LV_VAR, lv_Flags 0
+    }
+    mem.write_u32(node + 10, name_addr); // ln_Name
+    mem.write_u32(node + 16, value); // lv_Value
+    mem.write_u32(node + 20, len); // lv_Len
+    if let Some(list) = list {
+        insert_sorted(mem, list, node, name);
+    }
+    Ok([node, name_addr, value, len + 1])
+}
+
+impl DosState {
+    /// Each local variable's name as the program spelled it, read from its
+    /// node, keyed like [`DosState::local_vars`]. A variable without a node
+    /// is missing.
+    pub(crate) fn local_var_names(&self, mem: &dyn AddressSpace) -> HashMap<String, Vec<u8>> {
+        self.local_var_nodes
+            .iter()
+            .map(|(key, blocks)| (key.clone(), read_c_string(mem, blocks[1])))
+            .collect()
+    }
+}
+
+/// `vars` as `(name, value)` pairs in `pr_LocalVars` order, each named as
+/// in `names`, or by its key when `names` has none.
+pub(crate) fn spelled_local_vars(
+    vars: &HashMap<String, Vec<u8>>,
+    names: &HashMap<String, Vec<u8>>,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut keys: Vec<&String> = vars.keys().collect();
+    // In pr_LocalVars order, so each name links in at the end of the list.
+    keys.sort_by(|a, b| {
+        a.bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    });
+    keys.into_iter()
+        .map(|key| {
+            let name = names
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| key.as_bytes().to_vec());
+            (name, vars[key].clone())
+        })
+        .collect()
+}
+
+/// Updates the node of local variable `raw_name` in `process`'s
+/// `pr_LocalVars` after a `SetVar` or `DeleteVar`: creates it for a new
+/// variable, unlinks and frees it for a deleted one, and rewrites the
+/// value in place for a changed one (in a larger buffer if the old one is
+/// too small), so the node address a guest holds stays valid. If the heap
+/// is full, the variable has no node until `FindVar` builds it.
+pub(crate) fn sync_local_var_node(
     heap: &mut GuestHeap,
     mem: &mut dyn AddressSpace,
     dos: &mut DosState,
-    name_ptr: u32,
+    process: u32,
+    raw_name: &[u8],
 ) {
-    let key = local_key(&read_c_string(mem, name_ptr));
+    let key = local_key(raw_name);
+    let content = dos.local_vars.get(&key).cloned();
     let Some([node, name, value, cap]) = dos.local_var_nodes.get(&key).copied() else {
+        if let Some(content) = content {
+            let list = local_var_list(mem, process);
+            if let Ok(blocks) = link_local_var_node(heap, mem, list, raw_name, &content) {
+                dos.local_var_nodes.insert(key, blocks);
+            }
+        }
         return;
     };
-    let Some(content) = dos.local_vars.get(&key).cloned() else {
+    let Some(content) = content else {
         dos.local_var_nodes.remove(&key);
+        // A plain task's node was never linked.
+        if mem.read_u32(node) != 0 {
+            remove_impl(mem, node);
+        }
         for addr in [node, name, value] {
             let _ = heap.free(addr);
         }
@@ -351,7 +501,8 @@ fn find_var_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let var_type = ctx.cpu.data_register(DataRegister(2)) & 0xFF;
 
-    let node = match find_var(ctx.heap, ctx.mem, ctx.dos, name_ptr, var_type) {
+    let process = ctx.current_task;
+    let node = match find_var(ctx.heap, ctx.mem, ctx.dos, process, name_ptr, var_type) {
         Ok(node) => node,
         Err(code) => {
             ctx.dos.set_io_err(code);
@@ -362,53 +513,32 @@ fn find_var_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
     Ok(())
 }
 
-/// The guest `struct LocalVar` for a local `LV_VAR` variable, built on
-/// first use.
+/// The guest `struct LocalVar` of a local `LV_VAR` variable of `process`:
+/// the one in its `pr_LocalVars`, or, if the heap was full when the
+/// variable was set, one built now.
 fn find_var(
     heap: &mut GuestHeap,
     mem: &mut dyn AddressSpace,
     dos: &mut DosState,
+    process: u32,
     name_ptr: u32,
     var_type: u32,
 ) -> Result<u32, i32> {
     if var_type != LV_VAR {
         return Err(ERROR_OBJECT_NOT_FOUND);
     }
-    let key = local_key(&read_c_string(mem, name_ptr));
+    let raw_name = read_c_string(mem, name_ptr);
+    let key = local_key(&raw_name);
     if let Some(&[node, ..]) = dos.local_var_nodes.get(&key) {
         return Ok(node);
     }
     let Some(content) = dos.local_vars.get(&key).cloned() else {
         return Err(ERROR_OBJECT_NOT_FOUND);
     };
-    let len = content.len() as u32;
-    let mut blocks = Vec::with_capacity(3);
-    for size in [LOCAL_VAR_SIZE, key.len() as u32 + 1, len + 1] {
-        match heap.alloc(mem, size) {
-            Ok(addr) => blocks.push(addr),
-            Err(_) => {
-                for addr in blocks {
-                    let _ = heap.free(addr);
-                }
-                return Err(ERROR_NO_FREE_STORE);
-            }
-        }
-    }
-    let (node, name, value) = (blocks[0], blocks[1], blocks[2]);
-    write_c_string(mem, name, key.as_bytes());
-    for (i, &b) in content.iter().enumerate() {
-        mem.write_u8(value + i as u32, b);
-    }
-    mem.write_u8(value + len, 0);
-    for off in 0..LOCAL_VAR_SIZE {
-        mem.write_u8(node + off, 0);
-    }
-    mem.write_u32(node + 10, name); // ln_Name
-    mem.write_u32(node + 16, value); // lv_Value
-    mem.write_u32(node + 20, len); // lv_Len
-    dos.local_var_nodes
-        .insert(key, [node, name, value, len + 1]);
-    Ok(node)
+    let list = local_var_list(mem, process);
+    let blocks = link_local_var_node(heap, mem, list, &raw_name, &content)?;
+    dos.local_var_nodes.insert(key, blocks);
+    Ok(blocks[0])
 }
 
 /// Registers `SetVar`/`GetVar`/`DeleteVar` onto [`DOS_LIBRARY_BASE`],
@@ -757,16 +887,18 @@ mod tests {
 
     // FindVar (issue #299)
 
+    /// The process whose `pr_LocalVars` the tests use.
+    const PROC: u32 = 0x400;
+
     fn heap_and_mem() -> (GuestHeap, FlatMemory, DosState) {
-        (
-            GuestHeap::new(0x1000, 0x1_0000),
-            FlatMemory::new(0x2_0000),
-            DosState::new(None),
-        )
+        let mut mem = FlatMemory::new(0x2_0000);
+        mem.write_u8(PROC + 8, NT_PROCESS); // ln_Type
+        crate::execlist::init_list_header(&mut mem, PROC + PR_LOCALVARS_OFFSET);
+        (GuestHeap::new(0x1000, 0x1_0000), mem, DosState::new(None))
     }
 
-    /// `SetVar` of a local variable as the handler does it, so the
-    /// `FindVar` node stays in step.
+    /// `SetVar` of a local variable as the handler does it, so the node
+    /// in `pr_LocalVars` stays in step.
     fn set_local(
         heap: &mut GuestHeap,
         mem: &mut FlatMemory,
@@ -775,7 +907,112 @@ mod tests {
         buffer_ptr: u32,
     ) {
         set_var(mem, dos, name_ptr, buffer_ptr, -1, 0).unwrap();
-        sync_local_var_node(heap, mem, dos, name_ptr);
+        let name = read_c_string(mem, name_ptr);
+        sync_local_var_node(heap, mem, dos, PROC, &name);
+    }
+
+    /// The names in `PROC`'s `pr_LocalVars`, in list order.
+    fn local_var_names(mem: &FlatMemory) -> Vec<Vec<u8>> {
+        let mut names = Vec::new();
+        let mut node = mem.read_u32(PROC + PR_LOCALVARS_OFFSET);
+        while mem.read_u32(node) != 0 {
+            names.push(read_c_string(mem, mem.read_u32(node + 10)));
+            node = mem.read_u32(node);
+        }
+        names
+    }
+
+    #[test]
+    fn runtime_set_local_var_links_a_node_into_the_initial_process() {
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, TRAP_TABLE_END, &[RTS]);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry: TRAP_TABLE_END,
+                load_end: TRAP_TABLE_END + 2,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.set_local_var(b"Mixed", b"x");
+
+        let mem = rt.memory();
+        let task = mem.read_u32(crate::dispatch::EXEC_LIBRARY_BASE + 276); // ThisTask
+        let node = mem.read_u32(task + PR_LOCALVARS_OFFSET); // mlh_Head
+        assert_eq!(read_c_string(mem, mem.read_u32(node + 10)), b"Mixed");
+        assert_eq!(read_c_string(mem, mem.read_u32(node + 16)), b"x");
+        assert_eq!(
+            mem.read_u32(node),
+            task + PR_LOCALVARS_OFFSET + 4,
+            "the only node"
+        );
+    }
+
+    #[test]
+    fn set_var_links_its_node_into_pr_local_vars_by_name() {
+        let (mut heap, mut mem, mut dos) = heap_and_mem();
+        write_c_string(&mut mem, 0x200, b"value");
+        let vars = [
+            (0x100, &b"b"[..]),
+            (0x110, b"A"),
+            (0x120, b"c"),
+            (0x130, b"_x"),
+        ];
+        for (addr, name) in vars {
+            write_c_string(&mut mem, addr, name);
+            set_local(&mut heap, &mut mem, &mut dos, addr, 0x200);
+        }
+        // Sorted ignoring case as Stricmp does, folded to lower case, so
+        // '_' comes before the letters; named as the program spelled them.
+        assert_eq!(local_var_names(&mem), [&b"_x"[..], b"A", b"b", b"c"]);
+
+        set_var(&mem, &mut dos, 0x100, 0, 0, 0).unwrap();
+        sync_local_var_node(&mut heap, &mut mem, &mut dos, PROC, b"b");
+        assert_eq!(local_var_names(&mem), [&b"_x"[..], b"A", b"c"]);
+    }
+
+    #[test]
+    fn spelled_local_vars_come_in_pr_local_vars_order() {
+        let vars = HashMap::from([
+            ("B".to_string(), b"2".to_vec()),
+            ("_X".to_string(), b"3".to_vec()),
+            ("A".to_string(), b"1".to_vec()),
+        ]);
+        let names = HashMap::from([("B".to_string(), b"b".to_vec())]);
+        // '_' sorts before the letters once folded to lower case.
+        assert_eq!(
+            spelled_local_vars(&vars, &names),
+            [
+                (b"_X".to_vec(), b"3".to_vec()),
+                (b"A".to_vec(), b"1".to_vec()),
+                (b"b".to_vec(), b"2".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plain_tasks_variables_get_nodes_that_are_not_linked() {
+        // A struct Task has no pr_LocalVars: nothing may be read or written
+        // at that offset.
+        const TASK: u32 = 0x600;
+        let (mut heap, mut mem, mut dos) = heap_and_mem();
+        mem.write_u8(TASK + 8, 1); // ln_Type NT_TASK
+        mem.write_u32(TASK + PR_LOCALVARS_OFFSET, 0xDEAD_BEEF);
+        write_c_string(&mut mem, 0x100, b"V");
+        write_c_string(&mut mem, 0x200, b"one");
+        let baseline = heap.live_alloc_count();
+
+        set_var(&mem, &mut dos, 0x100, 0x200, -1, 0).unwrap();
+        sync_local_var_node(&mut heap, &mut mem, &mut dos, TASK, b"V");
+        let lv = find_var(&mut heap, &mut mem, &mut dos, TASK, 0x100, LV_VAR).unwrap();
+        assert_eq!(read_c_string(&mem, mem.read_u32(lv + 16)), b"one");
+
+        set_var(&mem, &mut dos, 0x100, 0, 0, 0).unwrap();
+        sync_local_var_node(&mut heap, &mut mem, &mut dos, TASK, b"V");
+        assert_eq!(heap.live_alloc_count(), baseline);
+        assert_eq!(mem.read_u32(TASK + PR_LOCALVARS_OFFSET), 0xDEAD_BEEF);
     }
 
     #[test]
@@ -785,16 +1022,16 @@ mod tests {
         write_c_string(&mut mem, 0x200, b"value");
         set_var(&mem, &mut dos, 0x100, 0x200, -1, GVF_LOCAL_ONLY).unwrap();
 
-        let lv = find_var(&mut heap, &mut mem, &mut dos, 0x100, LV_VAR).unwrap();
+        let lv = find_var(&mut heap, &mut mem, &mut dos, PROC, 0x100, LV_VAR).unwrap();
         assert_eq!(mem.read_u8(lv + 8), 0, "ln_Type is LV_VAR");
-        assert_eq!(read_c_string(&mem, mem.read_u32(lv + 10)), b"FINDVAR-TEST");
+        assert_eq!(read_c_string(&mem, mem.read_u32(lv + 10)), b"findvar-test");
         assert_eq!(read_c_string(&mem, mem.read_u32(lv + 16)), b"value");
         assert_eq!(mem.read_u32(lv + 20), 5, "lv_Len");
 
         // Same variable, any case: the same node.
         write_c_string(&mut mem, 0x110, b"FINDVAR-test");
         assert_eq!(
-            find_var(&mut heap, &mut mem, &mut dos, 0x110, LV_VAR),
+            find_var(&mut heap, &mut mem, &mut dos, PROC, 0x110, LV_VAR),
             Ok(lv)
         );
     }
@@ -804,17 +1041,17 @@ mod tests {
         let (mut heap, mut mem, mut dos) = heap_and_mem();
         write_c_string(&mut mem, 0x100, b"nope");
         assert_eq!(
-            find_var(&mut heap, &mut mem, &mut dos, 0x100, LV_VAR),
+            find_var(&mut heap, &mut mem, &mut dos, PROC, 0x100, LV_VAR),
             Err(ERROR_OBJECT_NOT_FOUND)
         );
 
         write_c_string(&mut mem, 0x200, b"x");
         set_var(&mem, &mut dos, 0x100, 0x200, -1, 0).unwrap();
         assert_eq!(
-            find_var(&mut heap, &mut mem, &mut dos, 0x100, LV_ALIAS),
+            find_var(&mut heap, &mut mem, &mut dos, PROC, 0x100, LV_ALIAS),
             Err(ERROR_OBJECT_NOT_FOUND)
         );
-        assert!(find_var(&mut heap, &mut mem, &mut dos, 0x100, LV_VAR).is_ok());
+        assert!(find_var(&mut heap, &mut mem, &mut dos, PROC, 0x100, LV_VAR).is_ok());
     }
 
     #[test]
@@ -823,7 +1060,7 @@ mod tests {
         write_c_string(&mut mem, 0x100, b"V");
         write_c_string(&mut mem, 0x200, b"one");
         set_local(&mut heap, &mut mem, &mut dos, 0x100, 0x200);
-        let lv = find_var(&mut heap, &mut mem, &mut dos, 0x100, LV_VAR).unwrap();
+        let lv = find_var(&mut heap, &mut mem, &mut dos, PROC, 0x100, LV_VAR).unwrap();
 
         // Shorter, then much longer: the node address a guest holds stays
         // valid and reads the new value either way.
@@ -831,7 +1068,7 @@ mod tests {
             write_c_string(&mut mem, 0x200, new);
             set_local(&mut heap, &mut mem, &mut dos, 0x100, 0x200);
             assert_eq!(
-                find_var(&mut heap, &mut mem, &mut dos, 0x100, LV_VAR),
+                find_var(&mut heap, &mut mem, &mut dos, PROC, 0x100, LV_VAR),
                 Ok(lv)
             );
             assert_eq!(read_c_string(&mem, mem.read_u32(lv + 16)), new);
@@ -846,14 +1083,14 @@ mod tests {
         write_c_string(&mut mem, 0x200, b"one");
         let baseline = heap.live_alloc_count();
         set_var(&mem, &mut dos, 0x100, 0x200, -1, 0).unwrap();
-        find_var(&mut heap, &mut mem, &mut dos, 0x100, LV_VAR).unwrap();
+        find_var(&mut heap, &mut mem, &mut dos, PROC, 0x100, LV_VAR).unwrap();
         assert_eq!(heap.live_alloc_count(), baseline + 3);
 
         set_var(&mem, &mut dos, 0x100, 0, 0, 0).unwrap();
-        sync_local_var_node(&mut heap, &mut mem, &mut dos, 0x100);
+        sync_local_var_node(&mut heap, &mut mem, &mut dos, PROC, b"V");
         assert_eq!(heap.live_alloc_count(), baseline);
         assert_eq!(
-            find_var(&mut heap, &mut mem, &mut dos, 0x100, LV_VAR),
+            find_var(&mut heap, &mut mem, &mut dos, PROC, 0x100, LV_VAR),
             Err(ERROR_OBJECT_NOT_FOUND)
         );
     }
@@ -867,7 +1104,7 @@ mod tests {
         set_var(&mem, &mut dos, 0x100, 0x200, -1, 0).unwrap();
         let baseline = heap.live_alloc_count();
         assert_eq!(
-            find_var(&mut heap, &mut mem, &mut dos, 0x100, LV_VAR),
+            find_var(&mut heap, &mut mem, &mut dos, PROC, 0x100, LV_VAR),
             Err(ERROR_NO_FREE_STORE)
         );
         assert_eq!(heap.live_alloc_count(), baseline, "partial blocks go back");

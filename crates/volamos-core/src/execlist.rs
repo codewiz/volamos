@@ -335,7 +335,7 @@ pub(crate) fn add_tail_impl<M: AddressSpace + ?Sized>(mem: &mut M, list: u32, no
 /// `Remove` (LVO -252): unlinks `node` from whichever list it's currently
 /// on (determined purely from its own `ln_Succ`/`ln_Pred`, per real
 /// `Remove`'s contract -- it doesn't take a list argument at all).
-pub(crate) fn remove_impl<M: AddressSpace>(mem: &mut M, node: u32) {
+pub(crate) fn remove_impl<M: AddressSpace + ?Sized>(mem: &mut M, node: u32) {
     let pred = mem.read_u32(node + LN_PRED);
     let succ = mem.read_u32(node + LN_SUCC);
     mem.write_u32(pred + LN_SUCC, succ);
