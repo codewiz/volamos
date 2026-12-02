@@ -4898,10 +4898,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         if let Some((vol, handle)) = mounts.cwd {
             self.dos.dev_adopt_cwd(vol, handle);
         }
-        // After the volumes: a directory on one can be locked.
-        for dir in self.set_command_dirs(&mounts.command_dirs) {
-            eprintln!("volamos: warning: command path: can't lock {dir}");
-        }
+        // After the volumes: a directory on one can be locked. A directory
+        // that can't be is not reported again: the program that started this
+        // one already reported it, or it is one only this run's caller had.
+        let _ = self.set_command_dirs(&mounts.command_dirs);
         Ok(())
     }
 

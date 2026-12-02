@@ -3297,6 +3297,12 @@ fn build_nested_runtime(
     Some(runtime)
 }
 
+/// How many commands deep `System()`/`Execute()` goes: a command started by
+/// the program is level 1, one it starts is level 2, and so on. Past this a
+/// `System()` fails with `-1`, so a program that runs itself can't use up the
+/// host's stack.
+const MAX_NESTED_COMMANDS: u32 = 8;
+
 #[allow(clippy::too_many_arguments)] // internal helper; one param per thing a nested run inherits from its parent
 fn run_nested_program(
     program: &volamos_core::dosseg::ProgramSource,
@@ -3319,7 +3325,19 @@ fn run_nested_program(
     cpu_library: Option<String>,
     run_limits: volamos_core::cpu::RunLimits,
     mounts: &volamos_core::dispatch::SharedMounts,
+    depth: u32,
 ) -> i32 {
+    // What a command this one starts is built from: the same as this run's
+    // own, so the copies are taken before they are handed to its builder.
+    let for_children = (depth < MAX_NESTED_COMMANDS).then(|| {
+        (
+            vfs_config.clone(),
+            layout.clone(),
+            sanitize.clone(),
+            cpu_library.clone(),
+            run_limits.clone(),
+        )
+    });
     let Some(mut runtime) = build_nested_runtime(
         program,
         args,
@@ -3351,6 +3369,41 @@ fn run_nested_program(
     // variables (NP_CopyVars, see SystemRequest::local_vars).
     for (name, value) in local_vars {
         runtime.set_local_var(name.as_bytes(), value);
+    }
+    // A command can start commands of its own (`sc` runs `slink`), as the
+    // program that started it does. Bounded, so a program that runs itself
+    // ends in a failed System() rather than in the host's stack.
+    if let Some((vfs_config, layout, sanitize, cpu_library, run_limits)) = for_children {
+        let own_mounts = runtime.shared_mounts();
+        runtime.set_system_runner(move |req| {
+            run_nested_program(
+                &req.program,
+                &req.args,
+                &req.local_vars,
+                vfs_config.clone(),
+                stack_size,
+                layout.clone(),
+                cpu_type,
+                fpu,
+                jit,
+                sanitize.clone(),
+                clock_mhz,
+                cache,
+                mem_wait,
+                fpsp_emulate,
+                stack_report,
+                net,
+                libs_dir_override,
+                cpu_library.clone(),
+                run_limits.clone(),
+                &volamos_core::dispatch::SharedMounts {
+                    cwd: req.device_cwd,
+                    command_dirs: req.command_dirs.clone(),
+                    ..own_mounts.clone()
+                },
+                depth + 1,
+            )
+        });
     }
 
     let stdout = io::stdout();
@@ -3712,6 +3765,7 @@ fn run(opts: &Options) -> Result<i32, String> {
                 command_dirs: req.command_dirs.clone(),
                 ..nested_mounts.clone()
             },
+            1,
         )
     });
 

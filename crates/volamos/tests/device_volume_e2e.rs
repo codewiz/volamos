@@ -470,3 +470,79 @@ fn a_path_directory_that_cannot_be_locked_is_a_warning_not_an_error() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// `systest` with its command `TEST:echoargs sys arg` changed to `command`
+/// (shorter than 21 bytes; padded with NULs).
+fn systest_running(dir: &TempDir, name: &str, command: &str) -> PathBuf {
+    let mut bytes = fs::read(SYSTEST).unwrap();
+    let old = b"TEST:echoargs sys arg";
+    let at = bytes
+        .windows(old.len())
+        .position(|w| w == old)
+        .expect("systest holds its command line");
+    assert!(command.len() < old.len());
+    bytes[at..at + command.len()].copy_from_slice(command.as_bytes());
+    bytes[at + command.len()..at + old.len()].fill(0);
+    let path = dir.path().join(name);
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// A floppy image holding `files` (name, contents) in its root.
+fn make_adf_with(dir: &TempDir, name: &str, files: &[(&str, Vec<u8>)]) -> PathBuf {
+    let opts = FormatOptions::new(Variant::Ffs, BLOCKS, b"Vol");
+    let mut pop = Populator::new(Mem(vec![0; BLOCKS as usize * 512]), &opts).unwrap();
+    let root = pop.root_lba();
+    for (file, contents) in files {
+        pop.create_file(root, file.as_bytes(), &Metadata::new(), contents)
+            .unwrap();
+    }
+    let path = dir.path().join(name);
+    fs::write(&path, pop.finish().unwrap().0).unwrap();
+    path
+}
+
+#[test]
+fn a_command_started_by_system_can_start_commands_of_its_own() {
+    // The program runs TEST:inner, which is `systest` itself and runs
+    // TEST:echoargs: two levels, as `smake` runs `sc`, which runs `slink`.
+    let dir = TempDir::new("nested-system");
+    let image = make_adf_with(
+        &dir,
+        "progs.adf",
+        &[
+            ("inner", fs::read(SYSTEST).unwrap()),
+            ("echoargs", fs::read(ECHOARGS).unwrap()),
+        ],
+    );
+    let program = systest_running(&dir, "outer", "TEST:inner sys arg");
+    let output = run(
+        &dir,
+        program.to_str().unwrap(),
+        &format!("{},mount=TEST", image.display()),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // echoargs printed its arguments (so the inner System() ran it), and the
+    // inner systest then reported it was done.
+    assert!(stdout.contains("sys arg \n"), "{stdout:?}\n{output:?}");
+    assert!(stdout.contains("after system\n"), "{stdout:?}");
+}
+
+#[test]
+fn a_program_that_runs_itself_ends_in_a_failed_system_not_a_crash() {
+    let dir = TempDir::new("nested-recursion");
+    let program = systest_running(&dir, "again", "TEST:again");
+    let image = make_adf_with(&dir, "loop.adf", &[("again", fs::read(&program).unwrap())]);
+    let output = run(
+        &dir,
+        program.to_str().unwrap(),
+        &format!("{},mount=TEST", image.display()),
+    );
+    // Every level's System() returned non-zero, so each systest exited 99.
+    assert_eq!(output.status.code(), Some(99), "{output:?}");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("panicked"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

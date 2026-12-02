@@ -1275,10 +1275,14 @@ impl DosState {
                 }
             }
         }
-        // An entry that can't be read is skipped, as a shell does.
-        for dir in self.command_dirs.clone() {
-            if let Ok(Some(source)) = self.find_in_dir(&dir, program) {
-                return Ok(source);
+        // An entry that can't be read is skipped, as a shell does. A name
+        // with a `/` in it is a path from the current directory, not a
+        // command to look for in the directories.
+        if !program.contains('/') {
+            for dir in self.command_dirs.clone() {
+                if let Ok(Some(source)) = self.find_in_dir(&dir, program) {
+                    return Ok(source);
+                }
             }
         }
         // C: -- a multi-assign with a directory on a volume held in a disk
@@ -2699,6 +2703,16 @@ mod tests {
         let seen = seen.borrow();
         let names: Vec<_> = seen.iter().map(|(p, _)| p.display()).collect();
         assert_eq!(names, ["DH0:sub/nested.txt", "DH0:readme.txt"]);
+    }
+
+    #[test]
+    fn a_name_with_a_slash_is_not_looked_for_in_the_command_path() {
+        let (mut dos, seen) = device_system();
+        dos.command_dirs = vec!["DH0:".to_string()];
+        // `sub/nested.txt` is in `DH0:`, but `sub/...` is relative to the
+        // current directory, which is not on the image.
+        assert_eq!(dos.system("sub/nested.txt", true), -1);
+        assert!(seen.borrow().is_empty());
     }
 
     #[test]

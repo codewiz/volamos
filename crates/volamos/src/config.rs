@@ -805,6 +805,7 @@ mod tests {
     fn every_key_parses() {
         let source = "VOLUME=SYS:/host/sys\n\
                        ASSIGN=LIBS:SYS:libsA+SYS:libsB\n\
+                       PATH=SYS:Tools\n\
                        CWD=SYS:\n\
                        AUTO_ASSIGN=/host/auto\n\
                        STACK=256K\n\
@@ -825,6 +826,7 @@ mod tests {
                 vec!["SYS:libsA".to_string(), "SYS:libsB".to_string()]
             )]
         );
+        assert_eq!(overrides.path, ["SYS:Tools"]);
         assert_eq!(overrides.cwd, Some("SYS:".to_string()));
         assert_eq!(
             overrides.auto_assign_root,
