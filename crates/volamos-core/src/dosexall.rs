@@ -145,6 +145,82 @@ pub(crate) const EXALLCONTROL_SIZE: u32 = 16;
 const DOSTRUE: u32 = 0xFFFF_FFFF;
 const DOSFALSE: u32 = 0;
 
+/// What `ExAll` reports of one entry.
+struct EntryInfo {
+    is_dir: bool,
+    size: u32,
+    protection: u32,
+    date: (u32, u32, u32),
+    comment: Vec<u8>,
+}
+
+/// The entries of the directory being scanned, in the order `eac_LastKey`
+/// indexes them.
+enum Listing {
+    /// A host directory: sorted names, each entry's data read from the
+    /// host (and its `.uaem` sidecar) when it is reached.
+    Host {
+        dir: std::path::PathBuf,
+        names: Vec<String>,
+    },
+    /// A directory on a volume held in a disk image, with every entry's
+    /// data from the filesystem.
+    Device(Vec<crate::dosdev::DevEntry>),
+}
+
+impl Listing {
+    fn len(&self) -> usize {
+        match self {
+            Listing::Host { names, .. } => names.len(),
+            Listing::Device(entries) => entries.len(),
+        }
+    }
+
+    /// The entry's name as the guest is given it.
+    fn name_bytes(&self, index: usize) -> Vec<u8> {
+        match self {
+            Listing::Host { names, .. } => names[index].as_bytes().to_vec(),
+            Listing::Device(entries) => crate::dosdev::latin1_bytes(&entries[index].name),
+        }
+    }
+
+    fn info(&self, index: usize) -> Result<EntryInfo, i32> {
+        match self {
+            Listing::Host { dir, names } => {
+                let entry_path = dir.join(&names[index]);
+                let meta = std::fs::metadata(&entry_path).map_err(|e| map_io_error(&e))?;
+                // ED_DATE comes from this, so the host mtime has to be the
+                // fallback or an ExAll scan reports 01-Jan-78 for every
+                // entry while ExNext on the same directory shows real dates
+                // (issue #287; the inconsistency was found in review).
+                let sidecar = dosmeta::read_or_host_date(&entry_path);
+                let is_dir = meta.is_dir();
+                Ok(EntryInfo {
+                    is_dir,
+                    size: if is_dir { 0 } else { meta.len() as u32 },
+                    protection: sidecar.prot,
+                    date: (
+                        sidecar.date.0 as u32,
+                        sidecar.date.1 as u32,
+                        sidecar.date.2 as u32,
+                    ),
+                    comment: sidecar.comment.unwrap_or_default(),
+                })
+            }
+            Listing::Device(entries) => {
+                let e = &entries[index];
+                Ok(EntryInfo {
+                    is_dir: e.is_dir,
+                    size: if e.is_dir { 0 } else { e.size },
+                    protection: e.protection,
+                    date: e.date,
+                    comment: e.comment.clone(),
+                })
+            }
+        }
+    }
+}
+
 impl DosState {
     /// `ExAll(lock, buffer, size, type, control)`: fills `buffer` with
     /// a chain of `ExAllData` entries starting at the listing index in
@@ -172,9 +248,20 @@ impl DosState {
         }
         let entry = self.locks.get(&lock_addr).ok_or(ERROR_INVALID_LOCK)?;
         let host_path = entry.host_path.clone();
-        if !host_path.is_dir() {
-            return Err(ERROR_OBJECT_WRONG_TYPE);
-        }
+        // A directory on a volume held in a disk image (issue #461) is
+        // listed by its filesystem; everything else is a host directory.
+        let listing = match self.dev_list_dir(lock_addr) {
+            Some(listed) => Listing::Device(listed?),
+            None => {
+                if !host_path.is_dir() {
+                    return Err(ERROR_OBJECT_WRONG_TYPE);
+                }
+                Listing::Host {
+                    names: sorted_dir_entries(&host_path)?,
+                    dir: host_path,
+                }
+            }
+        };
 
         let match_ptr = mem.read_u32(control.wrapping_add(EAC_MATCHSTRING_OFFSET));
         let pattern = if match_ptr != 0 {
@@ -187,7 +274,6 @@ impl DosState {
             None
         };
 
-        let names = sorted_dir_entries(&host_path)?;
         let fixed_size = ED_DATA_SIZES[data_type as usize];
 
         let mut index = mem.read_u32(control.wrapping_add(EAC_LASTKEY_OFFSET)) as usize;
@@ -198,11 +284,12 @@ impl DosState {
         let mut prev_entry: Option<u32> = None;
         let mut more = false;
 
-        while let Some(name) = names.get(index) {
+        while index < listing.len() {
+            let name = listing.name_bytes(index);
             if let Some(node) = &pattern {
                 let matched = node
                     .as_ref()
-                    .is_some_and(|n| dospattern::full_match(n, name.as_bytes(), true));
+                    .is_some_and(|n| dospattern::full_match(n, &name, true));
                 if !matched {
                     // Consumed (the resume cookie moves past it), just
                     // not stored.
@@ -210,14 +297,8 @@ impl DosState {
                     continue;
                 }
             }
-            let entry_path = host_path.join(name);
-            let meta = std::fs::metadata(&entry_path).map_err(|e| map_io_error(&e))?;
-            // ED_DATE below comes from this, so the host mtime has to be
-            // the fallback or an ExAll scan reports 01-Jan-78 for every
-            // entry while ExNext on the same directory shows real dates
-            // (issue #287; the inconsistency was found in review).
-            let sidecar = dosmeta::read_or_host_date(&entry_path);
-            let comment = sidecar.comment.as_deref().unwrap_or(b"");
+            let info = listing.info(index)?;
+            let comment = &info.comment[..];
 
             let mut need = fixed_size + name.len() as u32 + 1;
             if data_type >= ED_COMMENT {
@@ -237,12 +318,12 @@ impl DosState {
             }
 
             let ead = pos as u32;
-            let is_dir = meta.is_dir();
-            let size_val = if is_dir { 0 } else { meta.len() as u32 };
+            let is_dir = info.is_dir;
+            let size_val = info.size;
             let mut str_addr = ead + fixed_size;
             mem.write_u32(ead + ED_NEXT_OFFSET, 0);
             mem.write_u32(ead + ED_NAME_OFFSET, str_addr);
-            write_c_string(mem, str_addr, name.as_bytes());
+            write_c_string(mem, str_addr, &name);
             str_addr += name.len() as u32 + 1;
             if data_type >= ED_TYPE {
                 let entry_type = if is_dir {
@@ -256,12 +337,12 @@ impl DosState {
                 mem.write_u32(ead + ED_SIZE_OFFSET, size_val);
             }
             if data_type >= ED_PROTECTION {
-                mem.write_u32(ead + ED_PROT_OFFSET, sidecar.prot);
+                mem.write_u32(ead + ED_PROT_OFFSET, info.protection);
             }
             if data_type >= ED_DATE {
-                mem.write_u32(ead + ED_DAYS_OFFSET, sidecar.date.0 as u32);
-                mem.write_u32(ead + ED_MINS_OFFSET, sidecar.date.1 as u32);
-                mem.write_u32(ead + ED_TICKS_OFFSET, sidecar.date.2 as u32);
+                mem.write_u32(ead + ED_DAYS_OFFSET, info.date.0);
+                mem.write_u32(ead + ED_MINS_OFFSET, info.date.1);
+                mem.write_u32(ead + ED_TICKS_OFFSET, info.date.2);
             }
             if data_type >= ED_COMMENT {
                 mem.write_u32(ead + ED_COMMENT_OFFSET, str_addr);
@@ -493,6 +574,109 @@ mod tests {
             ),
             expected,
             "ExAll must agree with Examine/ExNext about a file's date"
+        );
+    }
+
+    // --- volumes held in disk images (issue #461) ---
+
+    fn setup_device() -> (DosState, GuestHeap, FlatMemory, u32) {
+        let tmp = std::env::temp_dir();
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = FlatMemory::new(0x8000);
+        let mut dos = DosState::new(Some(vfs_over(&tmp)));
+        let disk = crate::diskimage::MemBlockDevice::from_bytes(
+            crate::ffsvol::tests::build_test_volume(),
+            false,
+        );
+        let vol = crate::ffsvol::FfsVolume::open(
+            std::rc::Rc::new(std::cell::RefCell::new(disk)),
+            false,
+            None,
+        )
+        .unwrap();
+        dos.mount_device_volume("DH0", std::rc::Rc::new(std::cell::RefCell::new(vol)))
+            .unwrap();
+        let bptr = dos
+            .lock(&mut heap, &mut mem, "DH0:", SHARED_LOCK)
+            .expect("lock should succeed");
+        (dos, heap, mem, addr_from_bptr(bptr))
+    }
+
+    #[test]
+    fn a_device_directory_is_listed_with_its_sizes_protection_and_comments() {
+        let (mut dos, _heap, mut mem, lock) = setup_device();
+        let more = dos
+            .ex_all(&mut mem, lock, BUFFER_ADDR, 0x800, ED_COMMENT, CONTROL_ADDR)
+            .expect("ex_all should succeed");
+        assert!(!more);
+        assert_eq!(mem.read_u32(CONTROL_ADDR + EAC_ENTRIES_OFFSET), 5);
+        let mut names = Vec::new();
+        let mut ead = BUFFER_ADDR;
+        while ead != 0 {
+            let name = read_c_string(&mem, mem.read_u32(ead + ED_NAME_OFFSET));
+            if name == b"secret.txt" {
+                assert_eq!(
+                    mem.read_u32(ead + ED_PROT_OFFSET),
+                    amiga_ffs::meta::FIBF_ARCHIVE
+                );
+                assert_eq!(
+                    read_c_string(&mem, mem.read_u32(ead + ED_COMMENT_OFFSET)),
+                    b"a test comment"
+                );
+                assert_eq!(mem.read_u32(ead + ED_SIZE_OFFSET), 11);
+            }
+            if name == b"sub" {
+                assert_eq!(mem.read_u32(ead + ED_TYPE_OFFSET) as i32, ENTRY_TYPE_DIR);
+                assert_eq!(mem.read_u32(ead + ED_SIZE_OFFSET), 0);
+            }
+            names.push(name);
+            ead = mem.read_u32(ead + ED_NEXT_OFFSET);
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                b"big.dat".to_vec(),
+                b"readme.txt".to_vec(),
+                b"secret.txt".to_vec(),
+                b"sub".to_vec(),
+                b"\xE9dit.txt".to_vec(), // Latin-1, as on the disk
+            ]
+        );
+    }
+
+    #[test]
+    fn a_device_scan_continues_across_calls_with_a_small_buffer() {
+        let (mut dos, _heap, mut mem, lock) = setup_device();
+        let mut seen = 0;
+        loop {
+            let more = dos
+                .ex_all(&mut mem, lock, BUFFER_ADDR, 64, ED_NAME, CONTROL_ADDR)
+                .expect("ex_all should succeed");
+            seen += mem.read_u32(CONTROL_ADDR + EAC_ENTRIES_OFFSET);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(seen, 5, "every entry came out exactly once");
+    }
+
+    #[test]
+    fn a_file_on_a_device_volume_is_the_wrong_type_for_ex_all() {
+        let (mut dos, mut heap, mut mem, _) = setup_device();
+        let file = dos
+            .lock(&mut heap, &mut mem, "DH0:readme.txt", SHARED_LOCK)
+            .unwrap();
+        assert_eq!(
+            dos.ex_all(
+                &mut mem,
+                addr_from_bptr(file),
+                BUFFER_ADDR,
+                0x400,
+                ED_NAME,
+                CONTROL_ADDR
+            ),
+            Err(ERROR_OBJECT_WRONG_TYPE)
         );
     }
 

@@ -287,22 +287,41 @@ fn write_match_result(
     size: u32,
     display_path: &str,
     host_path: &Path,
+    device: Option<(&DosState, u32, Option<&str>)>,
 ) -> Result<(), i32> {
-    fill_fib(mem, ap_addr + AP_INFO_OFFSET, name, is_dir, size, host_path);
-    fill_fib(
-        mem,
-        achain_addr + AN_INFO_OFFSET,
-        name,
-        is_dir,
-        size,
-        host_path,
-    );
+    if let Some((dos, dir_lock_addr, entry)) = device {
+        // An entry of a volume held in a disk image (issue #461): the
+        // filesystem fills the block, not a host file's metadata.
+        dos.dev_anchor_fib(mem, dir_lock_addr, entry, ap_addr + AP_INFO_OFFSET, name)
+            .expect("the lock is a device lock")?;
+        for i in 0..FIB_SIZE {
+            let b = mem.read_u8(ap_addr + AP_INFO_OFFSET + i);
+            mem.write_u8(achain_addr + AN_INFO_OFFSET + i, b);
+        }
+    } else {
+        fill_fib(mem, ap_addr + AP_INFO_OFFSET, name, is_dir, size, host_path);
+        fill_fib(
+            mem,
+            achain_addr + AN_INFO_OFFSET,
+            name,
+            is_dir,
+            size,
+            host_path,
+        );
+    }
 
     let strlen = mem.read_u16(ap_addr + AP_STRLEN_OFFSET) as usize;
     if strlen == 0 {
         return Ok(());
     }
-    let bytes = display_path.as_bytes();
+    // A name on a disk is Latin-1, a host one UTF-8.
+    let latin1;
+    let bytes = if device.is_some() {
+        latin1 = crate::dosdev::latin1_bytes(display_path);
+        &latin1[..]
+    } else {
+        display_path.as_bytes()
+    };
     let overflowed = bytes.len() + 1 > strlen;
     let n = bytes.len().min(strlen.saturating_sub(1));
     let buf_addr = ap_addr + AP_BUF_OFFSET;
@@ -317,6 +336,26 @@ fn write_match_result(
     } else {
         Ok(())
     }
+}
+
+/// The entries of the directory `dir_lock_addr` is that `pattern` matches,
+/// sorted by name.
+fn list_entries(
+    dos: &DosState,
+    dir_lock_addr: u32,
+    host_dir: &Path,
+    pattern: &Node,
+) -> Result<Vec<(String, bool)>, i32> {
+    let Some(listed) = dos.dev_list_dir(dir_lock_addr) else {
+        return list_and_filter(host_dir, pattern);
+    };
+    let mut out: Vec<(String, bool)> = listed?
+        .into_iter()
+        .filter(|e| dospattern::full_match(pattern, &crate::dosdev::latin1_bytes(&e.name), true))
+        .map(|e| (e.name, e.is_dir))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 fn list_and_filter(host_dir: &Path, pattern: &Node) -> Result<Vec<(String, bool)>, i32> {
@@ -368,11 +407,14 @@ fn match_first(
             (literal.clone(), literal, &pat_str[i + 1..])
         }
         None => {
-            let cwd = dos
-                .vfs
-                .as_ref()
-                .map(|v| v.cwd().to_string())
-                .unwrap_or_default();
+            // The current directory: on a device volume when the process
+            // went there, and the host's otherwise.
+            let cwd = dos.dev_cwd_path().unwrap_or_else(|| {
+                dos.vfs
+                    .as_ref()
+                    .map(|v| v.cwd().to_string())
+                    .unwrap_or_default()
+            });
             // Deliberately empty, *not* `cwd` -- a bare pattern with no
             // device or path prefix at all reports `ap_Buf` entries with
             // no qualification either, confirmed against real Kickstart
@@ -380,7 +422,7 @@ fn match_first(
             // after a `CurrentDir` reports `ap_Buf == fib_FileName ==
             // "Shell-Startup"`, even though this scan's own internal
             // `dir_part`/`dir_amiga_path` is fully qualified (`"SYS:S/"`).
-            (format!("{cwd}/"), String::new(), pat_str.as_str())
+            (ensure_trailing_sep(&cwd), String::new(), pat_str.as_str())
         }
     };
     let (pattern_node, has_wild) =
@@ -392,8 +434,16 @@ fn match_first(
             .map_err(|_| ERROR_OBJECT_NOT_FOUND)?;
         let addr = addr_from_bptr(bptr);
         let entry = dos.locks.get(&addr).expect("just locked").clone();
-        let is_dir = entry.host_path.is_dir();
-        let size = if is_dir {
+        let device = dos.is_device_lock(addr);
+        let is_dir = match dos.dev_lock_is_dir(addr) {
+            Some(Ok(is_dir)) => is_dir,
+            Some(Err(code)) => {
+                dos.unlock(heap, addr);
+                return Err(code);
+            }
+            None => entry.host_path.is_dir(),
+        };
+        let size = if is_dir || device {
             0
         } else {
             std::fs::metadata(&entry.host_path)
@@ -422,6 +472,7 @@ fn match_first(
             size,
             &pat_str,
             &entry.host_path,
+            device.then_some((&*dos, addr, None)),
         ) {
             // The scan state isn't stored yet, so MatchEnd could never
             // free these: release the AChain and the lock here (a small
@@ -477,7 +528,7 @@ fn match_first(
     }
 
     let (bptr, addr, host_path) = lock_dir(heap, mem, dos, &dir_part)?;
-    let entries = match list_and_filter(&host_path, &pattern_node) {
+    let entries = match list_entries(dos, addr, &host_path, &pattern_node) {
         Ok(e) => e,
         Err(code) => {
             dos.unlock(heap, addr);
@@ -500,7 +551,8 @@ fn match_first(
     let (name0, is_dir0) = entries[0].clone();
     let display_path0 = join_amiga(&display_dir_part, &name0);
     let host_path0 = host_path.join(&name0);
-    let size0 = if is_dir0 {
+    let device0 = dos.is_device_lock(addr);
+    let size0 = if is_dir0 || device0 {
         0
     } else {
         std::fs::metadata(&host_path0)
@@ -516,6 +568,7 @@ fn match_first(
         size0,
         &display_path0,
         &host_path0,
+        device0.then_some((&*dos, addr, Some(name0.as_str()))),
     ) {
         // See the non-wildcard path above: nothing stored yet, so release
         // the AChain and the directory lock now.
@@ -604,7 +657,7 @@ fn match_next_inner(
             let old_top_achain = top.achain_addr;
 
             let (bptr, addr, host_path) = lock_dir(heap, mem, dos, &child_amiga)?;
-            let entries = list_and_filter(&host_path, pattern).unwrap_or_default();
+            let entries = list_entries(dos, addr, &host_path, pattern).unwrap_or_default();
 
             let achain_addr = alloc_achain(heap, mem)?;
             mem.write_u32(achain_addr + AN_LOCK_OFFSET, bptr);
@@ -639,7 +692,9 @@ fn match_next_inner(
         let display_path = join_amiga(&level.display_prefix, &name);
         let host_path = level.dir_host_path.join(&name);
         let achain_addr = level.achain_addr;
-        let size = if is_dir {
+        let dir_lock_addr = level.dir_lock_addr;
+        let device = dos.is_device_lock(dir_lock_addr);
+        let size = if is_dir || device {
             0
         } else {
             std::fs::metadata(&host_path)
@@ -655,6 +710,7 @@ fn match_next_inner(
             size,
             &display_path,
             &host_path,
+            device.then_some((&*dos, dir_lock_addr, Some(name.as_str()))),
         )?;
         // Same directory as the previous iteration -- per the RKRM,
         // `APF_DirChanged` "is also cleared if the directory is the
@@ -675,10 +731,6 @@ fn match_next_inner(
         return Err(ERROR_NO_MORE_ENTRIES);
     }
     let finished = state.levels.pop().expect("len() > 1 just checked");
-    dos.unlock(heap, finished.dir_lock_addr);
-    // This level's AChain is no longer reachable from `ap_Last` (set to
-    // the parent's just below), so it can go.
-    let _ = heap.free(finished.achain_addr);
     let parent = state.levels.last().expect("len() > 1 just checked");
     let parent_achain = parent.achain_addr;
     // `finished.display_prefix` is already this level's own full display
@@ -691,7 +743,10 @@ fn match_next_inner(
     mem.write_u32(ap_addr + AP_LAST_OFFSET, parent_achain);
     // Restore ap_Info to the just-exited directory's own descriptor
     // (see ScanLevel::self_name's doc) before signaling APF_DIDDIR.
-    write_match_result(
+    // Before the lock goes: for a volume held in a disk image the block is
+    // read from it.
+    let finished_device = dos.is_device_lock(finished.dir_lock_addr);
+    let restored = write_match_result(
         mem,
         ap_addr,
         parent_achain,
@@ -700,7 +755,13 @@ fn match_next_inner(
         0,
         &display_path,
         &finished.dir_host_path,
-    )?;
+        finished_device.then_some((&*dos, finished.dir_lock_addr, None)),
+    );
+    dos.unlock(heap, finished.dir_lock_addr);
+    // This level's AChain is no longer reachable from `ap_Last` (set to
+    // the parent's just above), so it can go.
+    let _ = heap.free(finished.achain_addr);
+    restored?;
     set_flag_bit(mem, ap_addr, APF_DIDDIR, true);
     // Leaving a directory is a directory change too (see the doc note
     // on the entry-return path above).
@@ -876,6 +937,150 @@ mod tests {
 
     fn flags(mem: &FlatMemory, ap_addr: u32) -> u8 {
         mem.read_u8(ap_addr + AP_FLAGS_OFFSET)
+    }
+
+    // --- volumes held in disk images (issue #461) ---
+
+    /// A runtime with the FFS test volume mounted as `DH0:`.
+    fn setup_device() -> (GuestHeap, FlatMemory, DosState) {
+        let (heap, mem, mut dos) = setup(&std::env::temp_dir());
+        let disk = crate::diskimage::MemBlockDevice::from_bytes(
+            crate::ffsvol::tests::build_test_volume(),
+            false,
+        );
+        let vol = crate::ffsvol::FfsVolume::open(
+            std::rc::Rc::new(std::cell::RefCell::new(disk)),
+            true,
+            None,
+        )
+        .unwrap();
+        dos.mount_device_volume("DH0", std::rc::Rc::new(std::cell::RefCell::new(vol)))
+            .unwrap();
+        (heap, mem, dos)
+    }
+
+    fn fib_size(mem: &FlatMemory, ap_addr: u32) -> u32 {
+        mem.read_u32(ap_addr + AP_INFO_OFFSET + 124)
+    }
+
+    #[test]
+    fn a_wildcard_scan_of_a_device_volume_lists_the_matching_entries_sorted() {
+        let (mut heap, mut mem, mut dos) = setup_device();
+        let ap = alloc_ap(&mut heap, &mut mem, 64);
+
+        match_first(&mut heap, &mut mem, &mut dos, b"DH0:#?.txt", ap).expect("match");
+        assert_eq!(fib_name(&mem, ap), b"readme.txt");
+        assert_eq!(fib_size(&mem, ap), 13, "the size comes from the filesystem");
+        assert_eq!(read_c_string(&mem, ap + AP_BUF_OFFSET), b"DH0:readme.txt");
+        assert_ne!(flags(&mem, ap) & APF_ITSWILD, 0);
+
+        match_next(&mut heap, &mut mem, &mut dos, ap).expect("second");
+        assert_eq!(fib_name(&mem, ap), b"secret.txt");
+        assert_eq!(
+            mem.read_u32(ap + AP_INFO_OFFSET + 116),
+            amiga_ffs::meta::FIBF_ARCHIVE,
+            "fib_Protection"
+        );
+        assert_eq!(
+            read_c_string(&mem, ap + AP_INFO_OFFSET + 144),
+            b"a test comment"
+        );
+
+        // A name on the disk is Latin-1: the guest gets the byte 0xE9, not
+        // its UTF-8 spelling, in both `fib_FileName` and `ap_Buf`.
+        match_next(&mut heap, &mut mem, &mut dos, ap).expect("third");
+        assert_eq!(fib_name(&mem, ap), b"\xE9dit.txt");
+        assert_eq!(read_c_string(&mem, ap + AP_BUF_OFFSET), b"DH0:\xE9dit.txt");
+
+        assert_eq!(
+            match_next(&mut heap, &mut mem, &mut dos, ap),
+            Err(ERROR_NO_MORE_ENTRIES)
+        );
+        match_end(&mut heap, &mut mem, &mut dos, ap);
+        assert!(dos.locks.is_empty() && dos.dev.locks.is_empty());
+    }
+
+    #[test]
+    fn a_pattern_nothing_on_a_device_volume_matches_is_no_more_entries() {
+        let (mut heap, mut mem, mut dos) = setup_device();
+        let ap = alloc_ap(&mut heap, &mut mem, 0);
+        assert_eq!(
+            match_first(&mut heap, &mut mem, &mut dos, b"DH0:#?.zzz", ap),
+            Err(ERROR_NO_MORE_ENTRIES)
+        );
+        assert!(dos.locks.is_empty() && dos.dev.locks.is_empty());
+    }
+
+    #[test]
+    fn a_name_with_no_wildcard_on_a_device_volume_is_locked_directly() {
+        let (mut heap, mut mem, mut dos) = setup_device();
+        let ap = alloc_ap(&mut heap, &mut mem, 0);
+        match_first(&mut heap, &mut mem, &mut dos, b"DH0:big.dat", ap).expect("match");
+        assert_eq!(fib_name(&mem, ap), b"big.dat");
+        assert_eq!(fib_size(&mem, ap), 512 * 3 + 17);
+        let missing = alloc_ap(&mut heap, &mut mem, 0);
+        assert_eq!(
+            match_first(&mut heap, &mut mem, &mut dos, b"DH0:nothing", missing),
+            Err(ERROR_OBJECT_NOT_FOUND)
+        );
+        match_end(&mut heap, &mut mem, &mut dos, ap);
+    }
+
+    #[test]
+    fn the_root_of_a_device_volume_reports_a_blank_name_like_any_volume_root() {
+        let (mut heap, mut mem, mut dos) = setup_device();
+        let ap = alloc_ap(&mut heap, &mut mem, 0);
+        match_first(&mut heap, &mut mem, &mut dos, b"DH0:", ap).expect("match");
+        assert_eq!(fib_name(&mem, ap), b"");
+        match_end(&mut heap, &mut mem, &mut dos, ap);
+    }
+
+    #[test]
+    fn dodir_descends_into_a_directory_on_a_device_volume_and_signals_diddir() {
+        let (mut heap, mut mem, mut dos) = setup_device();
+        let ap = alloc_ap(&mut heap, &mut mem, 64);
+        let mut seen = Vec::new();
+        match_first(&mut heap, &mut mem, &mut dos, b"DH0:#?", ap).expect("match");
+        loop {
+            let name = String::from_utf8_lossy(&fib_name(&mem, ap)).into_owned();
+            let is_dir = mem.read_u32(ap + AP_INFO_OFFSET + 4) as i32 > 0;
+            if flags(&mem, ap) & APF_DIDDIR != 0 {
+                seen.push(format!("leaving {name}"));
+            } else {
+                seen.push(name.clone());
+                if is_dir {
+                    set_flag_bit(&mut mem, ap, APF_DODIR, true);
+                }
+            }
+            if match_next(&mut heap, &mut mem, &mut dos, ap) == Err(ERROR_NO_MORE_ENTRIES) {
+                break;
+            }
+        }
+        assert!(seen.contains(&"nested.txt".to_string()), "{seen:?}");
+        let sub = seen.iter().position(|n| n == "sub").unwrap();
+        let nested = seen.iter().position(|n| n == "nested.txt").unwrap();
+        let leaving = seen.iter().position(|n| n == "leaving sub").unwrap();
+        assert!(sub < nested && nested < leaving, "{seen:?}");
+        match_end(&mut heap, &mut mem, &mut dos, ap);
+        assert!(dos.locks.is_empty() && dos.dev.locks.is_empty());
+    }
+
+    #[test]
+    fn a_bare_pattern_is_matched_in_the_device_current_directory() {
+        let (mut heap, mut mem, mut dos) = setup_device();
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+            .unwrap();
+        dos.current_dir(addr_from_bptr(sub)).unwrap();
+        let ap = alloc_ap(&mut heap, &mut mem, 64);
+        match_first(&mut heap, &mut mem, &mut dos, b"#?", ap).expect("match");
+        assert_eq!(fib_name(&mem, ap), b"nested.txt");
+        assert_eq!(
+            read_c_string(&mem, ap + AP_BUF_OFFSET),
+            b"nested.txt",
+            "a bare pattern reports an unqualified ap_Buf"
+        );
+        match_end(&mut heap, &mut mem, &mut dos, ap);
     }
 
     #[test]

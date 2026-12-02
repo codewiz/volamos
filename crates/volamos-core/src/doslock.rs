@@ -595,6 +595,9 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         fh_addr: u32,
     ) -> u32 {
+        if let Some(lock) = self.dev_dup_lock_from_fh(heap, mem, fh_addr) {
+            return lock;
+        }
         let Some(crate::dosfile::HostHandle::HostFile(_, amiga_path, host_path)) =
             self.handles.get(&fh_addr)
         else {
@@ -627,6 +630,9 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         fh_addr: u32,
     ) -> u32 {
+        if let Some(parent) = self.dev_parent_of_fh(heap, mem, fh_addr) {
+            return parent;
+        }
         let Some(crate::dosfile::HostHandle::HostFile(_, amiga_path, _)) =
             self.handles.get(&fh_addr)
         else {
@@ -672,6 +678,9 @@ impl DosState {
         fh_addr: u32,
         fib_addr: u32,
     ) -> Result<(), i32> {
+        if let Some(done) = self.dev_examine_fh(mem, fh_addr, fib_addr) {
+            return done;
+        }
         let (amiga_path, host_path) = match self.handles.get(&fh_addr) {
             Some(crate::dosfile::HostHandle::HostFile(_, amiga_path, host_path)) => {
                 (amiga_path.clone(), host_path.clone())

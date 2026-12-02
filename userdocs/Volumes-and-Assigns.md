@@ -45,10 +45,13 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   writing blocks that way while it is mounted isn't coordinated with the volume,
   so don't both mount a disk `,rw` and write to it raw.
 - `Rename` from one volume to another is error 215, as it is for any two.
-- **Wildcards don't work on it yet**: `MatchFirst`/`MatchNext` (so `List`,
-  `Dir` and `Delete ALL` on a mounted volume) and `ExAll` aren't routed there,
-  nor are `ExamineFH`, `ParentOfFH` and `DupLockFromFH`. A guest that walks a
-  directory with `Examine`/`ExNext` itself works.
+- Wildcards work: `MatchFirst`/`MatchNext` (so `List`, `Dir` and `Delete ALL`
+  scan a mounted volume, `APF_DODIR` descent included) and `ExAll` list it, and
+  `ExamineFH`, `ParentOfFH` and `DupLockFromFH` follow a file opened there.
+  Names on a disk are Latin-1, and the guest is given them byte for byte. A
+  name the guest passes in with a byte above `0x7F` is read as UTF-8 by
+  `dos.library`'s handlers before it gets here, so such a file can be listed but
+  not yet opened or locked by that name.
 - A call that isn't routed there fails when it is given a name on the
   volume, a relative name while the current directory is on it, or a lock on
   it; for a name the error is 209 (`ERROR_ACTION_NOT_KNOWN`). It never falls
@@ -58,7 +61,7 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
 - A `System()`/`Execute()` child shares the mounted volume and starts in its
   parent's directory on it, but handles it leaves open stay open for the rest
   of the run (and so keep the object from being deleted or renamed).
-- Not here yet: links, notification, `Format` and `Inhibit` of the
+- Not here yet: links, `eac_MatchFunc`, notification, `Format` and `Inhibit` of the
   volume from `dos.library` (the filesystem service has the last two; no
   `dos.library` call reaches them), a volume on a `DosList` of its own (so
   `Info` with no arguments doesn't list it), and several partitions of one disk
