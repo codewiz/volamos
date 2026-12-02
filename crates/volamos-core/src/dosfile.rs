@@ -2056,7 +2056,13 @@ fn set_program_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         new_lock,
     );
 
-    let amiga_path = (new_lock != 0)
+    // A lock on a volume held in a disk image (issue #461) is `PROGDIR:` in
+    // the device layer, not as a host assign; anything else ends that.
+    let on_device = new_lock != 0 && ctx.dos.dev_set_progdir(addr_from_bptr(new_lock));
+    if !on_device {
+        ctx.dos.dev_clear_progdir();
+    }
+    let amiga_path = (new_lock != 0 && !on_device)
         .then(|| addr_from_bptr(new_lock))
         .and_then(|addr| ctx.dos.locks.get(&addr))
         .map(|entry| entry.amiga_path.clone());
@@ -4247,6 +4253,62 @@ mod tests {
             "SetProgramDir(0) should remove the PROGDIR: assign, matching the RKRM's own \
              \"if ZERO is installed, the current process will be unable to resolve this \
              pseudo-assign\""
+        );
+    }
+
+    /// Opens `PROGDIR:nested.txt` -- after `SetProgramDir(0)` if `clear` -- in a
+    /// runtime whose program was run from `DH0:sub/` on a volume held in a disk
+    /// image (issue #461), and returns the program's exit code (`D0` of the
+    /// `Open`: `0` if it failed).
+    fn open_progdir_on_a_device_volume(clear: bool) -> i32 {
+        let name = b"PROGDIR:nested.txt\0";
+        let mut words = Vec::new();
+        if clear {
+            push_move_imm_to_d(&mut words, 1, 0); // D1 = 0 (new lock)
+            push_jsr(&mut words, 6, -594); // SetProgramDir(a6)
+        }
+        let name_idx = words.len();
+        words.push(move_imm_to_d(1)); // D1 = name (patched below)
+        words.push(0);
+        words.push(0);
+        push_move_imm_to_d(&mut words, 2, MODE_OLDFILE as u32);
+        push_jsr(&mut words, 6, -30); // Open(a6): D0 = BPTR or 0
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+
+        let tmp = TempDir::new("progdir-device");
+        let mut rt = runtime_with_program_and_extra(&words, name_addr, name, Some(tmp.path()));
+        let disk = crate::diskimage::MemBlockDevice::from_bytes(
+            crate::ffsvol::tests::build_test_volume(),
+            false,
+        );
+        let vol = crate::ffsvol::FfsVolume::open(
+            std::rc::Rc::new(std::cell::RefCell::new(disk)),
+            false,
+            None,
+        )
+        .unwrap();
+        rt.dos
+            .mount_device_volume("DH0", std::rc::Rc::new(std::cell::RefCell::new(vol)))
+            .unwrap();
+        rt.set_program_dir_device("DH0:sub/")
+            .expect("PROGDIR: on the volume");
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed")
+    }
+
+    #[test]
+    fn end_to_end_progdir_resolves_on_a_device_volume() {
+        assert_ne!(open_progdir_on_a_device_volume(false), 0);
+    }
+
+    #[test]
+    fn end_to_end_set_program_dir_zero_ends_a_device_progdir() {
+        assert_eq!(
+            open_progdir_on_a_device_volume(true),
+            0,
+            "SetProgramDir(0) ends PROGDIR: on a device volume as it does on a host one"
         );
     }
 

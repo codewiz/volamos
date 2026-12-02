@@ -39,8 +39,12 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
 - An object a lock or an open file holds can't be deleted or renamed (error
   202); a file with its delete or write protection bit set is refused (222, 223).
   Shared and exclusive locks aren't told apart, as on a host volume.
-- `LoadSeg` reads a program off the volume. `System()` and `Execute()` of one,
-  and an overlay executable, don't work yet.
+- A program can be run from the volume: `LoadSeg`, `System()` and `Execute()`
+  (`NAME:C/Dir`, or a bare name while the current directory is on it, and a
+  bare name that isn't there goes on to `C:` as usual) read it off the image.
+  The command starts in its caller's directory, and `PROGDIR:` is the
+  directory it was run from. An overlay executable on a volume doesn't work
+  yet, and `C:` can't be an assign onto one.
 - A partition of the same disk is also open through `scsi.device` as a whole;
   writing blocks that way while it is mounted isn't coordinated with the volume,
   so don't both mount a disk `,rw` and write to it raw.

@@ -3093,7 +3093,7 @@ fn check_ram_fits(load_end: u32, stack_size: u32, ram_size: u32) -> Result<(), S
 /// `Vfs` config).
 #[allow(clippy::too_many_arguments)] // internal helper; one param per thing a nested run inherits from its parent
 fn build_nested_runtime(
-    host_path: &std::path::Path,
+    program: &volamos_core::dosseg::ProgramSource,
     args: &[String],
     vfs_config: Option<VfsConfig>,
     stack_size: u32,
@@ -3112,7 +3112,7 @@ fn build_nested_runtime(
     cpu_library: Option<&str>,
     mounts: &volamos_core::dispatch::SharedMounts,
 ) -> Option<Runtime<M68kCpu>> {
-    let bytes = std::fs::read(host_path).ok()?;
+    let bytes = program.read().ok()?;
     let hunk_file = loader::parse(&bytes).ok()?;
     let ram_size = layout.contiguous_prefix().0 as u32;
     let mut mem = new_guest_memory(&layout, cpu_type);
@@ -3154,7 +3154,7 @@ fn build_nested_runtime(
         raw_command_line: None,
         stack_size,
         attn_flags: attn_flags_for(cpu_type, fpu),
-        program_name: program_name_from_path(host_path),
+        program_name: program.file_name(),
         memory_layout: Some(layout),
     };
     let mut cpu = M68kCpu::with_config(cpu_type, fpu);
@@ -3223,7 +3223,24 @@ fn build_nested_runtime(
     if libs_dir_override {
         runtime.enable_libs_dir_override();
     }
-    runtime.set_program_dir(&dir_of(host_path));
+    match program {
+        volamos_core::dosseg::ProgramSource::Host(host_path) => {
+            runtime.set_program_dir(&dir_of(host_path));
+        }
+        // On a volume held in a disk image: PROGDIR: is its directory there.
+        volamos_core::dosseg::ProgramSource::Device { .. } => {
+            if let Some(dir) = program.device_dir()
+                && let Err(code) = runtime.set_program_dir_device(&dir)
+            {
+                // The program still runs, but anything it opens through
+                // PROGDIR: would not be found.
+                eprintln!(
+                    "volamos: warning: PROGDIR: for {} could not be set (error {code})",
+                    program.display()
+                );
+            }
+        }
+    }
     if net {
         runtime.enable_bsdsocket();
     }
@@ -3238,7 +3255,7 @@ fn build_nested_runtime(
 
 #[allow(clippy::too_many_arguments)] // internal helper; one param per thing a nested run inherits from its parent
 fn run_nested_program(
-    host_path: &std::path::Path,
+    program: &volamos_core::dosseg::ProgramSource,
     args: &[String],
     local_vars: &std::collections::HashMap<String, Vec<u8>>,
     vfs_config: Option<VfsConfig>,
@@ -3260,7 +3277,7 @@ fn run_nested_program(
     mounts: &volamos_core::dispatch::SharedMounts,
 ) -> i32 {
     let Some(mut runtime) = build_nested_runtime(
-        host_path,
+        program,
         args,
         vfs_config,
         stack_size,
@@ -3300,7 +3317,7 @@ fn run_nested_program(
         Err(e @ volamos_core::dispatch::RuntimeError::LimitReached { .. }) => {
             eprintln!(
                 "volamos: {} (run by System()/Execute()): {e}",
-                host_path.display()
+                program.display()
             );
             -1
         }
@@ -3309,7 +3326,7 @@ fn run_nested_program(
     if runtime.cpu_library_open_failed() {
         eprintln!(
             "volamos: --cpu-library: OpenLibrary failed in the nested run of {}, so it was not run",
-            host_path.display()
+            program.display()
         );
     }
     // Nested runs parse their own executable locally and don't keep the
@@ -3623,7 +3640,7 @@ fn run(opts: &Options) -> Result<i32, String> {
     let nested_mounts = runtime.shared_mounts();
     runtime.set_system_runner(move |req| {
         run_nested_program(
-            &req.resolved_program_host_path,
+            &req.program,
             &req.args,
             &req.local_vars,
             vfs_config.clone(),
@@ -6361,7 +6378,7 @@ mod tests {
         // trap.
         let file = NestedTempFile::new("167", &[0xF2, 0x00, 0x00, 0x00]);
         let runtime = build_nested_runtime(
-            &file.path,
+            &volamos_core::dosseg::ProgramSource::Host(file.path.clone()),
             &[],
             None,
             DEFAULT_STACK_SIZE,

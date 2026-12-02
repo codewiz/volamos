@@ -15,6 +15,8 @@ use amiga_ffs::{BlockSink, BlockSource, FormatOptions, Metadata, Variant, Volume
 
 const DIRTEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/dirtest");
 const FILETEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/filetest");
+const SYSTEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/systest");
+const ECHOARGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/echoargs");
 
 /// volamos's own exit code for a run that failed before the guest ran.
 const RUNTIME_ERROR: i32 = 98;
@@ -250,4 +252,44 @@ fn mountall_cannot_be_combined_with_a_name() {
     );
     assert_ne!(output.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&output.stderr).contains("mountall"));
+}
+
+/// An 880 KiB FFS floppy image with the `echoargs` fixture program in its root.
+fn make_adf_with_echoargs(dir: &TempDir, name: &str) -> PathBuf {
+    let opts = FormatOptions::new(Variant::Ffs, BLOCKS, b"Vol");
+    let mut pop = Populator::new(Mem(vec![0; BLOCKS as usize * 512]), &opts).unwrap();
+    let root = pop.root_lba();
+    pop.create_file(
+        root,
+        b"echoargs",
+        &Metadata::new(),
+        &fs::read(ECHOARGS).unwrap(),
+    )
+    .unwrap();
+    let path = dir.path().join(name);
+    fs::write(&path, pop.finish().unwrap().0).unwrap();
+    path
+}
+
+#[test]
+fn system_runs_a_program_that_is_stored_on_a_mounted_image() {
+    let dir = TempDir::new("system");
+    let image = make_adf_with_echoargs(&dir, "progs.adf");
+    // systest runs "TEST:echoargs sys arg" with System(), prints what that
+    // printed, then "after system", and exits 42 if the command returned 0.
+    let output = run(&dir, SYSTEST, &format!("{},mount=TEST", image.display()));
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let nested = stdout.find("sys arg \n").expect("the nested program ran");
+    let after = stdout.find("after system\n").expect("the caller went on");
+    assert!(nested < after, "{stdout:?}");
+}
+
+#[test]
+fn system_of_a_program_that_is_not_on_the_image_fails_cleanly() {
+    let dir = TempDir::new("system-missing");
+    let image = make_adf(&dir, "vol.adf"); // no echoargs on it
+    let output = run(&dir, SYSTEST, &format!("{},mount=TEST", image.display()));
+    assert_eq!(output.status.code(), Some(99), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("after system"));
 }

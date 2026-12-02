@@ -687,6 +687,62 @@ fn build_overlay_root_seglist(
     Ok((seglist, state))
 }
 
+/// The program a `System()`/`Execute()` runs: a file on the host, or one read
+/// off a volume held in a disk image, which has no host path (issue #461).
+#[derive(Debug, Clone)]
+pub enum ProgramSource {
+    Host(PathBuf),
+    Device {
+        /// Its Amiga path (`DH0:C/Dir`), which PROGDIR: is the directory of.
+        name: String,
+        /// The whole file.
+        bytes: Vec<u8>,
+    },
+}
+
+impl ProgramSource {
+    /// The executable's bytes.
+    pub fn read(&self) -> std::io::Result<Vec<u8>> {
+        match self {
+            ProgramSource::Host(path) => std::fs::read(path),
+            ProgramSource::Device { bytes, .. } => Ok(bytes.clone()),
+        }
+    }
+
+    /// Where it is, for messages.
+    pub fn display(&self) -> String {
+        match self {
+            ProgramSource::Host(path) => path.display().to_string(),
+            ProgramSource::Device { name, .. } => name.clone(),
+        }
+    }
+
+    /// Its own file name: the program's name as it knows itself.
+    pub fn file_name(&self) -> String {
+        match self {
+            ProgramSource::Host(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+            ProgramSource::Device { name, .. } => {
+                name.rsplit([':', '/']).next().unwrap_or(name).to_string()
+            }
+        }
+    }
+
+    /// The directory a program on a device volume is in, as an Amiga path
+    /// (`DH0:C/`); `None` for a host program.
+    pub fn device_dir(&self) -> Option<String> {
+        match self {
+            ProgramSource::Host(_) => None,
+            ProgramSource::Device { name, .. } => {
+                let end = name.rfind([':', '/'])? + 1;
+                Some(name[..end].to_string())
+            }
+        }
+    }
+}
+
 /// A resolved `System()`/`Execute()` request, handed to the host-side
 /// [`DosState::system_runner`] callback -- see the module docs'
 /// "`System()`/`Execute()` architecture" section.
@@ -697,8 +753,9 @@ pub struct SystemRequest {
     pub command_line: String,
     /// The first whitespace-separated token of `command_line`, resolved
     /// through the calling process's [`crate::vfs::Vfs`] to a real host
-    /// path -- this is what the runner should actually execute.
-    pub resolved_program_host_path: PathBuf,
+    /// path, or read off a volume held in a disk image (issue #461) --
+    /// this is what the runner should actually execute.
+    pub program: ProgramSource,
     /// The remaining whitespace-separated tokens of `command_line` (i.e.
     /// everything after the program name), unparsed beyond that
     /// splitting -- no quoting/escaping support, matching this module's
@@ -1116,13 +1173,50 @@ impl DosState {
     /// C:. (The CLI's Path list sits between the two on real AmigaOS;
     /// this runtime has none.) SAS/C, for one, runs its linker as
     /// "slink WITH ...".
-    fn resolve_command(&self, program: &str) -> Result<std::path::PathBuf, i32> {
+    fn resolve_command(&mut self, program: &str) -> Result<ProgramSource, i32> {
+        // A program on a volume held in a disk image (issue #461): by its
+        // volume's name, or by a bare name while the current directory is
+        // on one. A bare name that isn't there goes on to C: below, as
+        // from a host current directory.
+        if let Some(read) = self.dev_read_file(program) {
+            match read {
+                Ok(bytes) => {
+                    let name = match program.contains(':') {
+                        // `:prog` is the root of the current volume.
+                        true if program.starts_with(':') => {
+                            let cwd = self.dev_cwd_path().unwrap_or_default();
+                            let volume = cwd.split_once(':').map_or(cwd.as_str(), |(v, _)| v);
+                            format!("{volume}{program}")
+                        }
+                        true => program.to_string(),
+                        false => {
+                            let dir = self.dev_cwd_path().unwrap_or_default();
+                            let sep = if dir.ends_with(':') || dir.ends_with('/') {
+                                ""
+                            } else {
+                                "/"
+                            };
+                            format!("{dir}{sep}{program}")
+                        }
+                    };
+                    return Ok(ProgramSource::Device { name, bytes });
+                }
+                Err(code) if program.contains(':') => return Err(code),
+                // A bare name that isn't in the device directory goes on
+                // to C:, but a real error reading it does not.
+                Err(code)
+                    if code == ERROR_OBJECT_NOT_FOUND
+                        || code == crate::dosfile::ERROR_OBJECT_WRONG_TYPE => {}
+                Err(code) => return Err(code),
+            }
+        }
         let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
         match vfs.resolve(program, ResolveMode::MustExist) {
-            Ok(path) => Ok(path),
+            Ok(path) => Ok(ProgramSource::Host(path)),
             Err(e) if program.contains(':') => Err(map_vfs_error(&e)),
             Err(e) => vfs
                 .resolve(&format!("C:{program}"), ResolveMode::MustExist)
+                .map(ProgramSource::Host)
                 .map_err(|_| map_vfs_error(&e)),
         }
     }
@@ -1145,13 +1239,13 @@ impl DosState {
         let program = parts.next().ok_or(ERROR_OBJECT_NOT_FOUND)?;
         let args: Vec<String> = parts.map(str::to_string).collect();
 
-        let host_path = self.resolve_command(program)?;
+        let program_source = self.resolve_command(program)?;
 
         let device_cwd = self.dev_cwd();
         let runner = self.system_runner.as_mut().ok_or(ERROR_OBJECT_NOT_FOUND)?;
         let request = SystemRequest {
             command_line: command_line.to_string(),
-            resolved_program_host_path: host_path,
+            program: program_source,
             args,
             local_vars: if copy_vars {
                 self.local_vars.clone()
@@ -1324,11 +1418,15 @@ fn start_system_child<C: Cpu>(
         .next()
         .ok_or(ERROR_OBJECT_NOT_FOUND)?;
     let rest = trimmed[program.len()..].trim();
-    let host_path = ctx.dos.resolve_command(program)?;
+    let source = ctx.dos.resolve_command(program)?;
 
-    let seglist = ctx
-        .dos
-        .load_seg_from_host_path(ctx.heap, ctx.mem, &host_path)?;
+    let seglist = match &source {
+        ProgramSource::Host(host_path) => ctx
+            .dos
+            .load_seg_from_host_path(ctx.heap, ctx.mem, host_path)?,
+        // On a volume held in a disk image (issue #461): by its Amiga path.
+        ProgramSource::Device { name, .. } => ctx.dos.load_seg(ctx.heap, ctx.mem, name)?,
+    };
     let entry = ctx.dos.seglists[&seglist][0].wrapping_add(SEG_HEADER_SIZE);
 
     let parent = ctx.current_task;
@@ -2132,13 +2230,91 @@ mod tests {
         assert_eq!(dos.io_err(), ERROR_OBJECT_NOT_FOUND);
     }
 
+    /// A runtime state with the FFS test volume mounted as `DH0:`, and a
+    /// runner that records what it is asked to run.
+    /// What a recording runner was asked to run: the program and the device
+    /// directory the command starts in.
+    type Asked = std::rc::Rc<std::cell::RefCell<Vec<(ProgramSource, Option<(usize, u32)>)>>>;
+
+    fn device_system() -> (DosState, Asked) {
+        let disk = crate::diskimage::MemBlockDevice::from_bytes(
+            crate::ffsvol::tests::build_test_volume(),
+            false,
+        );
+        let vol = crate::ffsvol::FfsVolume::open(
+            std::rc::Rc::new(std::cell::RefCell::new(disk)),
+            false,
+            None,
+        )
+        .unwrap();
+        let tmp = std::env::temp_dir();
+        let mut dos = DosState::new(Some(vfs_over(&tmp)));
+        dos.mount_device_volume("DH0", std::rc::Rc::new(std::cell::RefCell::new(vol)))
+            .unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = seen.clone();
+        dos.system_runner = Some(Box::new(move |req: &SystemRequest| {
+            log.borrow_mut().push((req.program.clone(), req.device_cwd));
+            7
+        }));
+        (dos, seen)
+    }
+
+    #[test]
+    fn system_runs_a_program_stored_on_a_device_volume_from_its_bytes() {
+        let (mut dos, seen) = device_system();
+        assert_eq!(dos.system("DH0:sub/nested.txt a b", true), 7);
+        let seen = seen.borrow();
+        let (program, _) = &seen[0];
+        let ProgramSource::Device { name, bytes } = program else {
+            panic!("expected a device program, got {program:?}");
+        };
+        assert_eq!(name, "DH0:sub/nested.txt");
+        assert_eq!(bytes, b"nested content");
+        assert_eq!(program.file_name(), "nested.txt");
+        assert_eq!(program.device_dir().as_deref(), Some("DH0:sub/"));
+    }
+
+    #[test]
+    fn a_bare_command_name_is_looked_for_in_the_device_current_directory() {
+        let (mut dos, seen) = device_system();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x8000);
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", crate::doslock::SHARED_LOCK)
+            .unwrap();
+        dos.current_dir(addr_from_bptr(sub)).unwrap();
+        assert_eq!(dos.system("nested.txt", true), 7);
+        let seen = seen.borrow();
+        let ProgramSource::Device { name, .. } = &seen[0].0 else {
+            panic!("expected a device program");
+        };
+        assert_eq!(name, "DH0:sub/nested.txt");
+        assert!(
+            seen[0].1.is_some(),
+            "the child starts in the device directory"
+        );
+    }
+
+    #[test]
+    fn a_missing_program_on_a_device_volume_is_object_not_found() {
+        let (mut dos, seen) = device_system();
+        assert_eq!(dos.system("DH0:nothing", true), -1);
+        assert_eq!(dos.io_err(), ERROR_OBJECT_NOT_FOUND);
+        assert!(seen.borrow().is_empty());
+    }
+
     #[test]
     fn system_with_runner_returns_its_exit_code() {
         let tmp = TempDir::new("system-with-runner");
         fs::write(tmp.path().join("prog"), tiny_single_hunk_file()).unwrap();
         let mut dos = DosState::new(Some(vfs_over(tmp.path())));
         dos.system_runner = Some(Box::new(|req: &SystemRequest| {
-            assert!(req.resolved_program_host_path.ends_with("prog"));
+            assert!(
+                matches!(&req.program, ProgramSource::Host(p) if p.ends_with("prog")),
+                "{:?}",
+                req.program
+            );
             assert_eq!(req.args, vec!["one".to_string(), "two".to_string()]);
             42
         }));

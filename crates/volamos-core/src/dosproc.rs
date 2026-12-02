@@ -48,6 +48,11 @@ pub(crate) struct ProcessState {
     /// What `PROGDIR:` resolves to (`pr_HomeDir`'s path); `None` leaves
     /// it unresolvable.
     pub(crate) progdir: Option<String>,
+    /// The current directory and `PROGDIR:` when they are on a volume held in
+    /// a disk image (issue #461): the process's own locks on the filesystem
+    /// service, parked and loaded with the rest.
+    pub(crate) dev_cwd: Option<crate::dosdev::DevLock>,
+    pub(crate) dev_progdir: Option<crate::dosdev::DevLock>,
     /// `pr_LocalVars`: the local shell variables, and the guest
     /// `struct LocalVar` blocks `FindVar` has handed out for them (see
     /// `crate::dosvar`).
@@ -68,7 +73,10 @@ impl DosState {
     /// [`Self::load_process`] this is the only place a field has to be
     /// listed, besides [`ProcessState`] itself.
     fn save_process(&mut self) -> ProcessState {
+        let (dev_cwd, dev_progdir) = self.dev_take_process_dirs();
         ProcessState {
+            dev_cwd,
+            dev_progdir,
             io_err: self.io_err,
             cwd: self.vfs.as_ref().map(|vfs| vfs.cwd().to_string()),
             current_dir_lock: self.current_dir_lock,
@@ -87,6 +95,7 @@ impl DosState {
 
     /// Makes `state` the running process's fields.
     fn load_process(&mut self, state: ProcessState) {
+        self.dev_load_process_dirs(state.dev_cwd, state.dev_progdir);
         self.io_err = state.io_err;
         if let (Some(vfs), Some(cwd)) = (self.vfs.as_mut(), state.cwd.as_deref()) {
             vfs.restore_cwd(cwd);
@@ -176,10 +185,18 @@ impl DosState {
                 (dup, if dup != 0 { caller_progdir } else { None })
             }
         };
+        // On a volume held in a disk image the child gets locks of its own
+        // on the same directories.
+        let dev_cwd = lock.and_then(|addr| self.dev_copy_lock_of(addr));
+        let dev_progdir = (home_lock != 0)
+            .then(|| self.dev_copy_lock_of(home_lock))
+            .flatten();
         let state = ProcessState {
             cwd,
             current_dir_lock: lock,
             progdir,
+            dev_cwd,
+            dev_progdir,
             // `NP_CopyVars`: the caller's local variables, by value. The
             // `FindVar` structures are the caller's own and are not shared.
             local_vars: if copy_vars {
@@ -234,6 +251,77 @@ impl DosState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A runtime state with the FFS test volume mounted as `DH0:`.
+    fn with_device_volume() -> (DosState, GuestHeap, crate::memory::FlatMemory) {
+        let disk = crate::diskimage::MemBlockDevice::from_bytes(
+            crate::ffsvol::tests::build_test_volume(),
+            false,
+        );
+        let vol = crate::ffsvol::FfsVolume::open(
+            std::rc::Rc::new(std::cell::RefCell::new(disk)),
+            false,
+            None,
+        )
+        .unwrap();
+        let mut dos = DosState::new(None);
+        dos.mount_device_volume("DH0", std::rc::Rc::new(std::cell::RefCell::new(vol)))
+            .unwrap();
+        (
+            dos,
+            GuestHeap::new(0x1000, 0x1_0000),
+            crate::memory::FlatMemory::new(0x2_0000),
+        )
+    }
+
+    #[test]
+    fn a_process_keeps_its_own_device_directories_across_switches_461() {
+        let (mut dos, mut heap, mut mem) = with_device_volume();
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", crate::doslock::SHARED_LOCK)
+            .unwrap();
+        // Task 1 is in DH0:sub, and its PROGDIR: is there too.
+        assert!(dos.dev_set_progdir(addr_from_bptr(sub)));
+        dos.dev_adopt_cwd_of(addr_from_bptr(sub));
+        assert!(dos.dev_cwd().is_some());
+
+        dos.switch_process(1, false, 2);
+        assert!(dos.dev_cwd().is_none(), "task 2 never went there");
+        assert!(
+            dos.lock(&mut heap, &mut mem, "PROGDIR:nested.txt", 0)
+                .is_err(),
+            "nor has it a device PROGDIR:"
+        );
+
+        dos.switch_process(2, false, 1);
+        assert!(dos.dev_cwd().is_some(), "task 1 is back where it was");
+        assert!(
+            dos.lock(&mut heap, &mut mem, "PROGDIR:nested.txt", 0)
+                .is_ok(),
+            "with its PROGDIR:"
+        );
+    }
+
+    #[test]
+    fn a_new_process_gets_its_own_locks_on_the_callers_device_directories_461() {
+        let (mut dos, mut heap, mut mem) = with_device_volume();
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", crate::doslock::SHARED_LOCK)
+            .unwrap();
+        dos.current_dir(addr_from_bptr(sub)).unwrap();
+        assert!(dos.dev_set_progdir(addr_from_bptr(sub)));
+        let parent_cwd = dos.dev_cwd().unwrap();
+
+        // `CreateNewProc` with the defaults: the caller's directories.
+        let (state, _, _) = dos.new_process_state(&mut heap, &mut mem, None, None, sub, false);
+        let child_cwd = state.dev_cwd.expect("the child starts in DH0:sub");
+        assert_eq!(child_cwd.vol, parent_cwd.0);
+        assert_ne!(
+            child_cwd.handle, parent_cwd.1,
+            "its own lock, not the caller's"
+        );
+        assert!(state.dev_progdir.is_some());
+    }
 
     #[test]
     fn each_process_keeps_its_own_io_err_across_switches_326() {
