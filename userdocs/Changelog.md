@@ -3,6 +3,61 @@
 This page tracks major milestones during development, following the
 version scheme in `Cargo.toml`.
 
+## [0.25.0](https://github.com/sidick/volamos/compare/v0.24.0...v0.25.0) (2026-12-02)
+
+
+### Features
+
+* **cli:** --config/--no-config, shell completions and a man page ([#481](https://github.com/sidick/volamos/issues/481)) ([f18c95e](https://github.com/sidick/volamos/commit/f18c95e8f2bdfa8d89a7a95568e8f852f0dbbf53))
+* **cli:** add --gdbserver to debug the program with gdb ([#468](https://github.com/sidick/volamos/issues/468)) ([2997d6e](https://github.com/sidick/volamos/commit/2997d6e502d24becf9495d103e04dceeede5fdb7))
+* **cli:** add --gdbserver-nowait to attach gdb to a running program ([#469](https://github.com/sidick/volamos/issues/469)) ([0c3f69a](https://github.com/sidick/volamos/commit/0c3f69a913dddefc2d32c8616f722f7a06fc5e05))
+* **cli:** debug every code hunk of a program in gdb, not only the first ([#501](https://github.com/sidick/volamos/issues/501)) ([6b76f69](https://github.com/sidick/volamos/commit/6b76f69f7f4e3061722b9f23cacbd7d0cfa0b954))
+* **cli:** more SAS/C data types in gdb: unions, bit-fields, enums, blocks ([#500](https://github.com/sidick/volamos/issues/500)) ([35f2fe6](https://github.com/sidick/volamos/commit/35f2fe64738f03dc5fbdb92da6ba00858587b5d8))
+* **cli:** mount every partition of an RDB disk with -D mountall ([#512](https://github.com/sidick/volamos/issues/512)) ([facf9a5](https://github.com/sidick/volamos/commit/facf9a5daa8f82aec2e5b05281bc575abb6662de))
+* **cli:** serve file-scope variables of SAS/C programs to gdb ([#499](https://github.com/sidick/volamos/issues/499)) ([88ecbe5](https://github.com/sidick/volamos/commit/88ecbe57bc7caa410715254abac72fb111a78ad7))
+* **cli:** serve functions, variables and types for SAS/C programs to gdb ([#497](https://github.com/sidick/volamos/issues/497)) ([0f2133c](https://github.com/sidick/volamos/commit/0f2133c1cc39c6858665e51d859f1b84914a1311))
+* **cli:** serve line-number symbols to gdb over --gdbserver ([#496](https://github.com/sidick/volamos/issues/496)) ([e87f83c](https://github.com/sidick/volamos/commit/e87f83c64862f89b61c57d6ba3efe4ec12f89f56))
+* **dos:** a command search path from PATH/--path and the CLI's Path list ([#524](https://github.com/sidick/volamos/issues/524)) ([e9b5c95](https://github.com/sidick/volamos/commit/e9b5c95968efd3539927d5dd8146cbeddf7e4d9a))
+* **dos:** assigns onto volumes held in disk images ([#516](https://github.com/sidick/volamos/issues/516)) ([a90f28d](https://github.com/sidick/volamos/commit/a90f28d7af71c16b6287127ebd440a25ff013264))
+* **dos:** Inhibit, Format and Relabel on disk-image volumes ([#515](https://github.com/sidick/volamos/issues/515)) ([72f6697](https://github.com/sidick/volamos/commit/72f66979fc1cb082389b4ef435439faa22e0c5fb))
+* **dos:** links on disk-image volumes ([#517](https://github.com/sidick/volamos/issues/517)) ([62e48f0](https://github.com/sidick/volamos/commit/62e48f011a1d1f38a7c98092db9c1b3a4621a191))
+* **dos:** local variables in pr_LocalVars ([#505](https://github.com/sidick/volamos/issues/505)) ([f11e09b](https://github.com/sidick/volamos/commit/f11e09b8cc2077cf2161b5c903d8545b843106d6))
+* **dos:** MatchFirst, ExAll and file-handle calls on disk-image volumes ([#511](https://github.com/sidick/volamos/issues/511)) ([9762bb1](https://github.com/sidick/volamos/commit/9762bb15876ee4a28ddcea2b83e8410bed613272))
+* **dos:** mount a disk image's filesystem as a DOS volume with -D mount=NAME ([#506](https://github.com/sidick/volamos/issues/506)) ([d66a2f2](https://github.com/sidick/volamos/commit/d66a2f2cdba4879a9b91da52838c337175eea86c))
+* **dos:** overlay executables on disk-image volumes ([#519](https://github.com/sidick/volamos/issues/519)) ([6046a6a](https://github.com/sidick/volamos/commit/6046a6a5ebae4837ef4a12fa1bbd6191dbe884f0))
+* **dos:** reach a disk-image volume by its label ([#520](https://github.com/sidick/volamos/issues/520)) ([883398f](https://github.com/sidick/volamos/commit/883398f4adc906fc1641fdcb119339757a90f8a3))
+* **dos:** run programs stored on disk-image volumes with System() and Execute() ([#513](https://github.com/sidick/volamos/issues/513)) ([ca6de9d](https://github.com/sidick/volamos/commit/ca6de9d426d66e4b06cbd76d391ea56588da26b0))
+* **dos:** search a multi-assign C: across the host and a disk image ([#521](https://github.com/sidick/volamos/issues/521)) ([1f63eee](https://github.com/sidick/volamos/commit/1f63eeec87aa8c932066c97d9be93aaf4b544a45))
+* **exec:** AllocTrap and FreeTrap keep tc_TrapAlloc ([#504](https://github.com/sidick/volamos/issues/504)) ([7d8fda0](https://github.com/sidick/volamos/commit/7d8fda00a145f032cb0df7fba2022ddd951a2cb3))
+* **exec:** generic device I/O with real BeginIO/AbortIO vectors ([#486](https://github.com/sidick/volamos/issues/486)) ([23e0100](https://github.com/sidick/volamos/commit/23e0100d97e03857dc0e15aaef07f124be5890a8))
+* **exec:** read a disk's RDB and gzip images for scsi.device ([#502](https://github.com/sidick/volamos/issues/502)) ([f3a1622](https://github.com/sidick/volamos/commit/f3a16225e9af3cce3c40e2d2e2618ca04ae070ff))
+* **exec:** removable media for scsi.device (,removable) ([#492](https://github.com/sidick/volamos/issues/492)) ([44f1774](https://github.com/sidick/volamos/commit/44f17741e543b5da47611e782e05213e8a6689c5))
+* **exec:** schedule AddTask tasks and end them with RemTask ([#484](https://github.com/sidick/volamos/issues/484)) ([fcfbe2c](https://github.com/sidick/volamos/commit/fcfbe2c530696d52e507408866aaff25c7af7812))
+* **exec:** scsi.device over raw disk images (-D/--disk) ([#487](https://github.com/sidick/volamos/issues/487)) ([ecea38e](https://github.com/sidick/volamos/commit/ecea38e0d9bb05ee2957b1916e9947c6c16fd208))
+* **gdbserver:** place SAS/C statics from the linker's map file ([#526](https://github.com/sidick/volamos/issues/526)) ([0168801](https://github.com/sidick/volamos/commit/01688017fa5fc8e77571cabc0c8309bc7a74114e))
+
+
+### Bug Fixes
+
+* **ci:** make the code-review hook follow a leading cd to the PR's directory ([#510](https://github.com/sidick/volamos/issues/510)) ([576d4b9](https://github.com/sidick/volamos/commit/576d4b9f9de88f7384be841b1d0226dc9959a71d))
+* **cli:** decide a blocked guest by lack of progress, not elapsed time ([#482](https://github.com/sidick/volamos/issues/482)) ([8929745](https://github.com/sidick/volamos/commit/8929745dbe58d4cd8d977fb672191cecd6d97559))
+* **cli:** let a command started by System() start commands of its own ([#525](https://github.com/sidick/volamos/issues/525)) ([3885e77](https://github.com/sidick/volamos/commit/3885e7762dba8e7da65b35151bf6b1fbdfa4ef45))
+* **deps:** update rust crate amiga-ffs to 0.5 ([#507](https://github.com/sidick/volamos/issues/507)) ([a859ce0](https://github.com/sidick/volamos/commit/a859ce0083d3df488743c266a6e52c60f8069e40))
+* **deps:** update rust crate amiga-rdb to 0.5 ([#508](https://github.com/sidick/volamos/issues/508)) ([3578235](https://github.com/sidick/volamos/commit/35782357e42e216f84f3abcd56175ec55647ffc5))
+* **deps:** update rust crate m68k to v0.18.4 ([#475](https://github.com/sidick/volamos/issues/475)) ([be16d86](https://github.com/sidick/volamos/commit/be16d86ca0f01998f4282ab687ea17bf8987bcff))
+* **dos:** address code-review findings on disk-image volumes ([#461](https://github.com/sidick/volamos/issues/461)) ([#509](https://github.com/sidick/volamos/issues/509)) ([e36061a](https://github.com/sidick/volamos/commit/e36061a4ca159bdac38307692818bee54bcc7509))
+* **dos:** read a guest's file name as Latin-1 when it isn't UTF-8 ([#514](https://github.com/sidick/volamos/issues/514)) ([a3ed2f9](https://github.com/sidick/volamos/commit/a3ed2f9ba02541b9211570fef8a72d0812dffc49))
+* **dos:** write a decomposed accented name to a disk image as its Latin-1 letter ([#530](https://github.com/sidick/volamos/issues/530)) ([bbc46c5](https://github.com/sidick/volamos/commit/bbc46c5fb79f0b8a5913967fcd96d7c37311a26b))
+* **exec:** CloseLibrary of a per-opener library base calls its Close ([#478](https://github.com/sidick/volamos/issues/478)) ([9f4e5f8](https://github.com/sidick/volamos/commit/9f4e5f83d75630bf217749cd19b539cb358b0fa7))
+* **gdbserver:** read SAS/C pointers to a struct or union that is only declared ([#528](https://github.com/sidick/volamos/issues/528)) ([845f313](https://github.com/sidick/volamos/commit/845f3130653d39e2d3c37212252ef8e7890acf1c))
+* **gdbserver:** read SAS/C structures and unions with no tag inside others ([#527](https://github.com/sidick/volamos/issues/527)) ([765e1bc](https://github.com/sidick/volamos/commit/765e1bc373345678e52fab359bb20d9a6ae60db9))
+* **loader:** ignore the dummy top byte of a LINE entry's line and offset ([#495](https://github.com/sidick/volamos/issues/495)) ([6c16f82](https://github.com/sidick/volamos/commit/6c16f824d389875dd93cf62956613dc33c043114))
+
+
+### Performance Improvements
+
+* **backend:** no allocation in fast_mem_regions ([#477](https://github.com/sidick/volamos/issues/477)) ([9021ace](https://github.com/sidick/volamos/commit/9021ace97e59fd933009d9f285ce30a450d0e941))
+
 ## [0.24.0](https://github.com/sidick/volamos/compare/v0.23.0...v0.24.0) (2026-11-29)
 
 
