@@ -24,8 +24,8 @@
 class Volamos < Formula
   desc "Wine-style runtime for classic AmigaOS m68k CLI binaries"
   homepage "https://sidick.github.io/volamos/"
-  url "https://github.com/sidick/volamos/archive/refs/tags/v0.24.0.tar.gz"
-  sha256 "9c9c80577d6a750c3cf7310bec086052dfbe7c2bfb000fb78bec724595e2ec61"
+  url "https://github.com/sidick/volamos/archive/refs/tags/v0.25.0.tar.gz"
+  sha256 "d7377255688e98935f4119a3b4c0e1a5b1e2bef7aeeb6ce82b31f3ede8b2032a"
   license any_of: ["MIT", "Apache-2.0"]
   head "https://github.com/sidick/volamos.git", branch: "main"
 
