@@ -121,3 +121,24 @@ fn workbench_project_that_does_not_exist_is_a_clean_error() {
     assert!(stderr.contains("no such file"), "stderr was: {stderr}");
     assert_ne!(out.status.code(), Some(0));
 }
+
+/// The console-task calls clib2's Workbench startup makes (#345), from a
+/// shell start and from `--workbench`.
+#[test]
+fn the_console_task_calls_clib2s_workbench_startup_makes_work() {
+    let consoletask = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/consoletask");
+    for flags in [&[][..], &["--workbench"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_volamos"))
+            .args(flags)
+            .arg(consoletask)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "console ok\n",
+            "flags {flags:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(0), "flags {flags:?}");
+    }
+}

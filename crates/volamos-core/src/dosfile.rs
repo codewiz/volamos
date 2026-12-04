@@ -2514,6 +2514,62 @@ fn set_file_sys_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
     Ok(())
 }
 
+/// Whether `task` is a `struct Process` (`ln_Type` = `NT_PROCESS`), which
+/// is where `pr_ConsoleTask` lives. A bare `Task` from `AddTask` is
+/// shorter than the offset, so reading or writing there would be outside
+/// it.
+fn is_process<C: Cpu>(ctx: &HandlerContext<'_, C>) -> bool {
+    ctx.mem.read_u8(ctx.current_task + 8) == crate::exectask::NT_PROCESS
+}
+
+/// `GetConsoleTask` (no args). `D0` = the calling process's
+/// `pr_ConsoleTask`: the port of the console handler its `CON:`/`*`
+/// handles belong to (`Runtime::new` and `CreateNewProc` set it from the
+/// `Output()` handle's `fh_Type`); `0` for a task that is not a process.
+/// Not in the NDK 3.2 autodocs, only its function index: the semantics
+/// are those clib2's Workbench startup relies on
+/// (`library/stdio_file_init.c`: `SetConsoleTask(fh->fh_Type)` after
+/// opening its window, and the old port back at exit), and the
+/// register convention (`SetConsoleTask`'s `D1`, the old port in `D0`)
+/// is the LVO table's (`gen_lvos.py`, from the AROS interface
+/// description). Checked on real Kickstart 3.1 with `fixtures/consoletask`:
+/// a sentinel round trip, then clib2's sequence. Doesn't touch `IoErr()`.
+fn get_console_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let port = if is_process(ctx) {
+        ctx.mem
+            .read_u32(ctx.current_task + crate::exectask::PR_CONSOLE_TASK_OFFSET)
+    } else {
+        0
+    };
+    ctx.cpu.set_data_register(DataRegister(0), port);
+    Ok(())
+}
+
+/// `SetConsoleTask` (`D1` = new console handler `MsgPort*`). Sets the
+/// calling process's `pr_ConsoleTask` and returns the previous one in
+/// `D0`. clib2's Workbench startup (`library/stdio_file_init.c`) opens its
+/// console window, makes that window's `fh_Type` the console task with
+/// this, opens `CONSOLE:` (the console of `pr_ConsoleTask`) for a second
+/// handle on the same window, and puts the old port back at exit
+/// (issue #345). `CONSOLE:` here is always the process's `Output()`
+/// handle, whatever the port is, since there is one console (real DOS
+/// opens the console of `pr_ConsoleTask`, which stays the terminal when
+/// `Output()` is redirected; here a redirected `Output()` is what
+/// `CONSOLE:` reaches). A task that is not a process is left alone and
+/// gets `0`. Doesn't touch `IoErr()`.
+fn set_console_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if !is_process(ctx) {
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    }
+    let new_port = ctx.cpu.data_register(DataRegister(1));
+    let field = ctx.current_task + crate::exectask::PR_CONSOLE_TASK_OFFSET;
+    let old_port = ctx.mem.read_u32(field);
+    ctx.mem.write_u32(field, new_port);
+    ctx.cpu.set_data_register(DataRegister(0), old_port);
+    Ok(())
+}
+
 /// `GetArgStr` (no args). `D0` = the process's `pr_Arguments`: the
 /// argument string the program was started with, which `Runtime::new`
 /// and `RunCommand` keep there (the same buffer as the startup `A0`).
@@ -2686,6 +2742,8 @@ pub fn register_dos_handlers<C: Cpu + 'static>(table: &mut LibraryTable<C>, mem:
     reg!("FreeDosObject", free_dos_object_handler::<C>);
     reg!("GetFileSysTask", get_file_sys_task_handler::<C>);
     reg!("SetFileSysTask", set_file_sys_task_handler::<C>);
+    reg!("GetConsoleTask", get_console_task_handler::<C>);
+    reg!("SetConsoleTask", set_console_task_handler::<C>);
     reg!("GetArgStr", get_arg_str_handler::<C>);
     reg!("SetArgStr", set_arg_str_handler::<C>);
     reg!("SelectInput", select_input_handler::<C>);

@@ -1416,6 +1416,19 @@ exit 0, the same as on real Kickstart 3.1 (see the generator's
 docstring for the Copperline setup). Used by
 `crates/volamos/tests/dosseg_e2e.rs`.
 
+## Console-task fixture: `consoletask`
+
+The calls clib2's Workbench startup makes for its console (issue #345):
+a `GetConsoleTask()`/`SetConsoleTask()` round trip with a sentinel (nothing
+opens `CONSOLE:` while it is set, as real DOS sends that open to the
+console task), then clib2's own sequence: open a `CON:` window,
+`SetConsoleTask()` with its `fh_Type` (which must return the old port), open
+`CONSOLE:` and write to it, then `SetConsoleTask()` with the old port (which
+must return the window's) and `GetConsoleTask()` again. Prints `console ok`;
+the exit code is the number of checks that failed (0).
+Source of truth:
+`gen_consoletask.py` (no vasm). Used by `crates/volamos/tests/workbench_e2e.rs`.
+
 ## `ExAll` hook fixture: `exalltest`
 
 `ExAll` on `TEST:d` with an `eac_MatchFunc` hook (issue #522). The hook keeps files and drops
