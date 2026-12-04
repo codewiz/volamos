@@ -1416,6 +1416,17 @@ exit 0, the same as on real Kickstart 3.1 (see the generator's
 docstring for the Copperline setup). Used by
 `crates/volamos/tests/dosseg_e2e.rs`.
 
+## `ExAll` hook fixture: `exalltest`
+
+`ExAll` on `TEST:d` with an `eac_MatchFunc` hook (issue #522). The hook keeps files and drops
+directories and any name starting with `b`; the program prints the names
+kept, then `calls=N`, the number of times the hook ran. It checks the
+registers the autodoc gives (`A1` the filled-in `ExAllData`, `A2` a pointer
+to the type) and drops every entry if `*A2` is not `ED_TYPE`. For a `d`
+holding `a.txt`, `b.dat`, `c.txt` and `sub`: `a.txt`, `c.txt`, `calls=4`.
+Source of truth: `gen_exalltest.py` (no vasm). Used by
+`crates/volamos/tests/exall_hook_e2e.rs`.
+
 ## Wall-clock fixture: `datetest`
 
 Writes the guest's clock to stdout as seven big-endian longwords (28

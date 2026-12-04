@@ -104,7 +104,7 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   `MakeLink` creates both kinds on a writable image (a hard link needs both
   ends on the one volume, error 212 otherwise), `ReadLink` gives the stored
   path, and `DeleteFile` and `Rename` act on the link itself.
-- Not here yet: `eac_MatchFunc` and notification.
+- Not here yet: notification (`StartNotify`).
 
 ## Names with accents
 

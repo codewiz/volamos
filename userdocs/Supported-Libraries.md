@@ -111,6 +111,11 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/
   `ExAllEnd`/`CurrentDir`/`ParentDir`/`ParentOfFH`/`SameLock`/
   `ChangeMode`/`NameFromLock`/`GetCurrentDirName`.
+  `ExAll` honours both `eac_MatchString` and `eac_MatchFunc`: a guest
+  `struct Hook` is called for each entry once it is filled in (`A0` the hook,
+  `A1` the `ExAllData`, `A2` a pointer to the `ED_*` type; `D0.W` the answer),
+  on a host directory and on a disk-image volume alike, and may make library
+  calls of its own.
 - Filesystem links and record locking: `MakeLink`/`ReadLink` (real host
   symlinks/hard links — see the Changelog's 0.11 entry for the scope
   this covers), `LockRecord`/`LockRecords`/`UnLockRecord`/
