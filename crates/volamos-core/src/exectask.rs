@@ -3493,9 +3493,7 @@ fn timer_abort_io<C: Cpu>(
 /// reused by `crate::intuition`'s `CurrentTime`, which is documented to
 /// report exactly this same epoch/units.
 pub(crate) fn host_time_secs_micro() -> (u32, u32) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    let now = crate::dosdate::unix_now();
     // Local time, not UTC: an Amiga's clock has no time zone, so
     // everything that reads it -- this, DateStamp, ReadBattClock,
     // Intuition's CurrentTime -- must agree with the dates files carry

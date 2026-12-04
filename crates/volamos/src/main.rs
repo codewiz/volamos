@@ -322,6 +322,10 @@ struct Options {
     /// (issue #453); see [`run_limits`].
     timeout: Option<f64>,
     max_instructions: Option<u64>,
+    /// `--date`/`DATE`, `--date-advance`/`DATE_ADVANCE` (issue #454): the
+    /// guest's wall clock; see [`wall_clock`].
+    date: Option<i64>,
+    date_advance: bool,
     cwd: Option<String>,
     auto_assign_root: Option<PathBuf>,
     /// `--libs-dir` (CLI-only, like `sanitize`/`clock_mhz` above --
@@ -525,6 +529,11 @@ fn parse_term_charset_arg(s: &str) -> Result<config::TermSetting, String> {
 fn parse_key_arg(s: &str) -> Result<String, String> {
     volamos_core::termin::KeyMap::default().set(s)?;
     Ok(s.to_string())
+}
+
+/// Parses a `--date WHEN` argument.
+fn parse_date_arg(s: &str) -> Result<i64, String> {
+    config::parse_date("--date", s)
 }
 
 /// Parses a `--timeout SECONDS` argument.
@@ -763,6 +772,35 @@ struct Cli {
                       command builds. A guest's own Path ADD/RESET edits the same list."
     )]
     path: Vec<String>,
+
+    /// Set the guest's wall clock, frozen at WHEN (a Unix time or an ISO date-time, UTC)
+    #[arg(
+        long = "date",
+        value_name = "WHEN",
+        value_parser = parse_date_arg,
+        help_heading = "Execution",
+        long_help = "Set the guest's wall clock to WHEN and keep it there, so a build that \
+                      embeds the time comes out the same each run. WHEN is Unix seconds or an \
+                      ISO date and time (2026-01-31T12:30:45, the time optional), taken as UTC; \
+                      the guest then reads UTC whatever the host's zone, so a date typed here \
+                      is the date it shows. DateStamp, GetSysTime, the battery clock and \
+                      CurrentTime all follow; ReadEClock does not (--clock-mhz makes that \
+                      deterministic). When --date is not given, SOURCE_DATE_EPOCH in the \
+                      environment does the same. A program that waits for the date to change \
+                      needs --date-advance."
+    )]
+    date: Option<i64>,
+
+    /// With --date or SOURCE_DATE_EPOCH, let the clock run on from there
+    #[arg(
+        long = "date-advance",
+        help_heading = "Execution",
+        long_help = "With --date (or SOURCE_DATE_EPOCH), start the clock at that time but let \
+                      it advance with the host's elapsed time instead of standing still, for a \
+                      program that compares dates across a Delay. The run is then no longer \
+                      byte-reproducible. An error without --date or SOURCE_DATE_EPOCH."
+    )]
+    date_advance: bool,
 
     /// Stop the run after SECONDS of host time (exit 97)
     #[arg(
@@ -1659,6 +1697,8 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
         path: cli.path,
         timeout: cli.timeout,
         max_instructions: cli.max_instructions,
+        date: cli.date,
+        date_advance: cli.date_advance.then_some(true),
         cwd: cli.cwd,
         auto_assign_root: cli.auto_assign,
         stack_size: cli.stack,
@@ -2375,6 +2415,8 @@ fn resolve(
         path: overrides.path,
         timeout: overrides.timeout,
         max_instructions: overrides.max_instructions,
+        date: overrides.date,
+        date_advance: overrides.date_advance.unwrap_or(false),
         cwd: overrides.cwd,
         auto_assign_root: overrides.auto_assign_root,
         libs_dir: libraries.libs_dir,
@@ -3526,8 +3568,49 @@ fn build_runtime_with_vfs(
     Ok(runtime)
 }
 
+/// The guest's wall clock (issue #454): `--date`/`DATE`, else
+/// `SOURCE_DATE_EPOCH` (`source_date_epoch`, as the environment holds it),
+/// else the host's. Frozen at that time unless `--date-advance`.
+fn wall_clock(
+    date: Option<i64>,
+    advance: bool,
+    source_date_epoch: Option<&str>,
+) -> Result<volamos_core::dosdate::WallClock, String> {
+    use volamos_core::dosdate::WallClock;
+    let secs = match (date, source_date_epoch) {
+        (Some(secs), _) => Some(secs),
+        // An empty variable is not set, as reproducible-build tools treat it.
+        (None, Some(value)) if !value.trim().is_empty() => {
+            // Seconds only: the variable's own definition. Clamped to what
+            // an Amiga clock holds rather than refused: it is often set
+            // ambient, by tools that use 0 or 1, for the whole environment.
+            let value = value.trim();
+            if !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "SOURCE_DATE_EPOCH expects Unix seconds, got {value:?}"
+                ));
+            }
+            let first = config::AMIGA_EPOCH_UNIX_SECS;
+            let secs = value.parse::<i64>().unwrap_or(i64::MAX);
+            Some(secs.clamp(first, first + i64::from(u32::MAX)))
+        }
+        _ => None,
+    };
+    match (secs, advance) {
+        (Some(secs), false) => Ok(WallClock::Frozen(secs)),
+        (Some(secs), true) => Ok(WallClock::From(secs)),
+        (None, true) => Err("--date-advance needs --date (or SOURCE_DATE_EPOCH)".to_string()),
+        (None, false) => Ok(WallClock::Host),
+    }
+}
+
 fn run(opts: &Options) -> Result<i32, String> {
     set_terminal_filter(opts)?;
+    volamos_core::dosdate::set_wall_clock(wall_clock(
+        opts.date,
+        opts.date_advance,
+        std::env::var("SOURCE_DATE_EPOCH").ok().as_deref(),
+    )?);
     // Before anything is read or loaded: these depend only on the
     // flags, and a run that violates any of them fails much later in a
     // way that does not point at them. --jit is checked before
@@ -5614,6 +5697,47 @@ mod tests {
     }
 
     #[test]
+    fn the_wall_clock_comes_from_date_then_source_date_epoch_then_the_host() {
+        use volamos_core::dosdate::WallClock;
+        assert_eq!(wall_clock(None, false, None), Ok(WallClock::Host));
+        assert_eq!(wall_clock(Some(5), false, None), Ok(WallClock::Frozen(5)));
+        assert_eq!(wall_clock(Some(5), true, None), Ok(WallClock::From(5)));
+        // --date wins; the variable is only the default.
+        let secs = 1_700_000_000;
+        assert_eq!(
+            wall_clock(None, false, Some("1700000000")),
+            Ok(WallClock::Frozen(secs))
+        );
+        assert_eq!(
+            wall_clock(Some(5), false, Some("1700000000")),
+            Ok(WallClock::Frozen(5))
+        );
+        assert_eq!(
+            wall_clock(None, true, Some("1700000000")),
+            Ok(WallClock::From(secs))
+        );
+        // Empty is unset, as reproducible-build tools treat it.
+        assert_eq!(wall_clock(None, false, Some("")), Ok(WallClock::Host));
+        // The variable holds seconds, not an ISO date; --date-advance needs a date.
+        assert!(wall_clock(None, false, Some("2023-11-14")).is_err());
+        assert!(wall_clock(None, false, Some("soon")).is_err());
+        // Ambient 0 or 1 (common) is clamped to the epoch, not refused.
+        assert_eq!(
+            wall_clock(None, false, Some("0")),
+            Ok(WallClock::Frozen(252_460_800))
+        );
+        assert_eq!(
+            wall_clock(None, false, Some("1")),
+            Ok(WallClock::Frozen(252_460_800))
+        );
+        assert!(
+            wall_clock(None, true, None)
+                .unwrap_err()
+                .contains("--date-advance")
+        );
+    }
+
+    #[test]
     fn value_flag_spellings_cover_every_value_taking_flag() {
         // `split_program_boundary` consumes a value-taking flag's next
         // token; the spellings come from clap's own metadata
@@ -5634,6 +5758,7 @@ mod tests {
             "--path",
             "--timeout",
             "--max-instructions",
+            "--date",
             "--var",
             "--term-escapes",
             "--term-charset",

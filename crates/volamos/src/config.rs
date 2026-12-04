@@ -16,8 +16,8 @@
 //! `VOLUME`/`ASSIGN` (repeatable, same `NAME:value` grammar as `-V`/
 //! `-a`), `VAR` (repeatable, `NAME=VALUE` like `--var`, whitespace
 //! around its own `=` trimmed too), `CWD`, `AUTO_ASSIGN`, `STACK`/`RAM`
-//! (same `K`/`M`-suffixed syntax as the flags), `CPU`, `FPU`/`JIT`/`VERBOSE`/`SNOOP` (`true`/
-//! `false`), `TERM_ESCAPES`/`TERM_CHARSET` (`auto`/`on`/`off`), `KEY`
+//! (same `K`/`M`-suffixed syntax as the flags), `CPU`, `FPU`/`JIT`/`VERBOSE`/`SNOOP`/`DATE_ADVANCE`
+//! (`true`/`false`), `DATE` (Unix seconds or an ISO date-time, issue #454), `TERM_ESCAPES`/`TERM_CHARSET` (`auto`/`on`/`off`), `KEY`
 //! (repeatable, `HOSTKEY=AMIGAKEY` like `--key`). A repeated *singular* key within one file follows the same
 //! "last one wins" rule repeating a CLI flag already has. Relative
 //! `VOLUME`/`AUTO_ASSIGN` host directories resolve against **the
@@ -88,6 +88,11 @@ pub(crate) struct Overrides {
     /// `MAX_INSTRUCTIONS`/`--max-instructions`: run limits (issue #453).
     pub(crate) timeout: Option<f64>,
     pub(crate) max_instructions: Option<u64>,
+    /// `DATE`/`--date` (Unix seconds, issue #454) and `DATE_ADVANCE`/
+    /// `--date-advance`: the guest's wall clock; see
+    /// `volamos_core::dosdate::WallClock`.
+    pub(crate) date: Option<i64>,
+    pub(crate) date_advance: Option<bool>,
     pub(crate) cwd: Option<String>,
     pub(crate) auto_assign_root: Option<PathBuf>,
     pub(crate) stack_size: Option<u32>,
@@ -251,6 +256,11 @@ pub(crate) fn parse(source: &str) -> Result<Overrides, String> {
                 overrides.max_instructions =
                     Some(parse_instruction_count("MAX_INSTRUCTIONS", value).map_err(with_line)?);
             }
+            "DATE" => overrides.date = Some(parse_date("DATE", value).map_err(with_line)?),
+            "DATE_ADVANCE" => {
+                overrides.date_advance =
+                    Some(parse_bool("DATE_ADVANCE", value).map_err(with_line)?);
+            }
             "CWD" => overrides.cwd = Some(value.to_string()),
             "AUTO_ASSIGN" => overrides.auto_assign_root = Some(PathBuf::from(value)),
             "STACK" => {
@@ -365,6 +375,8 @@ pub(crate) fn merge(higher: Overrides, lower: Overrides) -> Overrides {
         path: higher.path.into_iter().chain(lower.path).collect(),
         timeout: higher.timeout.or(lower.timeout),
         max_instructions: higher.max_instructions.or(lower.max_instructions),
+        date: higher.date.or(lower.date),
+        date_advance: higher.date_advance.or(lower.date_advance),
         cwd: higher.cwd.or(lower.cwd),
         auto_assign_root: higher.auto_assign_root.or(lower.auto_assign_root),
         stack_size: higher.stack_size.or(lower.stack_size),
@@ -686,6 +698,97 @@ pub(crate) fn parse_timeout(key: &str, value: &str) -> Result<f64, String> {
     }
 }
 
+/// 1978-01-01T00:00:00Z as Unix seconds.
+pub(crate) const AMIGA_EPOCH_UNIX_SECS: i64 = (8 * 365 + 2) * 86_400;
+
+/// Parses a `DATE`/`--date` value (`key` names it in errors) to Unix
+/// seconds: a plain number of seconds since 1970-01-01 UTC (what
+/// `SOURCE_DATE_EPOCH` holds), or an ISO date and time, `2026-01-31`,
+/// `2026-01-31T12:30` or `2026-01-31T12:30:45` (a space may stand for the
+/// `T`, a trailing `Z` is allowed). An ISO value is UTC, and so is what
+/// the guest's clock then shows (see `volamos_core::dosdate::WallClock`).
+/// The date must be from 1978 to early 2114, which is what a
+/// `ULONG` count of seconds since 1978 can hold.
+pub(crate) fn parse_date(key: &str, value: &str) -> Result<i64, String> {
+    let error = || {
+        format!(
+            "{key} expects Unix seconds or an ISO date such as 2026-01-31T12:30:45, got {value:?}"
+        )
+    };
+    let v = value.trim();
+    let secs = if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+        v.parse::<i64>().map_err(|_| error())?
+    } else {
+        let v = v.strip_suffix(['Z', 'z']).unwrap_or(v);
+        let (date, time) = match v.split_once(['T', 't', ' ']) {
+            Some((d, t)) => (d, Some(t)),
+            None => (v, None),
+        };
+        let number = |s: &str, digits: usize| -> Option<i64> {
+            (s.len() == digits && s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| s.parse().ok())
+                .flatten()
+        };
+        let mut d = date.split('-');
+        let (Some(y), Some(mo), Some(da), None) = (d.next(), d.next(), d.next(), d.next()) else {
+            return Err(error());
+        };
+        let (y, mo, da) = (
+            number(y, 4).ok_or_else(error)?,
+            number(mo, 2).ok_or_else(error)?,
+            number(da, 2).ok_or_else(error)?,
+        );
+        let mut t = time.unwrap_or("00:00:00").split(':');
+        let (h, mi) = (t.next().unwrap_or(""), t.next().ok_or_else(error)?);
+        let s = t.next().unwrap_or("00");
+        if t.next().is_some() {
+            return Err(error());
+        }
+        let (h, mi, s) = (
+            number(h, 2).ok_or_else(error)?,
+            number(mi, 2).ok_or_else(error)?,
+            number(s, 2).ok_or_else(error)?,
+        );
+        if !(1..=12).contains(&mo)
+            || !(1..=days_in_month(y, mo)).contains(&da)
+            || h > 23
+            || mi > 59
+            || s > 59
+        {
+            return Err(error());
+        }
+        days_from_civil(y, mo, da) * 86_400 + h * 3600 + mi * 60 + s
+    };
+    // 1978-01-01 and a ULONG of seconds after it (to February 2114).
+    let first = AMIGA_EPOCH_UNIX_SECS;
+    if !(first..=first + i64::from(u32::MAX)).contains(&secs) {
+        return Err(format!(
+            "{key} is outside what an Amiga clock holds (1978 to 2114), got {value:?}"
+        ));
+    }
+    Ok(secs)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days from 1970-01-01 to a proleptic Gregorian date (H. Hinnant's
+/// `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 /// Parses a `MAX_INSTRUCTIONS`/`--max-instructions` value (`key` names
 /// it in errors): a positive count, optionally with a decimal `K`, `M`
 /// or `G` suffix (thousand, million, billion), as in `500M`.
@@ -750,6 +853,53 @@ mod tests {
         let merged = merge(cli, file);
         assert_eq!(merged.timeout, Some(2.5));
         assert_eq!(merged.max_instructions, Some(7));
+    }
+
+    #[test]
+    fn dates_parse_as_unix_seconds_or_iso_utc_and_must_fit_an_amiga_clock() {
+        // 2023-11-14T22:13:20Z is the well-known 1700000000.
+        assert_eq!(parse_date("D", "1700000000"), Ok(1_700_000_000));
+        assert_eq!(parse_date("D", "2023-11-14T22:13:20"), Ok(1_700_000_000));
+        assert_eq!(parse_date("D", "2023-11-14 22:13:20Z"), Ok(1_700_000_000));
+        assert_eq!(parse_date("D", "2023-11-14T22:13"), Ok(1_699_999_980));
+        assert_eq!(parse_date("D", "2023-11-14"), Ok(1_699_920_000));
+        // A leap day, and the first moment of the Amiga epoch.
+        assert_eq!(parse_date("D", "2024-02-29"), Ok(1_709_164_800));
+        assert_eq!(parse_date("D", "1978-01-01"), Ok(252_460_800));
+        for bad in [
+            "",
+            "soon",
+            "2023-13-01",
+            "2023-02-29",
+            "2023-11-14T25:00",
+            "2023-11-14T22",
+            "2023-11-14T22:13:20:01",
+            "23-11-14",
+            "2023-11",
+            "-5",
+            "1.5",
+            "1977-12-31",
+            "1900-01-01",
+            "2115-01-01",
+            "99999999999999999999",
+        ] {
+            assert!(parse_date("D", bad).is_err(), "{bad:?}");
+        }
+        assert!(parse("DATE=yesterday").unwrap_err().contains("DATE"));
+    }
+
+    #[test]
+    fn date_keys_parse_and_the_higher_source_wins() {
+        let file = parse("DATE=2023-11-14\nDATE_ADVANCE=true\n").unwrap();
+        assert_eq!(file.date, Some(1_699_920_000));
+        assert_eq!(file.date_advance, Some(true));
+        let cli = Overrides {
+            date: Some(1_700_000_000),
+            ..Default::default()
+        };
+        let merged = merge(cli, file);
+        assert_eq!(merged.date, Some(1_700_000_000));
+        assert_eq!(merged.date_advance, Some(true));
     }
 
     #[test]

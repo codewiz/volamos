@@ -8,7 +8,7 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--volumes-dir HOSTDIR] [--stack SIZE] [--ram SIZE] [--chip SIZE] [--fast SIZE]
         [--slow SIZE] [--accel SIZE] [--z3 SIZE] [--cpu MODEL]
         [--fpu|--no-fpu] [--fpsp] [--cpu-library FILE] [--timeout SECONDS]
-        [--max-instructions N] [--jit|--no-jit] [--clock-mhz N] [--sanitize]
+        [--max-instructions N] [--date WHEN [--date-advance]] [--jit|--no-jit] [--clock-mhz N] [--sanitize]
         [--sanitize-uninit] [--sanitize-lowmem] [--sanitize-wild]
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
         [--emu68-debug] [--stack-report] [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net]
@@ -818,6 +818,46 @@ for a second past the deadline, without a guest location
 (`timed out after 5s, while blocked in a library call waiting on the
 host`). The terminal is restored and the temporary `RAM:` is removed
 either way. The config keys are `TIMEOUT` and `MAX_INSTRUCTIONS`.
+
+## `--date WHEN`, `--date-advance`, `SOURCE_DATE_EPOCH`
+
+Compilers, assemblers and archivers embed the time, so the same build run
+twice is not byte-identical. `--date WHEN` sets the guest's wall clock and
+keeps it there:
+
+```sh
+volamos --date 2026-01-31T12:30:45 smake
+SOURCE_DATE_EPOCH=1769862645 volamos smake      # the same, as reproducible-build tools set it
+```
+
+- `WHEN` is Unix seconds, or an ISO date and time (`2026-01-31`,
+  `2026-01-31T12:30`, `2026-01-31T12:30:45`; a space may stand for the `T`,
+  a trailing `Z` is allowed). From 1978 to early 2114, which is what an
+  Amiga clock can hold.
+- **When `--date` is not given, `SOURCE_DATE_EPOCH` does the same** (Unix
+  seconds; an empty variable is ignored, and a value before 1978, such as
+  the `0` some tools export, is taken as 1978-01-01). `--date` wins over it.
+- **The clock stands still.** Every read of it gives `WHEN`:
+  `DateStamp`, `GetSysTime`/`TR_GETSYSTIME`, `battclock.resource`,
+  Intuition's `CurrentTime`, and the "Today" and "Tomorrow" that
+  `DateToStr` substitutes. `Delay` and the timers still wait their time; a
+  program that waits for the date to change, or times out by polling
+  `DateStamp` or `GetSysTime`, sees none pass and waits forever.
+- **`--date-advance` lets it run on** from `WHEN` with the host's elapsed
+  time, for a program that compares dates across a `Delay`. The run is then
+  no longer byte-reproducible. It is an error without `--date` or
+  `SOURCE_DATE_EPOCH`.
+- **The guest reads UTC.** A pinned clock ignores the host's time zone
+  (`loc_GMTOffset` is 0 and file dates are shown in UTC), so a date typed
+  here is the date the guest shows and two machines in different zones
+  agree. Without `--date` the clock is the host's, in the host's zone, as
+  before.
+- **`ReadEClock` is not part of it.** It counts intervals rather than
+  telling the date; `--clock-mhz` makes it deterministic.
+- File dates of a host-backed volume (`Examine`'s `fib_Date`) are still the
+  files' own times on the host.
+
+The config keys are `DATE` and `DATE_ADVANCE`.
 
 ## `--jit`, `--no-jit`
 

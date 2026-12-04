@@ -55,6 +55,8 @@ Each key mirrors a [CLI Reference](CLI-Reference.md) flag directly:
 | `JIT` | `--jit`/`--no-jit` | `true`/`false` |
 | `TIMEOUT` | `--timeout` | seconds, fractions allowed; ignored, with a note on stderr, in a run with [`--gdbserver`](CLI-Reference.md#-gdbserver-addrport) |
 | `MAX_INSTRUCTIONS` | `--max-instructions` | a count, with an optional `K`/`M`/`G` suffix |
+| `DATE` | `--date` | Unix seconds or an ISO date-time (UTC); see [`--date`](CLI-Reference.md#-date-when-date-advance-source_date_epoch) |
+| `DATE_ADVANCE` | `--date-advance` | `true`/`false` |
 | `VERBOSE` | `-v`/`--verbose` | `true`/`false` |
 | `SNOOP` | `-s`/`--snoop` | `true`/`false` |
 | `TERM_ESCAPES` | `--term-escapes` | `auto`/`on`/`off` |

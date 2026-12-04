@@ -53,7 +53,9 @@
 //! "Unlike many other dos.library functions, there is no requirement to
 //! align `ds` to a long-word boundary").
 //!
-//! Converted from the host wall clock (`std::time::SystemTime::now()`)
+//! Converted from the guest's wall clock ([`unix_now`]: the host's
+//! `std::time::SystemTime::now()` unless `--date` set another, see
+//! [`WallClock`])
 //! via a fixed day offset from the Unix epoch (1970-01-01) to the Amiga
 //! epoch (1978-01-01): 8 full years, 2 of them (1972, 1976) leap, so
 //! `2922` days -- independently cross-checked against `crate::utility`'s
@@ -64,7 +66,8 @@ use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DS_DAYS_OFFSET: u32 = 0;
 const DS_MINUTE_OFFSET: u32 = 4;
@@ -77,6 +80,68 @@ const TICKS_PER_SECOND: u32 = 50;
 /// (1978-01-01): 8 full years, 2 of them leap (1972, 1976).
 pub(crate) const UNIX_TO_AMIGA_EPOCH_DAYS: i64 = 8 * 365 + 2;
 
+/// How the guest's wall clock relates to the host's (issue #454).
+///
+/// `DateStamp`, `GetSysTime`/`TR_GETSYSTIME`, `battclock.resource`,
+/// Intuition's `CurrentTime` and `DateToStr`'s "Today" all read the one
+/// clock, so the same build run twice embeds the same time only if that
+/// clock is pinned. `ReadEClock` is not part of it: it is a counter for
+/// intervals, not a date, and `--clock-mhz` already makes it
+/// deterministic.
+///
+/// A pinned clock (anything but [`WallClock::Host`]) also reads in UTC,
+/// whatever the host's time zone: the date a user types is then the date
+/// the guest shows, and two machines in different zones agree. File
+/// dates (`Examine`) follow, so they stay comparable with `DateStamp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallClock {
+    /// The host's clock, in the host's time zone (the default).
+    Host,
+    /// Stands still at this many Unix seconds. The reproducible choice;
+    /// a program that waits for `DateStamp` to change would wait forever,
+    /// so one that does needs [`WallClock::From`].
+    Frozen(i64),
+    /// Starts at this many Unix seconds and advances with the host's
+    /// elapsed time, so `Delay`-and-compare programs keep working.
+    From(i64),
+}
+
+static WALL_CLOCK: OnceLock<(WallClock, Instant)> = OnceLock::new();
+
+/// Installs the guest's wall clock for the process. Called once, at
+/// startup, before a guest runs; a later call is ignored. It is
+/// process-wide, so a program started by `System()` shares it.
+pub fn set_wall_clock(clock: WallClock) {
+    let _ = WALL_CLOCK.set((clock, Instant::now()));
+}
+
+/// What `clock` reads, `elapsed` after it was installed, given the host's
+/// own time (`host_now`, since the Unix epoch).
+fn clock_reading(clock: WallClock, elapsed: Duration, host_now: Duration) -> Duration {
+    match clock {
+        WallClock::Host => host_now,
+        WallClock::Frozen(secs) => Duration::from_secs(secs.max(0) as u64),
+        WallClock::From(secs) => Duration::from_secs(secs.max(0) as u64) + elapsed,
+    }
+}
+
+/// The guest's time since the Unix epoch: every wall-clock read goes
+/// through here.
+pub(crate) fn unix_now() -> Duration {
+    let host_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    match WALL_CLOCK.get() {
+        None => host_now,
+        Some((clock, started)) => clock_reading(*clock, started.elapsed(), host_now),
+    }
+}
+
+/// Whether the clock is pinned (so reads in UTC, see [`WallClock`]).
+fn clock_is_pinned() -> bool {
+    matches!(WALL_CLOCK.get(), Some((c, _)) if *c != WallClock::Host)
+}
+
 /// The host's UTC offset in seconds at `unix_secs` -- positive east of
 /// Greenwich -- from `libc::localtime_r`'s `tm_gmtoff` on Unix, and
 /// `0` elsewhere (see the non-Unix arm below).
@@ -87,7 +152,7 @@ pub(crate) const UNIX_TO_AMIGA_EPOCH_DAYS: i64 = 8 * 365 + 2;
 /// on when you looked at it. `0` if the host's TZ database can't be
 /// consulted, which degrades to UTC rather than failing.
 #[cfg(unix)]
-pub(crate) fn local_offset_secs_at(unix_secs: i64) -> i64 {
+fn host_offset_secs_at(unix_secs: i64) -> i64 {
     // SAFETY: `localtime_r` writes into `tm` and reads only `t`; both
     // are owned here, and the pointer is valid for the call. The _r
     // form is used precisely because it needs no global buffer.
@@ -115,8 +180,18 @@ pub(crate) fn local_offset_secs_at(unix_secs: i64) -> i64 {
 /// a Windows host wanting local time needs `GetTimeZoneInformation`
 /// via a platform crate, which no one has asked for yet.
 #[cfg(not(unix))]
-pub(crate) fn local_offset_secs_at(_unix_secs: i64) -> i64 {
+fn host_offset_secs_at(_unix_secs: i64) -> i64 {
     0
+}
+
+/// The offset the guest's clock is in at `unix_secs`: the host's, or `0`
+/// (UTC) when the clock is pinned (see [`WallClock`]).
+pub(crate) fn local_offset_secs_at(unix_secs: i64) -> i64 {
+    if clock_is_pinned() {
+        0
+    } else {
+        host_offset_secs_at(unix_secs)
+    }
 }
 
 /// `struct Locale`'s `loc_GMTOffset` for a host UTC offset in seconds:
@@ -135,10 +210,7 @@ pub(crate) fn gmt_offset_minutes_west(offset_secs_east: i64) -> i32 {
 /// the pair has to agree, or a guest's `time()` is off by the difference
 /// (issue #298).
 pub(crate) fn current_gmt_offset_minutes_west() -> i32 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now = unix_now().as_secs() as i64;
     gmt_offset_minutes_west(local_offset_secs_at(now))
 }
 
@@ -217,9 +289,7 @@ pub(crate) fn datestamp_for_host_path(path: &std::path::Path) -> (i32, i32, i32)
 /// [`crate::dosdatestr`]'s `DateToStr`, for its `DTF_SUBST`
 /// "Today"/"Tomorrow"/"Yesterday" substitution.
 pub(crate) fn now_as_datestamp() -> (i32, i32, i32) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    let now = unix_now();
     let amiga_secs = unix_secs_to_amiga_local(now.as_secs() as i64);
     if amiga_secs < 0 {
         return (0, 0, 0);
@@ -535,6 +605,32 @@ mod tests {
         let local = now + local_offset_secs_at(now);
         let utc = local + i64::from(current_gmt_offset_minutes_west()) * 60;
         assert!((utc - now).abs() <= 1, "utc={utc} now={now}");
+    }
+
+    #[test]
+    fn a_frozen_clock_stands_still_and_a_running_one_starts_there_and_advances() {
+        let host = Duration::from_secs(1_800_000_000);
+        let started = Duration::ZERO;
+        let later = Duration::from_millis(2500);
+        assert_eq!(clock_reading(WallClock::Host, later, host), host);
+        let frozen = WallClock::Frozen(1_700_000_000);
+        assert_eq!(
+            clock_reading(frozen, started, host),
+            Duration::from_secs(1_700_000_000)
+        );
+        assert_eq!(
+            clock_reading(frozen, later, host),
+            Duration::from_secs(1_700_000_000)
+        );
+        let from = WallClock::From(1_700_000_000);
+        assert_eq!(
+            clock_reading(from, started, host),
+            Duration::from_secs(1_700_000_000)
+        );
+        assert_eq!(
+            clock_reading(from, later, host),
+            Duration::from_millis(1_700_000_002_500)
+        );
     }
 
     #[test]

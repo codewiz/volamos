@@ -1416,6 +1416,16 @@ exit 0, the same as on real Kickstart 3.1 (see the generator's
 docstring for the Copperline setup). Used by
 `crates/volamos/tests/dosseg_e2e.rs`.
 
+## Wall-clock fixture: `datetest`
+
+Writes the guest's clock to stdout as seven big-endian longwords (28
+bytes), for `--date`/`SOURCE_DATE_EPOCH` (issue #454): `DateStamp()`
+(`ds_Days`, `ds_Minute`, `ds_Tick`), `Delay(5)` and `DateStamp()` again,
+then `ReadBattClock()` from `battclock.resource` (seconds since
+1978-01-01). With the clock frozen the two stamps are equal; with
+`--date-advance` the second is later. Source of truth: `gen_datetest.py`
+(no vasm). Used by `crates/volamos/tests/date_e2e.rs`.
+
 ## `console.device` library-unit fixture: `rawkeytest`
 
 Opens `console.device` unit -1 (`CONU_LIBRARY`, no window), as the Amiga
