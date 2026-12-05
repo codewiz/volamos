@@ -365,6 +365,8 @@ enum BatchStop {
     BudgetExhausted,
     /// [`M68kCpu::preempt_deadline`] has passed.
     Preempt,
+    /// [`Watch::new_site`] is set.
+    SanitizerViolation,
 }
 
 /// Stop conditions of [`Cpu::run_watched`]. Persistent, to reuse the
@@ -386,6 +388,12 @@ struct Watch {
     /// every batch, and initially unless the start is
     /// [`WatchStart::Resume`].
     compare: bool,
+    /// The sanitizer's flag for a pending new-site violation
+    /// ([`crate::sanitize::ShadowMap::new_site_flag`]), when there is a
+    /// shadow map. When set, the run stops before the next instruction.
+    /// Tested here rather than in the batch loop's sanitizer hook, whose
+    /// code an unsanitized `--no-jit` run executes too.
+    new_site: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl M68kCpu {
@@ -623,6 +631,16 @@ impl M68kCpu {
         if watch.completed {
             watch.budget = watch.budget.saturating_sub(1);
         }
+        // Before the comparison and the budget: a step over the
+        // instruction reports the violation, and a breakpoint on the next
+        // one is still compared when the caller resumes.
+        if watch
+            .new_site
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(BatchStop::SanitizerViolation);
+        }
         if watch.compare && watch.pcs.binary_search(&self.core.pc).is_ok() {
             return Err(BatchStop::WatchedPc);
         }
@@ -682,6 +700,7 @@ impl M68kCpu {
             BatchStop::WatchedPc => StopReason::WatchedPc { pc: self.core.pc },
             BatchStop::BudgetExhausted => StopReason::BudgetExhausted,
             BatchStop::Preempt => StopReason::Preempted,
+            BatchStop::SanitizerViolation => StopReason::SanitizerViolation,
         }
     }
 
@@ -1319,6 +1338,7 @@ impl Cpu for M68kCpu {
         self.watch.budget = *budget;
         self.watch.completed = start == WatchStart::AfterTrap;
         self.watch.compare = start != WatchStart::Resume;
+        self.watch.new_site = mem.shadow().map(crate::sanitize::ShadowMap::new_site_flag);
         self.watch.active = true;
         self.refresh_limited();
         let stop = self.run(mem);

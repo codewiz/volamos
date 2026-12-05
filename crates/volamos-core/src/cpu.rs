@@ -129,6 +129,11 @@ pub enum StopReason {
     /// [`Cpu::run_watched`] retired as many instructions as its budget
     /// allowed.
     BudgetExhausted,
+    /// [`Cpu::run_watched`] retired an instruction that made the sanitizer
+    /// record a violation at a new site
+    /// ([`crate::sanitize::ShadowMap::take_new_site`]). [`Cpu::pc`] is the
+    /// next instruction, which has not executed.
+    SanitizerViolation,
 }
 
 /// How a [`Cpu::run_watched`] call treats the address it starts at.
@@ -276,7 +281,9 @@ pub trait Cpu {
     /// would hide the bugs it is used to find. An implementation must not
     /// slow down `run`, the hot path of every ordinary run.
     ///
-    /// [`RunLimits`] apply as they do to `run`.
+    /// [`RunLimits`] apply as they do to `run`. With a sanitizer, an
+    /// instruction that makes a violation at a new site stops the run
+    /// before the next one ([`StopReason::SanitizerViolation`]).
     fn run_watched(
         &mut self,
         mem: &mut Self::Memory,
