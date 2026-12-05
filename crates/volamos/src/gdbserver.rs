@@ -45,6 +45,10 @@
 //! memory in the state of the failure. The error still ends the run when
 //! gdb detaches or continues.
 //!
+//! Under `--sanitize`, an instruction's first violation at each PC is
+//! reported as `SIGSEGV` after the instruction ([`DebugStop::Violation`]);
+//! the program can continue.
+//!
 //! # Starting without gdb
 //!
 //! With `--gdbserver-nowait` ([`Start::AtOnce`]) the program starts
@@ -398,6 +402,8 @@ struct Debugger<'a> {
     /// The program's own hunks, for `monitor segments`. Empty when the
     /// program was loaded through `LoadSeg`.
     program: &'a [(HunkKind, Segment)],
+    /// See [`Layout::located`].
+    located: Option<(&'a HunkFile, &'a LoadResult)>,
     /// Sorted, so that [`Cpu::run_watched`] need not sort its copy.
     breakpoints: Vec<u32>,
     resume: Resume,
@@ -450,6 +456,14 @@ impl Debugger<'_> {
                 Ok(DebugStop::BudgetExhausted) if self.resume == Resume::Continue => continue,
                 Ok(DebugStop::BudgetExhausted) => SingleThreadStopReason::DoneStep,
                 Ok(DebugStop::Breakpoint { .. }) => SingleThreadStopReason::SwBreak(()),
+                // The program can continue: the violation is also in the
+                // report at exit.
+                Ok(DebugStop::Violation(violation)) => {
+                    // After what the guest printed before the access.
+                    let _ = self.out.flush();
+                    print_violation(&violation, self.located);
+                    SingleThreadStopReason::Signal(Signal::SIGSEGV)
+                }
                 Ok(DebugStop::Exited(code)) => {
                     self.ended = Some(Ok(code));
                     // The protocol carries only the low byte of the exit
@@ -497,6 +511,20 @@ impl Debugger<'_> {
             put_back_host_break();
         }
     }
+}
+
+/// Prints a sanitizer violation the program stopped at, with its source
+/// location when `located` can give one, as the report at exit does.
+fn print_violation(
+    violation: &volamos_core::sanitize::Violation,
+    located: Option<(&HunkFile, &LoadResult)>,
+) {
+    let at = located
+        .and_then(|(file, load)| load.lookup_location(file, violation.pc))
+        .map_or_else(String::new, |loc| {
+            format!(" (at {})", crate::format_location(&loc))
+        });
+    eprintln!("volamos: gdbserver: sanitizer: {violation}{at}");
 }
 
 /// The signal reported to gdb for a run that ended in `error`.
@@ -1080,6 +1108,7 @@ pub fn serve(
         program: program
             .map(|(file, load)| program_segments(file, load))
             .unwrap_or_default(),
+        located: program,
         symbols: program
             .map(|(file, load)| {
                 debugelf::build_all(
@@ -1213,9 +1242,12 @@ pub fn serve(
 }
 
 /// The program's load addresses, reported to gdb in every session.
-struct Layout {
+struct Layout<'a> {
     offsets: Option<ProgramOffsets>,
     program: Vec<(HunkKind, Segment)>,
+    /// The program and where it was loaded, to name the source line of a
+    /// sanitizer violation. None when it was loaded through `LoadSeg`.
+    located: Option<(&'a HunkFile, &'a LoadResult)>,
     /// The program's debug information as ELF files, for gdb to fetch: see
     /// [`volamos_core::debugelf`]. None when the program has no line
     /// information, or was loaded through `LoadSeg`.
@@ -1247,7 +1279,7 @@ fn session(
     trace: &mut dyn FnMut(&TraceEvent),
     gdb: GdbConnection,
     ended: Option<Result<i32, RuntimeError>>,
-    layout: &Layout,
+    layout: &Layout<'_>,
 ) -> SessionEnd {
     // A Ctrl-C sent to the running program before gdb stopped it is held
     // for it. A run that has ended has no program left to deliver it to.
@@ -1260,6 +1292,7 @@ fn session(
         symbols: &layout.symbols,
         symbols_open: vec![0; layout.symbols.len()],
         program: &layout.program,
+        located: layout.located,
         breakpoints: Vec::new(),
         resume: Resume::Continue,
         ended,
@@ -1336,6 +1369,8 @@ fn leave_stub(
     };
     match runtime.run_debug(out, Some(trace), &mut limits) {
         Ok(DebugStop::Exited(code)) => Some(Ok(code)),
+        // No violation stop: a stub's trap is the runtime's, like a library
+        // call, and what it records is only in the report at exit.
         Ok(_) => None,
         Err(error) => Some(Err(error)),
     }
@@ -1649,6 +1684,9 @@ pub fn run_to(
                 return None;
             }
             Ok(DebugStop::BudgetExhausted) => {}
+            // In the code that runs before the program's, which gdb has not
+            // attached to yet: said, and the run goes on.
+            Ok(DebugStop::Violation(violation)) => print_violation(&violation, None),
             Ok(DebugStop::Exited(code)) => return Some(Ok(code)),
             Err(error) => return Some(Err(error)),
         }

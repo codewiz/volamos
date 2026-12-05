@@ -361,6 +361,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The maximum number of distinct violations [`ShadowMap`] will retain.
 /// Once the log reaches this size, further distinct violations are
@@ -589,7 +591,7 @@ pub enum ViolationKind {
 /// exact combination was seen, so a violation inside a tight guest loop
 /// is reported once with an honest count instead of flooding the log
 /// with copies of the same finding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Violation {
     /// The guest program counter of the instruction (or, for a
     /// host-side library handler's access, the library call site) that
@@ -888,6 +890,30 @@ pub struct ShadowMap {
     /// the registers' own loads from `Uninit` memory still report, as
     /// does an `Unaddressable` dummy word.
     movem_dummy_read: Cell<Option<u32>>,
+    /// Whether [`Self::sites`] is kept: set for a run a debugger can attach
+    /// to (`--gdbserver`) from its start, so that a site hit before one
+    /// attached is not new to it.
+    pub track_sites: bool,
+    /// Whether a debugger stops the program at a violation: set by the
+    /// runtime while one is attached (see [`Self::set_stop_on_new_site`]).
+    stop_on_new_site: bool,
+    /// Every PC a violation was recorded at, the suppressed ones past
+    /// [`MAX_VIOLATIONS`] included. Not capped, as there are no more of
+    /// them than instructions in the program. `RefCell`-wrapped for the
+    /// same reason as `violations`.
+    sites: RefCell<HashSet<u32>>,
+    /// The PC [`Self::sites`] was last given: a bad access repeated in a
+    /// loop costs a comparison, not a hash insert.
+    last_site: Cell<Option<u32>>,
+    /// The first violation at each new PC while [`Self::stop_on_new_site`]
+    /// is set, in order, until the debugger takes it
+    /// ([`Self::take_new_site`]). `RefCell`-wrapped for the same reason as
+    /// `violations`.
+    new_sites: RefCell<VecDeque<Violation>>,
+    /// Set while [`Self::new_sites`] is not empty; shared with the CPU,
+    /// which cannot reach the shadow map between instructions
+    /// ([`Self::new_site_flag`]).
+    new_site_flag: Arc<AtomicBool>,
 }
 
 /// One run of shadowed guest memory: `bytes[i]` is the shadow of guest
@@ -947,6 +973,12 @@ impl ShadowMap {
             ignored_pcs: HashSet::new(),
             clr_dummy_read_pending: Cell::new(false),
             movem_dummy_read: Cell::new(None),
+            track_sites: false,
+            stop_on_new_site: false,
+            sites: RefCell::new(HashSet::new()),
+            last_site: Cell::new(None),
+            new_sites: RefCell::new(VecDeque::new()),
+            new_site_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1456,6 +1488,18 @@ impl ShadowMap {
     /// answer per byte; see [`Self::check_write`] for why it is a return
     /// value rather than something they observe for themselves.
     fn push_violation(&self, key: ViolationKey, violation: Violation) -> bool {
+        // Before the log's cap: a PC first seen after the log is full is a
+        // new site all the same. One seen while no debugger was attached
+        // is not.
+        let pc = violation.pc;
+        if self.track_sites
+            && self.last_site.replace(Some(pc)) != Some(pc)
+            && self.sites.borrow_mut().insert(pc)
+            && self.stop_on_new_site
+        {
+            self.new_sites.borrow_mut().push_back(violation);
+            self.new_site_flag.store(true, Ordering::Relaxed);
+        }
         let mut index = self.index.borrow_mut();
         let mut violations = self.violations.borrow_mut();
         if let Some(&i) = index.get(&key) {
@@ -1470,6 +1514,50 @@ impl ShadowMap {
         violations.push(violation);
         index.insert(key, i);
         true
+    }
+
+    /// With `on`, a debugger stops at the first violation at each PC (each
+    /// site of the report): [`Self::take_new_site`] returns it. The runtime
+    /// sets this while a debugger is attached, and clears it otherwise,
+    /// which also drops the pending ones: a debugger that attaches later
+    /// does not stop at a violation from before.
+    pub fn set_stop_on_new_site(&mut self, on: bool) {
+        // A run a debugger attaches to tracks its sites from then on, if
+        // it did not from its start.
+        self.track_sites |= on;
+        self.stop_on_new_site = on;
+        if !on {
+            self.drop_new_sites();
+        }
+    }
+
+    /// Whether a new-site violation is pending.
+    #[cfg(test)]
+    fn has_new_site(&self) -> bool {
+        !self.new_sites.borrow().is_empty()
+    }
+
+    /// The oldest pending first violation at a new PC (see
+    /// [`Self::set_stop_on_new_site`]).
+    pub fn take_new_site(&self) -> Option<Violation> {
+        let mut pending = self.new_sites.borrow_mut();
+        let violation = pending.pop_front();
+        self.new_site_flag
+            .store(!pending.is_empty(), Ordering::Relaxed);
+        violation
+    }
+
+    /// Drops the pending new-site violations: those of a library call,
+    /// which a debugger does not stop at.
+    pub fn drop_new_sites(&self) {
+        self.new_sites.borrow_mut().clear();
+        self.new_site_flag.store(false, Ordering::Relaxed);
+    }
+
+    /// Set while a new-site violation is pending; shared with the CPU,
+    /// which cannot reach the shadow map between instructions.
+    pub fn new_site_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.new_site_flag)
     }
 
     /// Checks one byte about to be read at `addr`, recording an
@@ -3582,6 +3670,82 @@ mod tests {
         shadow.report_wild = true;
         shadow.set_current_pc(0x500);
         shadow
+    }
+
+    #[test]
+    fn a_debugger_is_given_the_first_violation_of_each_site_only() {
+        let mut shadow = access_shadow();
+        shadow.set_stop_on_new_site(true);
+
+        shadow.check_guest_access(8, 2, false);
+        let first = shadow.take_new_site().expect("a new site");
+        assert_eq!((first.pc, first.addr), (0x500, 8));
+        assert!(!shadow.has_new_site(), "taken");
+
+        // The same instruction again, and at another address: the site
+        // already stopped.
+        shadow.check_guest_access(8, 2, false);
+        shadow.check_guest_access(10, 2, false);
+        assert_eq!(shadow.take_new_site(), None);
+
+        shadow.set_current_pc(0x504);
+        shadow.check_guest_access(10, 2, false);
+        assert_eq!(shadow.take_new_site().map(|v| v.pc), Some(0x504));
+        assert_eq!(shadow.violation_count(), 4, "all are still reported");
+    }
+
+    #[test]
+    fn new_sites_pending_together_are_taken_in_order() {
+        let mut shadow = access_shadow();
+        shadow.set_stop_on_new_site(true);
+        shadow.check_guest_access(8, 2, false);
+        shadow.set_current_pc(0x504);
+        shadow.check_guest_access(8, 2, false);
+
+        let flag = shadow.new_site_flag();
+        assert_eq!(shadow.take_new_site().map(|v| v.pc), Some(0x500));
+        assert!(flag.load(Ordering::Relaxed), "one is still pending");
+        assert_eq!(shadow.take_new_site().map(|v| v.pc), Some(0x504));
+        assert!(!flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_new_site_after_the_log_is_full_still_stops() {
+        let mut shadow = access_shadow();
+        shadow.set_stop_on_new_site(true);
+        // One instruction fills the log, as a loop over a buffer can.
+        for addr in 0..MAX_VIOLATIONS as u32 {
+            shadow.check_guest_access(addr % 0x200, 1, addr >= 0x200);
+        }
+        while shadow.take_new_site().is_some() {}
+
+        shadow.set_current_pc(0x504);
+        shadow.check_guest_access(8, 2, true);
+        assert!(shadow.suppressed_count() > 0, "past the cap");
+        assert_eq!(shadow.take_new_site().map(|v| v.pc), Some(0x504));
+    }
+
+    #[test]
+    fn without_a_debugger_no_violation_is_pending() {
+        // A run a debugger can attach to, which tracks the sites.
+        let mut shadow = access_shadow();
+        shadow.track_sites = true;
+        shadow.check_guest_access(8, 2, false);
+        assert!(!shadow.has_new_site());
+
+        // Turning the stops off drops the pending ones: a debugger that
+        // attaches later does not stop at them.
+        shadow.set_stop_on_new_site(true);
+        shadow.set_current_pc(0x504);
+        shadow.check_guest_access(8, 2, false);
+        shadow.set_stop_on_new_site(false);
+        shadow.set_stop_on_new_site(true);
+        assert_eq!(shadow.take_new_site(), None);
+
+        // Nor at a site first hit while it was not attached.
+        shadow.set_current_pc(0x500);
+        shadow.check_guest_access(12, 2, false);
+        assert_eq!(shadow.take_new_site(), None);
     }
 
     #[test]

@@ -3890,6 +3890,11 @@ fn run(opts: &Options) -> Result<i32, String> {
     }
     let run_result = match opts.gdbserver {
         Some(listen) => {
+            // gdb stops at a sanitizer violation at a PC not hit before,
+            // from the program's start on.
+            if let Some(shadow) = runtime.memory_mut().shadow_mut() {
+                shadow.track_sites = true;
+            }
             // The overlay path has no `LoadResult`: gdb then gets no
             // offsets, and its symbols keep the hunk file's own addresses.
             let link_map = read_link_map(Path::new(&opts.program));

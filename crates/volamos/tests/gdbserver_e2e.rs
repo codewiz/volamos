@@ -26,6 +26,21 @@ const ILLEGAL_PROGRAM: [u16; 2] = [0x7005, 0x4AFC];
 /// `addq.l #1,d0 ; bra.s *-2` -- counts in D0, forever.
 const COUNT_PROGRAM: [u16; 2] = [0x5280, 0x60FC];
 
+/// Reads through a NULL pointer at two places, the first one twice, and
+/// returns 7.
+///
+/// ```text
+///         moveq   #1,d2
+/// loop:   move.w  8.w,d1          ; a site, run twice
+///         dbra    d2,loop
+///         move.w  10.w,d1         ; another site
+///         moveq   #7,d0
+///         rts
+/// ```
+const NULL_READ_PROGRAM: [u16; 9] = [
+    0x7401, 0x3238, 0x0008, 0x51CA, 0xFFFA, 0x3238, 0x000A, 0x7007, 0x4E75,
+];
+
 /// Sleeps in `dos.library`'s `Delay(10)`, a fifth of a second, forever:
 /// three instructions of its own between two calls.
 ///
@@ -458,6 +473,114 @@ fn a_runtime_error_stops_in_gdb_as_a_signal_and_still_ends_the_run() {
 }
 
 #[test]
+fn a_sanitizer_violation_stops_in_gdb_once_per_site_and_the_program_goes_on() {
+    let dir = TempDir::new("violation");
+    let program = dir.write("null", &hunk_file(&NULL_READ_PROGRAM, 0, 0));
+    let mut gdb = Session::start_with(&["--sanitize-lowmem", "--gdbserver", "0"], &program, &[]);
+    let start = gdb.register(REG_PC);
+
+    // The read has happened: the program counter is past it.
+    assert_eq!(stop_signal(&gdb.request("c")), SIGSEGV);
+    assert_eq!(gdb.register(REG_PC), start + 6);
+    // The loop runs the same read again without a stop, to the next site.
+    assert_eq!(stop_signal(&gdb.request("c")), SIGSEGV);
+    assert_eq!(gdb.register(REG_PC), start + 14);
+    assert_eq!(gdb.request("c"), "W07");
+
+    let (code, _, stderr) = gdb.finish();
+    assert_eq!(code, Some(99), "the violations still fail the run");
+    let stops: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("volamos: gdbserver: sanitizer: invalid 2-byte read at "))
+        .collect();
+    assert_eq!(
+        stops.len(),
+        2,
+        "one line per stop, when it happens: {stderr:?}"
+    );
+    assert!(stops[0].contains("at 0x00000008"), "{stderr:?}");
+    assert!(
+        stderr.contains("sanitizer: 2 site(s), 3 violation(s):"),
+        "and the report at exit: {stderr:?}"
+    );
+}
+
+#[test]
+fn a_violation_in_a_library_calls_own_access_is_only_reported_at_exit() {
+    // Has its own name, 8 bytes with the NUL, written into a 4-byte
+    // block: the overrun is `GetProgramName`'s, not an instruction's.
+    //
+    //         move.l  4.w,a6
+    //         moveq   #4,d0
+    //         moveq   #0,d1
+    //         jsr     -198(a6)        ; AllocMem
+    //         move.l  d0,d5
+    //         lea     dosname(pc),a1
+    //         moveq   #0,d0
+    //         jsr     -552(a6)        ; OpenLibrary
+    //         move.l  d0,a6
+    //         move.l  d5,d1
+    //         moveq   #64,d2
+    //         jsr     -576(a6)        ; GetProgramName
+    //         moveq   #7,d0
+    //         rts
+    // dosname: dc.b   "dos.library",0
+    let dir = TempDir::new("violation-call");
+    let program = dir.write(
+        "overrun",
+        &hunk_file(
+            &[
+                0x2C78, 0x0004, 0x7004, 0x7200, 0x4EAE, 0xFF3A, 0x2A00, 0x43FA, 0x0016, 0x7000,
+                0x4EAE, 0xFDD8, 0x2C40, 0x2205, 0x7440, 0x4EAE, 0xFDC0, 0x7007, 0x4E75, 0x646F,
+                0x732E, 0x6C69, 0x6272, 0x6172, 0x7900,
+            ],
+            0,
+            0,
+        ),
+    );
+    let mut gdb = Session::start_with(&["--sanitize", "--gdbserver", "0"], &program, &[]);
+
+    assert_eq!(gdb.request("c"), "W07", "no stop");
+
+    let (code, _, stderr) = gdb.finish();
+    assert_eq!(code, Some(99), "the violation still fails the run");
+    assert!(
+        !stderr.contains("volamos: gdbserver: sanitizer:"),
+        "{stderr:?}"
+    );
+    assert!(
+        stderr.contains("sanitizer: 1 site(s)"),
+        "it is in the report at exit: {stderr:?}"
+    );
+}
+
+#[test]
+fn a_step_over_an_instruction_with_a_violation_stops_as_the_violation() {
+    let dir = TempDir::new("violation-step");
+    let program = dir.write("null", &hunk_file(&NULL_READ_PROGRAM, 0, 0));
+    let mut gdb = Session::start_with(&["--sanitize-lowmem", "--gdbserver", "0"], &program, &[]);
+    let start = gdb.register(REG_PC);
+
+    assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+    assert_eq!(stop_signal(&gdb.request("s")), SIGSEGV);
+    assert_eq!(gdb.register(REG_PC), start + 6, "the step is complete");
+    assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+    assert_eq!(gdb.register(REG_PC), start + 2, "back at the loop");
+
+    gdb.send("k");
+    assert_eq!(gdb.finish().0, Some(98));
+}
+
+#[test]
+fn without_a_sanitizer_a_null_read_does_not_stop() {
+    let dir = TempDir::new("violation-off");
+    let mut gdb = Session::start(&dir.write("null", &hunk_file(&NULL_READ_PROGRAM, 0, 0)));
+
+    assert_eq!(gdb.request("c"), "W07");
+    assert_eq!(gdb.finish().0, Some(7));
+}
+
+#[test]
 fn a_library_call_that_fails_stops_in_gdb_on_the_calls_vector() {
     // movea.l 4.w,a6; jsr -24(a6); rts: exec.library's fourth vector is
     // reserved, and nothing services it.
@@ -813,6 +936,30 @@ fn without_waiting_a_program_nobody_debugs_runs_to_its_end() {
         "{stderr:?}"
     );
     assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+}
+
+#[test]
+fn without_waiting_a_violation_nobody_debugs_is_only_reported() {
+    let dir = TempDir::new("nowait-violation");
+    let program = dir.write("null", &hunk_file(&NULL_READ_PROGRAM, 0, 0));
+
+    let out = volamos()
+        .arg("--sanitize-lowmem")
+        .args(NOWAIT)
+        .arg(&program)
+        .output()
+        .expect("run volamos");
+
+    assert_eq!(out.status.code(), Some(99));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("volamos: gdbserver: sanitizer:"),
+        "no stop: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("sanitizer: 2 site(s), 3 violation(s):"),
+        "{stderr:?}"
+    );
 }
 
 #[test]
