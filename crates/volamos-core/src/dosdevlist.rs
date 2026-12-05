@@ -1,4 +1,4 @@
-//! `dos.library` `LockDosList`/`NextDosEntry`/`UnLockDosList`: read-only
+//! `dos.library` `LockDosList`/`AttemptLockDosList`/`NextDosEntry`/`UnLockDosList`: read-only
 //! iteration of the device list.
 //!
 //! Found missing while running the real Workbench 3.1.4 `C:/Info`
@@ -360,6 +360,16 @@ fn lock_dos_list_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     Ok(())
 }
 
+/// `AttemptLockDosList` (`D1` = flags). The same as `LockDosList`: the
+/// list is never busy here (see the module docs' locking model), so the
+/// "busy, return NULL" arm of the NDK 3.2 autodoc never applies and the
+/// only NULL is a full guest heap.
+fn attempt_lock_dos_list_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    lock_dos_list_handler(ctx)
+}
+
 /// `NextDosEntry` (`D1` = previous `DosList*`/handle, `D2` = flags).
 /// `D0` = the next entry whose `dol_Type` matches `flags`, or `0` at the
 /// end of the list.
@@ -435,6 +445,16 @@ pub fn register_dosdevlist_handlers<C: Cpu + 'static>(
             lock_dos_list_handler::<C>,
         )
         .unwrap_or_else(|e| panic!("LockDosList should be in DOS_LVOS: {e}"));
+    table
+        .register_by_name(
+            mem,
+            DOS_LIBRARY_BASE,
+            DOS_LVOS,
+            "dos.library",
+            "AttemptLockDosList",
+            attempt_lock_dos_list_handler::<C>,
+        )
+        .unwrap_or_else(|e| panic!("AttemptLockDosList should be in DOS_LVOS: {e}"));
     table
         .register_by_name(
             mem,

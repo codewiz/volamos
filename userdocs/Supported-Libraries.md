@@ -213,7 +213,7 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   argument, as on real Kickstart 3.1, which is also what the checked
   behaviour of `%X`/`%O` (zero-padded, low digits kept, hex uppercase)
   and `%I`/`%U` (space-padded, never truncated) comes from.
-- The `DosList`: `LockDosList` (which nests, as on AmigaOS)/`UnLockDosList`/
+- The `DosList`: `LockDosList` and `AttemptLockDosList` (which nest, as on AmigaOS; the list is never busy here)/`UnLockDosList`/
   `FindDosEntry`/`Info`.
   `Info` and `ACTION_DISK_INFO`/`ACTION_INFO` report the real size and
   free space of the host filesystem behind the volume (in 512-byte
