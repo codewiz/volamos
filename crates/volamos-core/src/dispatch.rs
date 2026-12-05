@@ -1318,15 +1318,23 @@ impl fmt::Display for DispatchError {
                 pc,
                 opcode,
                 candidates,
-            } => {
-                write!(
+            } => match candidates.as_slice() {
+                [(name, offset)] if name.contains('/') => write!(
                     f,
-                    "unhandled library call: opcode {opcode:#06x} at {pc:#010x}"
-                )?;
-                if candidates.is_empty() {
-                    write!(f, " (no known library base nearby)")
-                } else {
-                    write!(f, " (candidates: ")?;
+                    "unhandled library call: {name} ({offset:+}) is not implemented \
+                         (opcode {opcode:#06x} at {pc:#010x})"
+                ),
+                [] => write!(
+                    f,
+                    "unhandled library call: opcode {opcode:#06x} at {pc:#010x} \
+                         (no known library base nearby)"
+                ),
+                _ => {
+                    write!(
+                        f,
+                        "unhandled library call: opcode {opcode:#06x} at {pc:#010x} \
+                             (candidates: "
+                    )?;
                     for (i, (lib, offset)) in candidates.iter().enumerate() {
                         if i > 0 {
                             write!(f, ", ")?;
@@ -1335,7 +1343,7 @@ impl fmt::Display for DispatchError {
                     }
                     write!(f, ")")
                 }
-            }
+            },
             DispatchError::HandlerFailed {
                 library,
                 lvo,
@@ -1603,6 +1611,38 @@ impl<C: Cpu> LibraryTable<C> {
         self.copy_mem_bytes
     }
 
+    /// Which library calls an unregistered slot at `pc` could be. `pc` is
+    /// an address in the jump-table region, so it is a call into library
+    /// `base` only if `pc - base` is one of that library's LVOs. Every
+    /// base is tried, and a base whose table names the function at that
+    /// offset is a real match; the rest are arithmetic that happens to
+    /// give a number (the same `pc` is some small offset from every other
+    /// base). When any base names the call, only those are returned, so
+    /// the diagnostic names the function the guest called. Otherwise (no
+    /// table, or no LVO there) every base is listed with its raw offset.
+    fn unknown_call_candidates(&self, pc: u32) -> Vec<(String, i32)> {
+        let all: Vec<(String, i32, bool)> = self
+            .bases
+            .iter()
+            .map(|(lib, &base)| {
+                let offset = pc as i64 as i32 - base as i32;
+                match self
+                    .tables
+                    .get(&base)
+                    .and_then(|table| find_by_lvo(table, offset))
+                {
+                    Some(found) => (format!("{lib}/{}", found.name), offset, true),
+                    None => (lib.clone(), offset, false),
+                }
+            })
+            .collect();
+        let named = all.iter().any(|(_, _, named)| *named);
+        all.into_iter()
+            .filter(|(_, _, is_named)| *is_named || !named)
+            .map(|(label, offset, _)| (label, offset))
+            .collect()
+    }
+
     fn dispatch(
         &mut self,
         opcode: u16,
@@ -1611,23 +1651,7 @@ impl<C: Cpu> LibraryTable<C> {
         let pc = ctx.pc;
         let slot = opcode & 0x0FFF;
         let Some(entry) = self.slots.get_mut(&slot) else {
-            let candidates = self
-                .bases
-                .iter()
-                .map(|(lib, &base)| {
-                    let offset = pc as i64 as i32 - base as i32;
-                    // Resolve through this base's LVO table, if it has one,
-                    // so the diagnostic can name the function the guest
-                    // was trying to call instead of just an offset.
-                    let label = self
-                        .tables
-                        .get(&base)
-                        .and_then(|table| find_by_lvo(table, offset))
-                        .map(|found| format!("{lib}/{}", found.name))
-                        .unwrap_or_else(|| lib.clone());
-                    (label, offset)
-                })
-                .collect();
+            let candidates = self.unknown_call_candidates(pc);
             return Err(DispatchError::UnknownCall {
                 pc,
                 opcode,
@@ -7541,12 +7565,23 @@ mod tests {
         let mut out = Vec::new();
         let err = rt.run(&mut out, None).unwrap_err();
         match err {
-            RuntimeError::Dispatch(DispatchError::UnknownCall { candidates, .. }) => {
+            RuntimeError::Dispatch(call) => {
+                let DispatchError::UnknownCall { candidates, .. } = &call else {
+                    panic!("expected UnknownCall, got {call:?}");
+                };
+                // The same pc is a plausible small offset from every other
+                // base; only the one whose table names it is listed (#538).
+                assert_eq!(
+                    candidates,
+                    &[("dos.library/SetOwner".to_string(), -996)],
+                    "expected only the dos.library/SetOwner (-996) candidate"
+                );
+                let message = call.to_string();
                 assert!(
-                    candidates
-                        .iter()
-                        .any(|(lib, offset)| lib == "dos.library/SetOwner" && *offset == -996),
-                    "expected a dos.library/SetOwner (-996) candidate, got {candidates:?}"
+                    message.starts_with(
+                        "unhandled library call: dos.library/SetOwner (-996) is not implemented"
+                    ),
+                    "got {message}"
                 );
             }
             other => panic!("expected UnknownCall, got {other:?}"),
