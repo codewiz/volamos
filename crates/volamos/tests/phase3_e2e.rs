@@ -212,3 +212,20 @@ fn cache_flag_is_a_harmless_no_op_on_the_default_68000_and_without_clock_mhz() {
     assert!(output.status.success(), "stderr: {}", stderr_of(&output));
     assert_eq!(stdout_of(&output), "foo \n");
 }
+
+/// `AttemptLockDosList` was unregistered: a guest calling it jumped into the
+/// empty jump table and stopped as an unknown call (#538).
+#[test]
+fn attempt_lock_dos_list_grants_the_lock() {
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/attemptlock");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .arg(fixture)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

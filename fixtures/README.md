@@ -1429,6 +1429,14 @@ the exit code is the number of checks that failed (0).
 Source of truth:
 `gen_consoletask.py` (no vasm). Used by `crates/volamos/tests/workbench_e2e.rs`.
 
+## DosList fixture: `attemptlock`
+
+`AttemptLockDosList(LDF_READ|LDF_DEVICES|LDF_VOLUMES|LDF_ASSIGNS)`, then
+`NextDosEntry` and `UnLockDosList`, as bebboscp calls them (issue #538).
+The exit code is 0 if the lock was granted, 1 if it returned NULL.
+Source of truth: `gen_attemptlock.py` (no vasm). Used by
+`crates/volamos/tests/phase3_e2e.rs`.
+
 ## `ExAll` hook fixture: `exalltest`
 
 `ExAll` on `TEST:d` with an `eac_MatchFunc` hook (issue #522). The hook keeps files and drops
