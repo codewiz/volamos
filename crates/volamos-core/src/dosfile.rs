@@ -640,6 +640,11 @@ pub struct DosState {
     /// packet, then calls `FreeDosObject` itself -- see `dospkt.rs`'s
     /// `handle_fs_packet` doc for the packet sequence).
     pub(crate) dos_object_filehandles: HashSet<u32>,
+    /// `FileHandle` addresses of the host files open with an exclusive
+    /// lock: opened with `MODE_NEWFILE`, or changed to it by `ChangeMode`.
+    /// `Lock` on such a file is denied -- see [`crate::doslock`]'s module
+    /// docs.
+    pub(crate) exclusive_handles: HashSet<u32>,
 
     // --- `PIPE:` (issue #264). Methods live in `crate::dospipe`.
     /// Open channels, by case-folded name.
@@ -709,6 +714,7 @@ impl DosState {
             volume_nodes: HashMap::new(),
             fs_buffers: 30,
             dos_object_filehandles: HashSet::new(),
+            exclusive_handles: HashSet::new(),
             pipes: HashMap::new(),
             next_pipe_id: 0,
             pipe_write_progress: HashMap::new(),
@@ -905,6 +911,9 @@ impl DosState {
         let addr = self.alloc_file_handle(heap, mem, false)?;
         self.handles
             .insert(addr, HostHandle::HostFile(file, amiga_path, host_path));
+        if access_mode == MODE_NEWFILE {
+            self.exclusive_handles.insert(addr);
+        }
         Ok(bptr_from_addr(addr))
     }
 
@@ -1034,6 +1043,11 @@ impl DosState {
             fh_addr,
             HostHandle::HostFile(file, resolved.amiga_path, resolved.host_path),
         );
+        if access_mode == MODE_NEWFILE {
+            self.exclusive_handles.insert(fh_addr);
+        } else {
+            self.exclusive_handles.remove(&fh_addr);
+        }
         Ok(())
     }
 
@@ -1170,6 +1184,7 @@ impl DosState {
             return true;
         }
         if let Some(handle) = self.handles.remove(&addr) {
+            self.exclusive_handles.remove(&addr);
             if let HostHandle::Pipe { channel, end } = handle {
                 self.close_pipe(&channel, end);
                 // A task blocked mid-write on this handle left how far it
@@ -2435,6 +2450,7 @@ fn free_dos_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         DOS_FILEHANDLE => {
             ctx.dos.dos_object_filehandles.remove(&addr);
             ctx.dos.handles.remove(&addr);
+            ctx.dos.exclusive_handles.remove(&addr);
             free_dos_block(ctx, addr)
         }
         DOS_EXALLCONTROL | DOS_FIB | DOS_RDARGS => free_dos_block(ctx, addr),
