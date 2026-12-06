@@ -1310,6 +1310,17 @@ exit status fails the run. A program started with `System()` or
 `Execute()` from inside the run still returns its own code to its
 caller.
 
+Under [`--gdbserver`](#-gdbserver-addrport), the first violation of
+each site (each PC of the report) also stops the program in gdb, as
+`SIGSEGV`, with the violation printed to stderr at that moment. The
+access has happened: gdb shows the next instruction, usually on the
+same source line, or the next one when the instruction was the last of
+its line. Repeats of a site (a bad access in a loop) do not stop again,
+and `continue` runs on; the report at exit and the exit status are the
+same as without gdb. A new site still stops once the report holds its
+maximum of 1000 entries, but the report then counts it only among the
+suppressed violations.
+
 !!! note "Verified against real software"
     `--sanitize` runs the real PhxAss assembler, real pLhA listing a
     102-file archive, and the real SAS/C 6.58 compiler with **zero**
@@ -2072,6 +2083,40 @@ Supported:
   as without a debugger. A `stepi` that jumps to an unmapped address
   completes first, with the program still running, so that `set $pc`
   can recover.
+- **Sanitizer violations.** With [`--sanitize`](#-sanitize) or one of
+  the flags that imply it, the first violation at each instruction
+  stops the program as `SIGSEGV`, and is printed to stderr with the
+  instruction's address. The instruction has executed: gdb shows the
+  next one, which can be on the next source line, and a write has
+  already changed memory. Unlike an error, the program can be resumed:
+  `continue` runs on, and the violation is in the report at exit too.
+  Violations made inside a library call (a buffer too small for it) do
+  not stop, and are only in the report at exit; nor do a site already
+  hit before gdb attached (by startup code that ran first, or with
+  `--gdbserver-nowait`), the code of a
+  [`--cpu-library`](#-cpu-library-file), which the report leaves out
+  too, and the violations of a program started with `System()` or
+  `Execute()`, which has its own sanitizer and reports them when it
+  ends.
+
+    ```console
+    $ volamos --sanitize-lowmem --gdbserver 2345 lawbreaker
+    volamos: gdbserver: waiting for gdb on 127.0.0.1:2345
+    Breaking the law...
+    volamos: gdbserver: sanitizer: invalid 4-byte write at 0x00000000 (NULL pointer or small offset from one) from PC 0x00003b16 (at _main+0xa)
+    ```
+
+    ```console
+    (gdb) continue
+    Program received signal SIGSEGV, Segmentation fault.
+    main () at lawbreaker.c:12
+    12	    printf("...and getting away with it\n");
+    (gdb) list *0x3b16,
+    0x3b16 is in main (lawbreaker.c:10).
+    10	    *(volatile unsigned long *)0 = 0xABADC0DE;
+    (gdb) x/x 0
+    0x0:	0xabadc0de
+    ```
 
 The run ends as it would have without a debugger when the program exits.
 gdb is told the program's own exit code; volamos's exit code can differ,
@@ -2178,8 +2223,10 @@ volamos: gdbserver: listening on 127.0.0.1:2345
 A failed run does not exit on its own in this mode, so do not use it in
 an unattended test run without an external timeout. The exception is
 `--max-instructions`: reaching it ends the run with exit code 97, as
-without a debugger. [`--sanitize`](#-sanitize) violations do not stop
-the program: they are reported at exit.
+without a debugger. [`--sanitize`](#-sanitize) violations stop the
+program only while gdb is attached, as with `--gdbserver` alone; one
+made while no gdb is attached is only reported at exit, and a later
+violation at the same site does not stop either.
 
 Off by default, and CLI-only. Cannot be combined with `--timeout`.
 

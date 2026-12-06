@@ -2682,6 +2682,13 @@ pub enum DebugStop {
     },
     /// The budget is exhausted, or the deadline passed.
     BudgetExhausted,
+    /// An instruction made the first sanitizer violation at its PC (a site
+    /// of the report): its repeats do not stop. The access has happened,
+    /// and the program counter is the next instruction, which has not
+    /// executed. A library call's own accesses do not stop. Resuming
+    /// continues the program, and the violation stays in the report at
+    /// exit.
+    Violation(crate::sanitize::Violation),
 }
 
 /// Start-up configuration for [`Runtime::new`]: everything about a guest
@@ -2903,6 +2910,10 @@ pub struct Runtime<C: Cpu> {
     /// Separate from [`Self::stopped_at_breakpoint`], which
     /// [`Self::forget_breakpoint_stop`] clears.
     parked_retry: Option<u32>,
+    /// A sanitizer violation whose instruction went to a runtime stub (a
+    /// hook's `rts`): the stub is hidden from a debugger, which stops at
+    /// it once the stub's trap has run.
+    stub_violation: Option<crate::sanitize::Violation>,
     /// The address of the trap being handled, or of the last one
     /// handled: see [`Self::failure_pc`].
     trap_pc: u32,
@@ -3835,6 +3846,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             stack_report_enabled: false,
             stopped_at_breakpoint: None,
             parked_retry: None,
+            stub_violation: None,
             trap_pc: 0,
             run_limits: crate::cpu::RunLimits::default(),
             stack_usage: BTreeMap::new(),
@@ -4604,6 +4616,13 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.seglist_allocations(library.seglist_bptr)
             .map(|(alloc, size)| (alloc, alloc + size))
             .collect()
+    }
+
+    /// Whether `pc` is in the code of the CPU library (`--cpu-library`).
+    fn in_cpu_library(&self, pc: u32) -> bool {
+        self.cpu_library_code_ranges()
+            .iter()
+            .any(|&(start, end)| (start..end).contains(&pc))
     }
 
     /// Under `--sanitize` with `--cpu-library`: removes from the sanitizer's
@@ -5420,8 +5439,10 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// Runs the guest program for a debugger: like [`Runtime::run`], but
     /// also stops on the conditions in `limits` (see [`DebugLimits`]).
     ///
-    /// Call it again to resume from a [`DebugStop::Breakpoint`] or a
-    /// [`DebugStop::BudgetExhausted`]. After a `Breakpoint`, the
+    /// Call it again to resume from a [`DebugStop::Breakpoint`], a
+    /// [`DebugStop::BudgetExhausted`] or a [`DebugStop::Violation`] (whose
+    /// next instruction is still compared against the breakpoints, as it
+    /// has not executed). After a `Breakpoint`, the
     /// instruction under it executes even if the breakpoint is still
     /// set, so the call makes progress, unless the caller has changed
     /// the program counter since. Any other start address is compared
@@ -5447,6 +5468,12 @@ impl<C: Cpu + 'static> Runtime<C> {
     ) -> Result<DebugStop, RuntimeError> {
         use crate::cpu::WatchStart;
         self.tasks.set_debugged(debug.is_some());
+        if let Some(shadow) = self.mem.shadow_mut() {
+            shadow.set_stop_on_new_site(debug.is_some());
+        }
+        if debug.is_none() {
+            self.stub_violation = None;
+        }
         // A budget of 0 runs nothing and keeps the resume state: the next
         // call still gets past a breakpoint it stopped at. On a runtime
         // stub it runs the stub's trap, which is not a guest instruction.
@@ -5478,6 +5505,11 @@ impl<C: Cpu + 'static> Runtime<C> {
             WatchStart::Fresh
         };
         let mut handled_trap = false;
+        // How many new-site violations were pending when the runtime began
+        // to service the trap just handled: the ones it recorded after
+        // are dropped. `None` when the trap was the guest's own exception,
+        // taken through its vector, whose violations are the instruction's.
+        let mut queued_before_trap: Option<usize> = None;
         // Set while the budget holds one extra instruction, added to run
         // a stub's trap and removed once the trap has run. A budget of 0
         // gets here only on a stub.
@@ -5560,6 +5592,22 @@ impl<C: Cpu + 'static> Runtime<C> {
                             WatchStart::AfterTrap
                         };
                     }
+                    // A library call's own accesses (a `GetProgramName`
+                    // into a buffer too small for it) are only in the
+                    // report at exit: dropped here, they cannot stop the
+                    // next instruction, which did not make them.
+                    if let Some(len) = queued_before_trap.take()
+                        && let Some(shadow) = self.mem.shadow()
+                    {
+                        shadow.truncate_new_sites(len);
+                    }
+                    // An instruction's violation held while its stub's
+                    // trap ran (see `stub_violation`).
+                    if !is_runtime_stub(self.cpu.pc())
+                        && let Some(violation) = self.stub_violation.take()
+                    {
+                        return Ok(DebugStop::Violation(violation));
+                    }
                     // Past the deadline, grant only the budget needed to
                     // count the trapping instruction (if it is counted)
                     // and compare the address: no guest instruction runs.
@@ -5628,6 +5676,29 @@ impl<C: Cpu + 'static> Runtime<C> {
                         _ => return Ok(DebugStop::BudgetExhausted),
                     }
                 }
+                StopReason::SanitizerViolation => {
+                    // The CPU library's own code is left out of the report
+                    // too (`exempt_cpu_library_from_sanitizer`).
+                    if let Some(violation) = self.mem.shadow().and_then(|s| s.take_new_site())
+                        && !self.in_cpu_library(violation.pc)
+                    {
+                        if !is_runtime_stub(self.cpu.pc()) {
+                            return Ok(DebugStop::Violation(violation));
+                        }
+                        // Not on a stub, which is hidden from the
+                        // debugger: the stop comes after its trap.
+                        self.stub_violation = Some(violation);
+                        handled_trap = false;
+                        start = WatchStart::Resume;
+                        continue;
+                    }
+                    // No violation is pending, so run on: the next
+                    // instruction still has to be compared with the
+                    // breakpoints.
+                    handled_trap = false;
+                    start = WatchStart::Fresh;
+                    continue;
+                }
                 StopReason::Halted => {
                     return Err(RuntimeError::UnexpectedStop {
                         reason: "CPU halted".to_string(),
@@ -5691,6 +5762,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                 }
                 StopReason::Trap(info) => {
                     self.trap_pc = info.pc;
+                    queued_before_trap = self.mem.shadow().map(|s| s.new_sites_len());
                     // The stub's trap has run: remove the extra
                     // instruction, before any return below.
                     if std::mem::take(&mut stub_credit)
@@ -5715,6 +5787,9 @@ impl<C: Cpu + 'static> Runtime<C> {
                         // Only report a hard failure if the guest never
                         // installed a handler for it.
                         if self.cpu.take_hardware_exception(&mut self.mem, info.kind) {
+                            // The guest's own exception: a violation its
+                            // frame makes is the instruction's.
+                            queued_before_trap = None;
                             continue;
                         }
                         let (reason, pc) = (info.pc == LINE_F_DECLINE_STUB_ADDR)
