@@ -38,7 +38,7 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   real filesystem does, not alphabetically as a host directory is.
 - An object a lock or an open file holds can't be deleted or renamed (error
   202); a file with its delete or write protection bit set is refused (222, 223).
-  Shared and exclusive locks aren't told apart, as on a host volume.
+  Shared and exclusive locks aren't told apart.
 - A program can be run from the volume: `LoadSeg`, `System()` and `Execute()`
   (`NAME:C/Dir`, or a bare name while the current directory is on it, and a
   bare name that isn't there goes on to `C:` as usual) read it off the image.
