@@ -77,6 +77,7 @@ pub(crate) fn set_protection(dos: &DosState, name: &str, mask: u32) -> Result<()
     let host_path = vfs
         .resolve(name, ResolveMode::MustExist)
         .map_err(|e| crate::dosfile::map_vfs_error(&e))?;
+    dos.check_not_in_use(&host_path)?;
     let mut perms = fs::metadata(&host_path)
         .map_err(|e| map_io_error(&e))?
         .permissions();
