@@ -299,8 +299,8 @@ use crate::dosfile::ERROR_OBJECT_NOT_FOUND;
 #[cfg(test)]
 use crate::dosfile::OFFSET_BEGINNING;
 use crate::dosfile::{
-    DosState, ERROR_FILE_NOT_OBJECT, ERROR_NO_FREE_STORE, MODE_OLDFILE, OFFSET_CURRENT,
-    map_io_error, map_vfs_error,
+    DosState, ERROR_FILE_NOT_OBJECT, ERROR_INVALID_COMPONENT_NAME, ERROR_NO_FREE_STORE,
+    MODE_OLDFILE, OFFSET_CURRENT, map_io_error, map_vfs_error,
 };
 use crate::dospattern::ERROR_LINE_TOO_LONG;
 use crate::exectask::{PR_ARGUMENTS_OFFSET, PR_RETURNADDR_OFFSET, TC_SPLOWER, TC_SPUPPER};
@@ -787,8 +787,8 @@ pub struct SystemRequest {
     pub program: ProgramSource,
     /// The command's own command line, for
     /// [`crate::dispatch::StartConfig::raw_command_line`]: what follows the
-    /// name in `command_line`, unchanged, with a space after it if there is
-    /// anything, and a newline, as [`crate::dispatch::command_line`] makes.
+    /// name in `command_line`, unchanged, and ended as
+    /// [`crate::dispatch::command_line`] ends one.
     pub args: Vec<u8>,
     /// The calling process's local (`LV_VAR`) variables, keyed the way
     /// [`DosState::local_vars`] keys them, for the runner to give the
@@ -1448,11 +1448,11 @@ impl DosState {
     /// program through `self.vfs`, and -- if a
     /// [`Self::system_runner`] is installed -- calls it, returning its
     /// exit code. `Err` carries the `IoErr()` code to report on any
-    /// failure to get that far (empty command line, no `Vfs`, unresolved
-    /// path, or no runner installed -- all folded into the same
+    /// failure to get that far: [`split_command_line`]'s, or for no `Vfs`,
+    /// an unresolved path or no runner installed, all folded into the same
     /// [`ERROR_OBJECT_NOT_FOUND`] "couldn't run it" bucket, per the
     /// module docs' scope-cut note on why this is a clean failure rather
-    /// than a loud one). `copy_vars` is `NP_CopyVars`: whether the
+    /// than a loud one. `copy_vars` is `NP_CopyVars`: whether the
     /// request carries the caller's local variables (see
     /// [`SystemRequest::local_vars`]), spelled as in `names`
     /// ([`DosState::local_var_names`]).
@@ -1462,13 +1462,7 @@ impl DosState {
         copy_vars: bool,
         names: &HashMap<String, Vec<u8>>,
     ) -> Result<i32, i32> {
-        let (program, rest) = split_command_line(command_line).ok_or(ERROR_OBJECT_NOT_FOUND)?;
-        let mut args = rest.to_vec();
-        if !args.is_empty() {
-            args.push(b' ');
-        }
-        args.push(b'\n');
-
+        let (program, args) = split_command_line(command_line)?;
         let program_source = self.resolve_command(&program)?;
 
         let device_cwd = self.dev_cwd();
@@ -1530,21 +1524,32 @@ impl DosState {
     }
 }
 
-/// Splits a command line into the command name and what follows it, as the
-/// Shell does (checked on AmigaOS): the name may be in double quotes, with
-/// `ReadItem`'s escapes, and the command gets the rest unchanged, its quotes
-/// included, for its own `ReadArgs` or startup code to parse. `None` if there
-/// is no name.
-fn split_command_line(line: &[u8]) -> Option<(String, &[u8])> {
+/// Splits a command line into the command name and the command's own command
+/// line, as the Shell does (checked on AmigaOS): the name may be in double
+/// quotes, with `ReadItem`'s escapes, and the command gets what follows it
+/// unchanged, its quotes included, for its own `ReadArgs` or startup code to
+/// parse. Fails with [`ERROR_OBJECT_NOT_FOUND`] if there is no name, and with
+/// [`ERROR_INVALID_COMPONENT_NAME`] if its closing quote is missing, which the
+/// Shell calls an "Error in command name".
+fn split_command_line(line: &[u8]) -> Result<(String, Vec<u8>), i32> {
     let line = line.trim_ascii();
-    let (name, end) = crate::dosargs::read_quoted_item(line).unwrap_or_else(|| {
+    let (name, end) = if line.starts_with(b"\"") {
+        crate::dosargs::read_quoted_item(line).ok_or(ERROR_INVALID_COMPONENT_NAME)?
+    } else {
         let end = line
             .iter()
             .position(u8::is_ascii_whitespace)
             .unwrap_or(line.len());
         (line[..end].to_vec(), end)
-    });
-    (!name.is_empty()).then(|| (guest_name(&name), line[end..].trim_ascii_start()))
+    };
+    if name.is_empty() {
+        return Err(ERROR_OBJECT_NOT_FOUND);
+    }
+    let rest = line[end..].trim_ascii_start();
+    Ok((
+        guest_name(&name),
+        crate::dispatch::end_command_line(rest.to_vec()),
+    ))
 }
 
 // --- LVO handlers ---
@@ -1676,7 +1681,7 @@ fn start_system_child<C: Cpu>(
     tags: u32,
     copy_vars: bool,
 ) -> Result<(), i32> {
-    let (program, rest) = split_command_line(command_line).ok_or(ERROR_OBJECT_NOT_FOUND)?;
+    let (program, args) = split_command_line(command_line)?;
     let source = ctx.dos.resolve_command(&program)?;
 
     let seglist = match &source {
@@ -1713,7 +1718,7 @@ fn start_system_child<C: Cpu>(
             .max(MIN_STACK_SIZE),
         name: program.clone(),
         priority: ctx.mem.read_u8(parent + crate::execlist::LN_PRI) as i8,
-        args: Some([rest, b"\n"].concat()),
+        args: Some(args),
         input: Some(input.unwrap_or_else(|| inherit(ctx, crate::exectask::PR_CIS_OFFSET))),
         output: Some(output.unwrap_or_else(|| inherit(ctx, crate::exectask::PR_COS_OFFSET))),
         error: error.unwrap_or_else(|| inherit(ctx, crate::exectask::PR_CES_OFFSET)),
@@ -2914,24 +2919,34 @@ mod tests {
     #[test]
     fn split_command_line_takes_the_name_as_the_shell_does() {
         // The results of System() on AmigaOS.
-        for (line, name, rest) in [
-            ("prog a b", "prog", "a b"),
-            ("  prog  a   b  \n", "prog", "a   b"),
-            ("prog", "prog", ""),
-            ("prog \"a  b\" c", "prog", "\"a  b\" c"),
-            ("prog a*b \"c*\"d\"", "prog", "a*b \"c*\"d\""),
-            ("\"prog\" a", "prog", "a"),
-            ("\"prog\"a", "prog", "a"),
-            ("\"my prog\" a", "my prog", "a"),
+        for (line, name, args) in [
+            ("prog a b", "prog", "a b \n"),
+            ("  prog  a   b  \n", "prog", "a   b \n"),
+            ("prog", "prog", "\n"),
+            ("prog \"a  b\" c", "prog", "\"a  b\" c \n"),
+            ("prog a*b \"c*\"d\"", "prog", "a*b \"c*\"d\" \n"),
+            ("\"prog\" a", "prog", "a \n"),
+            ("\"prog\"a", "prog", "a \n"),
+            ("\"my prog\" a", "my prog", "a \n"),
+            // ReadItem's escapes, in the quoted name only.
+            ("\"my*\"prog\" a", "my\"prog", "a \n"),
+            ("\"my**prog\" a*Nb", "my*prog", "a*Nb \n"),
+            ("\"my*Nprog\" a", "my\nprog", "a \n"),
         ] {
             assert_eq!(
                 split_command_line(line.as_bytes()),
-                Some((name.to_string(), rest.as_bytes())),
+                Ok((name.to_string(), args.as_bytes().to_vec())),
                 "{line:?}"
             );
         }
-        for line in ["", " \n", "\"\" a"] {
-            assert_eq!(split_command_line(line.as_bytes()), None, "{line:?}");
+        for (line, error) in [
+            ("", ERROR_OBJECT_NOT_FOUND),
+            (" \n", ERROR_OBJECT_NOT_FOUND),
+            ("\"\" a", ERROR_OBJECT_NOT_FOUND),
+            ("\"my prog a", ERROR_INVALID_COMPONENT_NAME),
+            ("\"my prog*\" a", ERROR_INVALID_COMPONENT_NAME),
+        ] {
+            assert_eq!(split_command_line(line.as_bytes()), Err(error), "{line:?}");
         }
     }
 
@@ -3642,17 +3657,18 @@ mod tests {
             extra_addr + 108,
         );
         let buf = extra_addr + 112;
-        let (dos_name, msg) = (extra_addr + 176, extra_addr + 192);
+        let dos_name = extra_addr + 176;
         let sys_slot = extra_addr + 240;
 
-        // The command: OpenLibrary("dos.library"), PutStr("from child\n"),
+        // The command: OpenLibrary("dos.library"), PutStr(its arguments),
         // exit code 7. A processes starts with nothing in A6.
-        let mut child = vec![0x2C78, 0x0004]; // movea.l 4.w,A6 (SysBase)
+        let mut child = vec![0x2408]; // move.l A0,D2
+        child.extend_from_slice(&[0x2C78, 0x0004]); // movea.l 4.w,A6 (SysBase)
         child.extend_from_slice(&[0x227C, (dos_name >> 16) as u16, dos_name as u16]);
         child.push(0x7000); // moveq #0,D0
         push_jsr(&mut child, 6, -552); // OpenLibrary
         child.push(0x2C40); // movea.l D0,A6
-        load_d_imm(&mut child, 1, msg);
+        child.push(0x2202); // move.l D2,D1
         push_jsr(&mut child, 6, -948); // PutStr -> this process's Output()
         child.push(0x7007); // moveq #7,D0
         child.push(RTS);
@@ -3696,9 +3712,8 @@ mod tests {
         };
         put(pipe_name, b"PIPE:sys\0");
         put(nil_name, b"NIL:\0");
-        put(cmd, b"SYS:child hi there\0");
+        put(cmd, b"\"SYS:child\" hi there\0");
         put(dos_name, b"dos.library\0");
-        put(msg, b"from child\n\0");
         for (i, (id, value)) in [
             (SYS_DUMMY + 1, 0), // SYS_Input: patched at run time
             (SYS_DUMMY + 2, 0), // SYS_Output: patched at run time
@@ -3745,11 +3760,11 @@ mod tests {
         let mem = rt.memory();
         assert_eq!(
             mem.read_u32(n1_slot),
-            11,
+            10,
             "the command's PutStr must have reached the pipe, via its own Output()"
         );
-        let got: Vec<u8> = (0..11).map(|i| mem.read_u8(buf + i)).collect();
-        assert_eq!(got, b"from child\n");
+        let got: Vec<u8> = (0..10).map(|i| mem.read_u8(buf + i)).collect();
+        assert_eq!(got, b"hi there \n");
         assert_eq!(
             mem.read_u32(n2_slot),
             0,

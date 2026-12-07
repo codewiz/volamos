@@ -3047,8 +3047,19 @@ fn quote_arg_bytes(arg: &[u8], out: &mut Vec<u8>) {
 /// [`StartConfig::raw_command_line`].
 pub fn command_line<A: AsRef<[u8]>>(args: &[A]) -> Vec<u8> {
     let mut line = Vec::new();
-    for arg in args {
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            line.push(b' ');
+        }
         quote_arg_bytes(arg.as_ref(), &mut line);
+    }
+    end_command_line(line)
+}
+
+/// Ends a command-line buffer that holds the arguments: with a space, if
+/// there are any, and a newline -- see [`Runtime::new`]'s doc.
+pub(crate) fn end_command_line(mut line: Vec<u8>) -> Vec<u8> {
+    if !line.is_empty() {
         line.push(b' ');
     }
     line.push(b'\n');
