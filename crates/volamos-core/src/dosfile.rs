@@ -923,9 +923,7 @@ impl DosState {
         access_mode: i32,
     ) -> Result<HostHandle, i32> {
         let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
-        if self.is_open_exclusively(&host_path) {
-            return Err(ERROR_OBJECT_IN_USE);
-        }
+        self.check_not_in_use(&host_path)?;
         Ok(HostHandle::HostFile {
             file: open_host_file_for_mode(vfs, &host_path, access_mode)?,
             amiga_path,

@@ -36,13 +36,14 @@
 //! what other locks exist on the same object; the access mode is recorded
 //! for debuggability only.
 //!
-//! A file open with an exclusive lock is the exception: `Lock`, `Open` and
-//! `Rename` on it fail with `ERROR_OBJECT_IN_USE`, and `DupLockFromFH`
-//! fails too, as on AmigaOS. `MODE_NEWFILE` opens a file that way (NDK 3.2
-//! `dos/dos.h`), so a C library that checks for a file by locking it does
-//! not find one it is still writing. `ChangeMode` can make a handle's lock
-//! shared or exclusive. This covers host volumes only, not ones on a disk
-//! image ([`crate::dosdev`]).
+//! A file open with an exclusive lock is the exception: the calls that take
+//! its name (`Lock`, `Open`, `DeleteFile`, `Rename`, `SetProtection`,
+//! `SetComment` and `SetFileDate`) and `DupLockFromFH` fail on it with
+//! `ERROR_OBJECT_IN_USE`, as on an FFS volume on AmigaOS. `MODE_NEWFILE`
+//! opens a file that way (NDK 3.2 `dos/dos.h`), so a C library that checks
+//! for a file by locking it does not find one it is still writing.
+//! `ChangeMode` can make a handle's lock shared or exclusive. This covers
+//! host volumes only, not ones on a disk image ([`crate::dosdev`]).
 //!
 //! # `CurrentDir` and Amiga-path reconstruction
 //!
@@ -141,7 +142,7 @@ use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
 use crate::dosfile::{
     DosState, ERROR_INVALID_LOCK, ERROR_OBJECT_IN_USE, ERROR_OBJECT_WRONG_TYPE, HostHandle,
-    map_io_error, map_vfs_error,
+    MODE_NEWFILE, MODE_OLDFILE, MODE_READWRITE, map_io_error, map_vfs_error,
 };
 use crate::dosmeta;
 use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, read_c_string, write_c_string};
@@ -320,9 +321,7 @@ impl DosState {
         let resolved = vfs
             .resolve_with_amiga_path(name, ResolveMode::MustExist)
             .map_err(|e| map_vfs_error(&e))?;
-        if self.is_open_exclusively(&resolved.host_path) {
-            return Err(ERROR_OBJECT_IN_USE);
-        }
+        self.check_not_in_use(&resolved.host_path)?;
         self.new_lock(
             heap,
             mem,
@@ -332,13 +331,19 @@ impl DosState {
         )
     }
 
-    /// Whether the file at `host_path` is open with an exclusive lock.
-    pub(crate) fn is_open_exclusively(&self, host_path: &Path) -> bool {
-        self.handles.values().any(|handle| {
+    /// Fails with [`ERROR_OBJECT_IN_USE`] if the file at `host_path` is open
+    /// with an exclusive lock.
+    pub(crate) fn check_not_in_use(&self, host_path: &Path) -> Result<(), i32> {
+        let in_use = self.handles.values().any(|handle| {
             matches!(handle,
                      HostHandle::HostFile { host_path: path, exclusive: true, .. }
                          if path == host_path)
-        })
+        });
+        if in_use {
+            Err(ERROR_OBJECT_IN_USE)
+        } else {
+            Ok(())
+        }
     }
 
     /// The packet-level `Lock`: `ACTION_LOCATE_OBJECT` (RKRM
@@ -404,7 +409,8 @@ impl DosState {
 
     /// `DeleteFile(name)`: removes a file, empty directory, or link.
     /// Fails with [`crate::dosfile::ERROR_DIRECTORY_NOT_EMPTY`] for a
-    /// non-empty directory. This runtime never marks anything
+    /// non-empty directory, and with [`ERROR_OBJECT_IN_USE`] for a file open
+    /// with an exclusive lock. This runtime never marks anything
     /// delete-protected (`fill_fib` always reports `fib_Protection ==
     /// 0`), so unlike real `DeleteFile` there's no
     /// `ERROR_DELETE_PROTECTED` case here. Also removes the target's own
@@ -423,6 +429,7 @@ impl DosState {
         let host_path = vfs
             .resolve(name, ResolveMode::MustExist)
             .map_err(|e| map_vfs_error(&e))?;
+        self.check_not_in_use(&host_path)?;
         vfs.check_writable(&host_path)
             .map_err(|e| map_vfs_error(&e))?;
         // symlink_metadata: deleting a soft link removes the link itself.
@@ -480,9 +487,7 @@ impl DosState {
         let old_path = vfs
             .resolve(old_name, ResolveMode::MustExist)
             .map_err(|e| map_vfs_error(&e))?;
-        if self.is_open_exclusively(&old_path) {
-            return Err(ERROR_OBJECT_IN_USE);
-        }
+        self.check_not_in_use(&old_path)?;
         let new_path = vfs
             .resolve(new_name, ResolveMode::ParentMustExist)
             .map_err(|e| map_vfs_error(&e))?;
@@ -605,12 +610,12 @@ impl DosState {
 
     /// `DupLockFromFH(fh)`: a [`SHARED_LOCK`] on the object the open
     /// file at `fh` was opened from -- only works for a
-    /// [`crate::dosfile::HostHandle::HostFile`]-backed handle whose own
-    /// lock is shared, as real `DupLockFromFH`; `Input()`/`Output()`/`NIL:`
-    /// have no Amiga path to lock. Returns `0` for any other handle (real `DupLockFromFH`'s own "lock or
-    /// `NULL` for failure" contract documents no distinct `IoErr()`
-    /// code for this, so none is set, matching [`Self::parent_of_fh`]
-    /// below).
+    /// [`crate::dosfile::HostHandle::HostFile`]-backed handle;
+    /// `Input()`/`Output()`/`NIL:` have no Amiga path to lock. Returns `0`
+    /// for any other handle (real `DupLockFromFH`'s own "lock or `NULL` for
+    /// failure" contract documents no distinct `IoErr()` code for this, so
+    /// none is set, matching [`Self::parent_of_fh`] below), and `0` with
+    /// [`ERROR_OBJECT_IN_USE`] for one whose own lock is exclusive.
     pub fn dup_lock_from_fh(
         &mut self,
         heap: &mut GuestHeap,
@@ -623,12 +628,16 @@ impl DosState {
         let Some(HostHandle::HostFile {
             amiga_path,
             host_path,
-            exclusive: false,
+            exclusive,
             ..
         }) = self.handles.get(&fh_addr)
         else {
             return 0;
         };
+        if *exclusive {
+            self.set_io_err(ERROR_OBJECT_IN_USE);
+            return 0;
+        }
         let (amiga_path, host_path) = (amiga_path.clone(), host_path.clone());
         self.new_lock(heap, mem, host_path, amiga_path, SHARED_LOCK)
             .unwrap_or(0)
@@ -755,17 +764,22 @@ impl DosState {
     /// is to avoid. For `CHANGE_FH`, it decides whether `Lock` is denied
     /// on the file (see the module docs' "Lock model" section).
     ///
+    /// `newmode` is [`SHARED_LOCK`] or [`EXCLUSIVE_LOCK`]; for `CHANGE_FH`
+    /// it can also be one of `Open`'s modes, of which only `MODE_NEWFILE`
+    /// is exclusive (checked on AmigaOS).
+    ///
     /// Returns `false` for an unknown lock/filehandle (per `type`), an
-    /// invalid `type` value, or a `newmode` that is neither [`SHARED_LOCK`]
-    /// nor [`EXCLUSIVE_LOCK`] -- real `ChangeMode`'s own warning is that
+    /// invalid `type` value or any other `newmode` -- real `ChangeMode`'s own warning is that
     /// passing the *wrong* type for `object` "may crash the system", a
     /// risk that doesn't apply here since this is a plain lookup rather
     /// than a real handler dereferencing the object by its assumed
     /// type.
     pub fn change_mode(&mut self, change_type: i32, object_addr: u32, newmode: i32) -> bool {
-        if !matches!(newmode, SHARED_LOCK | EXCLUSIVE_LOCK) {
-            return false;
-        }
+        let make_exclusive = match (change_type, newmode) {
+            (_, SHARED_LOCK) | (CHANGE_FH, MODE_OLDFILE | MODE_READWRITE) => false,
+            (_, EXCLUSIVE_LOCK) | (CHANGE_FH, MODE_NEWFILE) => true,
+            _ => return false,
+        };
         match change_type {
             CHANGE_LOCK => match self.locks.get_mut(&object_addr) {
                 Some(entry) => {
@@ -776,7 +790,7 @@ impl DosState {
             },
             CHANGE_FH => match self.handles.get_mut(&object_addr) {
                 Some(HostHandle::HostFile { exclusive, .. }) => {
-                    *exclusive = newmode == EXCLUSIVE_LOCK;
+                    *exclusive = make_exclusive;
                     true
                 }
                 Some(_) => true,
@@ -1773,7 +1787,7 @@ mod tests {
     use super::*;
     use crate::backend::{M68kCpu, TRAP_TABLE_END};
     use crate::dispatch::{Runtime, StartConfig};
-    use crate::dosfile::{ERROR_OBJECT_NOT_FOUND, MODE_NEWFILE, MODE_OLDFILE, MODE_READWRITE};
+    use crate::dosfile::ERROR_OBJECT_NOT_FOUND;
     use crate::memory::FlatMemory;
     use crate::vfs::{Vfs, VfsConfig};
     use std::fs;
@@ -1902,7 +1916,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_open_with_mode_newfile_cannot_be_opened_renamed_or_locked_by_handle() {
+    fn a_file_open_with_mode_newfile_is_in_use() {
         let tmp = TempDir::new("newfile-in-use");
         let mut heap = GuestHeap::new(0x1000, 0x4000);
         let mut mem = FlatMemory::new(0x4000);
@@ -1929,14 +1943,29 @@ mod tests {
             dos.rename("SYS:f.txt", "SYS:g.txt"),
             Err(ERROR_OBJECT_IN_USE)
         );
+        assert_eq!(dos.delete_file("SYS:f.txt"), Err(ERROR_OBJECT_IN_USE));
+        assert_eq!(
+            crate::dosprotect::set_protection(&dos, "SYS:f.txt", 0),
+            Err(ERROR_OBJECT_IN_USE)
+        );
+        assert_eq!(
+            crate::dossetfiledate::set_file_date(&dos, &mem, "SYS:f.txt", 0x3000),
+            Err(ERROR_OBJECT_IN_USE)
+        );
         assert_eq!(dos.dup_lock_from_fh(&mut heap, &mut mem, fh), 0);
+        assert_eq!(dos.io_err(), ERROR_OBJECT_IN_USE);
         assert_eq!(fs::read(tmp.path().join("f.txt")).unwrap(), b"hi");
 
         assert!(dos.close(&mut heap, fh));
         dos.rename("SYS:f.txt", "SYS:g.txt")
             .expect("a closed file can be renamed");
-        dos.open(&mut heap, &mut mem, "SYS:g.txt", MODE_OLDFILE)
-            .expect("a closed file can be opened");
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "SYS:g.txt", MODE_OLDFILE)
+                .expect("a closed file can be opened"),
+        );
+        assert!(dos.close(&mut heap, fh));
+        dos.delete_file("SYS:g.txt")
+            .expect("a closed file can be deleted");
     }
 
     #[test]
@@ -2876,23 +2905,40 @@ mod tests {
                 .unwrap(),
         );
 
-        assert!(!dos.change_mode(CHANGE_FH, fh, 0), "not a mode");
-        assert_eq!(
-            dos.lock(&mut heap, &mut mem, "SYS:f.txt", SHARED_LOCK),
-            Err(ERROR_OBJECT_IN_USE)
-        );
+        // The results of ChangeMode() and then Lock() on AmigaOS.
+        for (mode, changes, locks) in [
+            (0, false, false),
+            (SHARED_LOCK, true, true),
+            (EXCLUSIVE_LOCK, true, false),
+            (MODE_OLDFILE, true, true),
+            (MODE_NEWFILE, true, false),
+            (MODE_READWRITE, true, true),
+            (0, false, true),
+        ] {
+            assert_eq!(dos.change_mode(CHANGE_FH, fh, mode), changes, "{mode}");
+            let lock = dos.lock(&mut heap, &mut mem, "SYS:f.txt", SHARED_LOCK);
+            assert_eq!(lock.is_ok(), locks, "{mode}");
+            if let Ok(lock) = lock {
+                dos.unlock(&mut heap, addr_from_bptr(lock));
+            }
+        }
+    }
 
-        assert!(dos.change_mode(CHANGE_FH, fh, SHARED_LOCK));
-        let lock = dos
-            .lock(&mut heap, &mut mem, "SYS:f.txt", SHARED_LOCK)
-            .expect("the handle is now shared");
-        dos.unlock(&mut heap, addr_from_bptr(lock));
-
-        assert!(dos.change_mode(CHANGE_FH, fh, EXCLUSIVE_LOCK));
-        assert_eq!(
-            dos.lock(&mut heap, &mut mem, "SYS:f.txt", SHARED_LOCK),
-            Err(ERROR_OBJECT_IN_USE)
+    #[test]
+    fn change_mode_on_a_lock_takes_only_lock_modes() {
+        let tmp = TempDir::new("changemode-lock-modes");
+        fs::write(tmp.path().join("f.txt"), b"hi").unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let lock = addr_from_bptr(
+            dos.lock(&mut heap, &mut mem, "SYS:f.txt", SHARED_LOCK)
+                .unwrap(),
         );
+        for mode in [0, MODE_OLDFILE, MODE_NEWFILE, MODE_READWRITE] {
+            assert!(!dos.change_mode(CHANGE_LOCK, lock, mode), "{mode}");
+            assert_eq!(dos.locks.get(&lock).unwrap().access, SHARED_LOCK);
+        }
     }
 
     #[test]

@@ -45,6 +45,7 @@ fn set_comment_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         let host_path = vfs
             .resolve(&name, ResolveMode::MustExist)
             .map_err(|e| crate::dosfile::map_vfs_error(&e))?;
+        ctx.dos.check_not_in_use(&host_path)?;
         // Touch the target so a missing object fails cleanly (SetComment
         // has no other host-side effect to fail on otherwise).
         std::fs::metadata(&host_path).map_err(|e| map_io_error(&e))?;
