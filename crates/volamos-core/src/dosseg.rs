@@ -305,7 +305,8 @@ use crate::dosfile::{
 use crate::dospattern::ERROR_LINE_TOO_LONG;
 use crate::exectask::{PR_ARGUMENTS_OFFSET, PR_RETURNADDR_OFFSET, TC_SPLOWER, TC_SPUPPER};
 use crate::guestmem::{
-    GuestHeap, GuestHeapError, MIN_STACK_SIZE, addr_from_bptr, bptr_from_addr, read_c_string,
+    GuestHeap, GuestHeapError, MIN_STACK_SIZE, addr_from_bptr, bptr_from_addr, guest_name,
+    read_c_string,
 };
 use crate::loader::{self, HunkFile};
 use crate::lvos::dos::DOS_LVOS;
@@ -778,16 +779,17 @@ pub struct SystemRequest {
     /// The command line exactly as the guest passed it to `D1` (untouched
     /// -- e.g. useful for a runner that wants to log it).
     pub command_line: String,
-    /// The first whitespace-separated token of `command_line`, resolved
+    /// The command name that starts `command_line` (see
+    /// [`split_command_line`]), resolved
     /// through the calling process's [`crate::vfs::Vfs`] to a real host
     /// path, or read off a volume held in a disk image (issue #461) --
     /// this is what the runner should actually execute.
     pub program: ProgramSource,
-    /// The remaining whitespace-separated tokens of `command_line` (i.e.
-    /// everything after the program name), unparsed beyond that
-    /// splitting -- no quoting/escaping support, matching this module's
-    /// documented scope cuts.
-    pub args: Vec<String>,
+    /// The command's own command line, for
+    /// [`crate::dispatch::StartConfig::raw_command_line`]: what follows the
+    /// name in `command_line`, unchanged, with a space after it if there is
+    /// anything, and a newline, as [`crate::dispatch::command_line`] makes.
+    pub args: Vec<u8>,
     /// The calling process's local (`LV_VAR`) variables, keyed the way
     /// [`DosState::local_vars`] keys them, for the runner to give the
     /// nested program's process (see
@@ -1441,8 +1443,8 @@ impl DosState {
     }
 
     /// Shared `System()`/`Execute()` resolution + invocation: splits
-    /// `command_line` on whitespace (first token = program, rest =
-    /// args -- no quoting support, see the module docs), resolves the
+    /// `command_line` into the program and its arguments
+    /// ([`split_command_line`]), resolves the
     /// program through `self.vfs`, and -- if a
     /// [`Self::system_runner`] is installed -- calls it, returning its
     /// exit code. `Err` carries the `IoErr()` code to report on any
@@ -1456,20 +1458,23 @@ impl DosState {
     /// ([`DosState::local_var_names`]).
     fn resolve_and_run(
         &mut self,
-        command_line: &str,
+        command_line: &[u8],
         copy_vars: bool,
         names: &HashMap<String, Vec<u8>>,
     ) -> Result<i32, i32> {
-        let mut parts = command_line.split_whitespace();
-        let program = parts.next().ok_or(ERROR_OBJECT_NOT_FOUND)?;
-        let args: Vec<String> = parts.map(str::to_string).collect();
+        let (program, rest) = split_command_line(command_line).ok_or(ERROR_OBJECT_NOT_FOUND)?;
+        let mut args = rest.to_vec();
+        if !args.is_empty() {
+            args.push(b' ');
+        }
+        args.push(b'\n');
 
-        let program_source = self.resolve_command(program)?;
+        let program_source = self.resolve_command(&program)?;
 
         let device_cwd = self.dev_cwd();
         let runner = self.system_runner.as_mut().ok_or(ERROR_OBJECT_NOT_FOUND)?;
         let request = SystemRequest {
-            command_line: command_line.to_string(),
+            command_line: guest_name(command_line),
             program: program_source,
             args,
             local_vars: if copy_vars {
@@ -1490,11 +1495,11 @@ impl DosState {
     /// ([`DosState::local_var_names`]).
     pub fn system(
         &mut self,
-        command_line: &str,
+        command_line: impl AsRef<[u8]>,
         copy_vars: bool,
         names: &HashMap<String, Vec<u8>>,
     ) -> i32 {
-        match self.resolve_and_run(command_line, copy_vars, names) {
+        match self.resolve_and_run(command_line.as_ref(), copy_vars, names) {
             Ok(code) => code,
             Err(io_err) => {
                 self.set_io_err(io_err);
@@ -1510,8 +1515,12 @@ impl DosState {
     /// always gets a copy of the caller's local variables. The autodoc
     /// doesn't say so; real Kickstart 3.1 (40.63) does it
     /// (`fixtures/gen_vartest.py`, under Copperline).
-    pub fn execute(&mut self, command_line: &str, names: &HashMap<String, Vec<u8>>) -> bool {
-        match self.resolve_and_run(command_line, true, names) {
+    pub fn execute(
+        &mut self,
+        command_line: impl AsRef<[u8]>,
+        names: &HashMap<String, Vec<u8>>,
+    ) -> bool {
+        match self.resolve_and_run(command_line.as_ref(), true, names) {
             Ok(_code) => true,
             Err(io_err) => {
                 self.set_io_err(io_err);
@@ -1519,6 +1528,23 @@ impl DosState {
             }
         }
     }
+}
+
+/// Splits a command line into the command name and what follows it, as the
+/// Shell does (checked on AmigaOS): the name may be in double quotes, with
+/// `ReadItem`'s escapes, and the command gets the rest unchanged, its quotes
+/// included, for its own `ReadArgs` or startup code to parse. `None` if there
+/// is no name.
+fn split_command_line(line: &[u8]) -> Option<(String, &[u8])> {
+    let line = line.trim_ascii();
+    let (name, end) = crate::dosargs::read_quoted_item(line).unwrap_or_else(|| {
+        let end = line
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(line.len());
+        (line[..end].to_vec(), end)
+    });
+    (!name.is_empty()).then(|| (guest_name(&name), line[end..].trim_ascii_start()))
 }
 
 // --- LVO handlers ---
@@ -1597,7 +1623,7 @@ fn system_tag_list_handler<C: Cpu + 'static>(
 ) -> Result<(), DispatchError> {
     let cmd_ptr = ctx.cpu.data_register(DataRegister(1));
     let tags = ctx.cpu.data_register(DataRegister(2));
-    let command_line = crate::guestmem::guest_name(&read_c_string(ctx.mem, cmd_ptr));
+    let command_line = read_c_string(ctx.mem, cmd_ptr);
 
     let asynch =
         crate::exectask::tag_data(ctx.mem, tags, SYS_ASYNCH).is_some_and(|value| value != 0);
@@ -1646,17 +1672,12 @@ fn system_tag_list_handler<C: Cpu + 'static>(
 /// handles.
 fn start_system_child<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
-    command_line: &str,
+    command_line: &[u8],
     tags: u32,
     copy_vars: bool,
 ) -> Result<(), i32> {
-    let trimmed = command_line.trim_start();
-    let program = trimmed
-        .split_whitespace()
-        .next()
-        .ok_or(ERROR_OBJECT_NOT_FOUND)?;
-    let rest = trimmed[program.len()..].trim();
-    let source = ctx.dos.resolve_command(program)?;
+    let (program, rest) = split_command_line(command_line).ok_or(ERROR_OBJECT_NOT_FOUND)?;
+    let source = ctx.dos.resolve_command(&program)?;
 
     let seglist = match &source {
         ProgramSource::Host(host_path) => ctx
@@ -1690,9 +1711,9 @@ fn start_system_child<C: Cpu>(
             .read_u32(parent + TC_SPUPPER)
             .saturating_sub(ctx.mem.read_u32(parent + TC_SPLOWER))
             .max(MIN_STACK_SIZE),
-        name: program.to_string(),
+        name: program.clone(),
         priority: ctx.mem.read_u8(parent + crate::execlist::LN_PRI) as i8,
-        args: Some(format!("{rest}\n").into_bytes()),
+        args: Some([rest, b"\n"].concat()),
         input: Some(input.unwrap_or_else(|| inherit(ctx, crate::exectask::PR_CIS_OFFSET))),
         output: Some(output.unwrap_or_else(|| inherit(ctx, crate::exectask::PR_COS_OFFSET))),
         error: error.unwrap_or_else(|| inherit(ctx, crate::exectask::PR_CES_OFFSET)),
@@ -1704,7 +1725,7 @@ fn start_system_child<C: Cpu>(
         current_dir: None,
         home_dir: None,
         copy_vars,
-        cli_command_name: Some(program.to_string()),
+        cli_command_name: Some(program),
         seglist,
     };
     let Some(child) = crate::exectask::spawn_process(ctx, spec) else {
@@ -1728,7 +1749,7 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     let cmd_ptr = ctx.cpu.data_register(DataRegister(1));
     let _input_bptr = ctx.cpu.data_register(DataRegister(2)); // unused: see module docs
     let _output_bptr = ctx.cpu.data_register(DataRegister(3)); // unused: see module docs
-    let command_line = crate::guestmem::guest_name(&read_c_string(ctx.mem, cmd_ptr));
+    let command_line = read_c_string(ctx.mem, cmd_ptr);
     ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
     let names = ctx.dos.local_var_names(ctx.mem);
     let ok = ctx.dos.execute(&command_line, &names);
@@ -2864,11 +2885,54 @@ mod tests {
                 "{:?}",
                 req.program
             );
-            assert_eq!(req.args, vec!["one".to_string(), "two".to_string()]);
+            assert_eq!(req.args, b"one two \n");
             42
         }));
         let code = dos.system("SYS:prog one two", true, &HashMap::new());
         assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn system_runs_a_quoted_command_name_and_passes_the_rest_unchanged() {
+        let tmp = TempDir::new("system-quotes");
+        fs::write(tmp.path().join("my prog"), tiny_single_hunk_file()).unwrap();
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        dos.system_runner = Some(Box::new(|req: &SystemRequest| {
+            assert!(
+                matches!(&req.program, ProgramSource::Host(p) if p.ends_with("my prog")),
+                "{:?}",
+                req.program
+            );
+            // Not UTF-8: the bytes are the guest's.
+            assert_eq!(req.args, b"\"a  b\" caf\xE9 \n");
+            42
+        }));
+        let code = dos.system(b"\"SYS:my prog\" \"a  b\" caf\xE9", true, &HashMap::new());
+        assert_eq!(code, 42);
+    }
+
+    #[test]
+    fn split_command_line_takes_the_name_as_the_shell_does() {
+        // The results of System() on AmigaOS.
+        for (line, name, rest) in [
+            ("prog a b", "prog", "a b"),
+            ("  prog  a   b  \n", "prog", "a   b"),
+            ("prog", "prog", ""),
+            ("prog \"a  b\" c", "prog", "\"a  b\" c"),
+            ("prog a*b \"c*\"d\"", "prog", "a*b \"c*\"d\""),
+            ("\"prog\" a", "prog", "a"),
+            ("\"prog\"a", "prog", "a"),
+            ("\"my prog\" a", "my prog", "a"),
+        ] {
+            assert_eq!(
+                split_command_line(line.as_bytes()),
+                Some((name.to_string(), rest.as_bytes())),
+                "{line:?}"
+            );
+        }
+        for line in ["", " \n", "\"\" a"] {
+            assert_eq!(split_command_line(line.as_bytes()), None, "{line:?}");
+        }
     }
 
     #[test]
