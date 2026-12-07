@@ -436,9 +436,7 @@ fn match_first(
         dospattern::parse(&pattern_bytes).map_err(|_| crate::dosargs::ERROR_BAD_TEMPLATE)?;
 
     if !has_wild {
-        let bptr = dos
-            .lock(heap, mem, &pat_str, SHARED_LOCK)
-            .map_err(|_| ERROR_OBJECT_NOT_FOUND)?;
+        let bptr = dos.lock(heap, mem, &pat_str, SHARED_LOCK)?;
         let addr = addr_from_bptr(bptr);
         let entry = dos.locks.get(&addr).expect("just locked").clone();
         let device = dos.is_device_lock(addr);
@@ -1149,6 +1147,22 @@ mod tests {
         let ap = alloc_ap(&mut heap, &mut mem, 0);
         let err = match_first(&mut heap, &mut mem, &mut dos, b"SYS:missing.txt", ap).unwrap_err();
         assert_eq!(err, ERROR_OBJECT_NOT_FOUND);
+    }
+
+    #[test]
+    fn non_wildcard_object_that_cannot_be_locked_is_object_in_use() {
+        let tmp = TempDir::new("nonwild-in-use");
+        let (mut heap, mut mem, mut dos) = setup(tmp.path());
+        let ap = alloc_ap(&mut heap, &mut mem, 0);
+        dos.open(
+            &mut heap,
+            &mut mem,
+            "SYS:log.txt",
+            crate::dosfile::MODE_NEWFILE,
+        )
+        .unwrap();
+        let err = match_first(&mut heap, &mut mem, &mut dos, b"SYS:log.txt", ap).unwrap_err();
+        assert_eq!(err, crate::dosfile::ERROR_OBJECT_IN_USE);
     }
 
     #[test]
