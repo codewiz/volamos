@@ -3159,7 +3159,7 @@ fn check_ram_fits(load_end: u32, stack_size: u32, ram_size: u32) -> Result<(), S
 #[allow(clippy::too_many_arguments)] // internal helper; one param per thing a nested run inherits from its parent
 fn build_nested_runtime(
     program: &volamos_core::dosseg::ProgramSource,
-    args: &[String],
+    args: &[u8],
     vfs_config: Option<VfsConfig>,
     stack_size: u32,
     layout: volamos_core::memmap::MemoryLayout,
@@ -3224,8 +3224,8 @@ fn build_nested_runtime(
     let config = StartConfig {
         entry,
         load_end,
-        args: args.to_vec(),
-        raw_command_line: None,
+        args: Vec::new(),
+        raw_command_line: Some(args.to_vec()),
         stack_size,
         attn_flags: attn_flags_for(cpu_type, fpu),
         program_name: program.file_name(),
@@ -3348,7 +3348,7 @@ const MAX_NESTED_COMMANDS: u32 = 8;
 #[allow(clippy::too_many_arguments)] // internal helper; one param per thing a nested run inherits from its parent
 fn run_nested_program(
     program: &volamos_core::dosseg::ProgramSource,
-    args: &[String],
+    args: &[u8],
     local_vars: &[(Vec<u8>, Vec<u8>)],
     vfs_config: Option<VfsConfig>,
     stack_size: u32,
@@ -6648,7 +6648,7 @@ mod tests {
         let file = NestedTempFile::new("167", &[0xF2, 0x00, 0x00, 0x00]);
         let runtime = build_nested_runtime(
             &volamos_core::dosseg::ProgramSource::Host(file.path.clone()),
-            &[],
+            b"\n",
             None,
             DEFAULT_STACK_SIZE,
             volamos_core::memmap::MemoryLayout::legacy_exact(1 << 20), // 1 MiB -- comfortably more than this tiny program needs

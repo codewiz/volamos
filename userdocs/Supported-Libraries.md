@@ -227,7 +227,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   a disk at all.
 - `LoadSeg`/`UnLoadSeg` (real `BPTR` seglists), `RunCommand`, and
   `SystemTagList`/`System`/`Execute` for tools that shell out to
-  another guest program. Overlay executables (`HUNK_OVERLAY`) load node
+  another guest program. The command name may be in double quotes, and the
+  command gets the rest of the line unchanged, quotes included, as on
+  AmigaOS. Overlay executables (`HUNK_OVERLAY`) load node
   by node through the overlay manager's `LoadSeg(NULL, table, fh)`; a
   node can be `UnLoadSeg`ed when a sibling displaces it, and unloading
   the root frees every loaded node, the overlay tables, and closes the

@@ -324,6 +324,16 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// If `line` starts with an item in double quotes, that item, unescaped,
+/// and the length of its quoted form.
+pub(crate) fn read_quoted_item(line: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut reader = Reader::new(line, 0);
+    match reader.read_item() {
+        (ItemKind::Quoted, item) => Some((item, reader.pos)),
+        _ => None,
+    }
+}
+
 /// In-progress parse result for one template keyword, before
 /// materialization into guest memory.
 #[derive(Debug, Default)]

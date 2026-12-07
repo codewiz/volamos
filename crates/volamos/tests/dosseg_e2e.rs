@@ -111,6 +111,41 @@ fn systest_runs_nested_echoargs_and_propagates_output_and_control() {
     );
 }
 
+/// `SystemTagList("\"TEST:echoargs\" \"a b\"", NULL)`: the command name
+/// may be in quotes, and the command gets its arguments with their own.
+#[test]
+fn system_handles_quotes_as_the_shell_does() {
+    let tmp = TempDir::new("systest-quotes");
+    fs::copy(ECHOARGS_PATH, tmp.path().join("echoargs")).expect("copy echoargs fixture");
+
+    // systest, with another command of the same length.
+    let command = b"TEST:echoargs sys arg";
+    let quoted = b"\"TEST:echoargs\" \"a b\"";
+    let mut systest = fs::read(SYSTEST_PATH).expect("read systest fixture");
+    let at = systest
+        .windows(command.len())
+        .position(|bytes| bytes == command)
+        .expect("systest's command");
+    systest[at..at + command.len()].copy_from_slice(quoted);
+    let systest_path = tmp.path().join("systest");
+    fs::write(&systest_path, systest).expect("write the patched systest");
+
+    let output = volamos()
+        .arg("-V")
+        .arg(format!("TEST:{}", tmp.path().display()))
+        .arg(&systest_path)
+        .output()
+        .expect("failed to run volamos");
+
+    assert_eq!(
+        output.status.code(),
+        Some(SYSTEST_SUCCESS_EXIT_CODE),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout_of(&output), "\"a b\" \nafter system\n");
+}
+
 /// Without any volume mapping at all, `SystemTagList` can't resolve
 /// "TEST:echoargs" (no `Vfs` installed -- see `crate::dosseg`'s "No VFS
 /// configured"-style failure path), so `D0` comes back `-1` and systest
