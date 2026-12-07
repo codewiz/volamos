@@ -111,9 +111,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/
   `ExAllEnd`/`CurrentDir`/`ParentDir`/`ParentOfFH`/`SameLock`/
   `ChangeMode`/`NameFromLock`/`GetCurrentDirName`.
-  On a host volume, `Lock` on a file that is open with `MODE_NEWFILE` fails
-  with `ERROR_OBJECT_IN_USE`, as on AmigaOS, unless `ChangeMode` made the
-  handle's lock shared.
+  On a host volume, `Lock`, `Open` and `Rename` on a file that is open with
+  `MODE_NEWFILE` fail with `ERROR_OBJECT_IN_USE`, as on AmigaOS, unless
+  `ChangeMode` made the handle's lock shared.
   `ExAll` honours both `eac_MatchString` and `eac_MatchFunc`: a guest
   `struct Hook` is called for each entry once it is filled in (`A0` the hook,
   `A1` the `ExAllData`, `A2` a pointer to the `ED_*` type; `D0.W` the answer),
