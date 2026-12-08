@@ -1040,6 +1040,20 @@ models.)
       it means a benchmark that shells out mid-measurement will
       under-report.
 
+**Misaligned data accesses take extra clocks** from the 68020 up, so a
+compiler that uses them to save instructions doesn't look better than it
+is:
+
+| CPU | Accesses that cross a multiple of | Extra clocks |
+| --- | --- | --- |
+| 68020 | 4 bytes | 3 |
+| 68030 | 4 bytes | 2 |
+| 68040 | 8 bytes for reads, 16 bytes for writes | 1 |
+| 68060 | their own size | 1 for reads, 2 for writes |
+
+These are Motorola's figures for memory without wait states, or for data
+in the cache on the 68040 and 68060.
+
 **`--cpu 68060` times as a booted machine, not a freshly reset one.**
 A reset 68060 issues one instruction at a time; it is `68060.library`,
 at boot, that switches on superscalar dispatch (`PCR.ESS`). volamos has

@@ -358,6 +358,28 @@ pub struct MemWaitCosts {
     pub write_clocks: f64,
 }
 
+/// What a misaligned data access costs, see
+/// [`FlatMemory::set_misaligned_costs`]: `clocks` more than an aligned one
+/// if it crosses a multiple of `boundary` bytes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MisalignedCost {
+    /// A power of two, or `None` for the size of the access.
+    pub(crate) boundary: Option<u32>,
+    pub(crate) clocks: u32,
+}
+
+impl MisalignedCost {
+    #[inline]
+    fn clocks_for(self, address: u32, len: u32) -> u64 {
+        let boundary = self.boundary.unwrap_or(len);
+        if self.clocks != 0 && (address & (boundary - 1)) + len > boundary {
+            u64::from(self.clocks)
+        } else {
+            0
+        }
+    }
+}
+
 /// How a modeled data cache handles stores -- the difference between
 /// what the 68030 does and what AmigaOS makes the 68040/68060 do.
 ///
@@ -849,6 +871,12 @@ pub struct FlatMemory {
     /// Boxed for the same reason [`Self::shadow`] is: the disabled
     /// case shouldn't carry the model's `Vec` inline.
     mem_timing: Option<Box<MemTimingModel>>,
+    /// See [`Self::set_misaligned_costs`].
+    misaligned_read: MisalignedCost,
+    misaligned_write: MisalignedCost,
+    /// Clocks charged for misaligned accesses but not yet handed to the
+    /// cycle total.
+    misaligned_clocks: u64,
     /// Whether the most recent instruction-stream fetch hit
     /// [`Self::icache`] -- backs
     /// [`m68k::AddressBus::last_fetch_was_cached`] (via
@@ -902,6 +930,9 @@ impl FlatMemory {
             ports: Vec::new(),
             icache: None,
             mem_timing: None,
+            misaligned_read: MisalignedCost::default(),
+            misaligned_write: MisalignedCost::default(),
+            misaligned_clocks: 0,
             icache_last_fetch_cached: true,
             icache_fetches_cached_since_begin: true,
             fetch_fill_clocks: 0.0,
@@ -1235,6 +1266,7 @@ impl FlatMemory {
         if let Some(timing) = &mut self.mem_timing {
             timing.note_read(address, len);
         }
+        self.misaligned_clocks += self.misaligned_read.clocks_for(address, len);
         if self.shadow.is_some() {
             self.check_guest_access(address, len, false);
         }
@@ -1294,6 +1326,7 @@ impl FlatMemory {
         if let Some(timing) = &mut self.mem_timing {
             timing.note_write(address, len);
         }
+        self.misaligned_clocks += self.misaligned_write.clocks_for(address, len);
     }
 
     /// The primary segment's bytes only (all of RAM unless the layout
@@ -1487,13 +1520,21 @@ impl FlatMemory {
         )));
     }
 
-    /// Whole clocks charged by [`Self::enable_mem_timing`]'s model
-    /// since the last call, for `crate::backend`'s `run_via_cycles` to
-    /// fold into the run's cycle total. `0` when no model is installed.
+    /// Charges misaligned data reads and writes, for `--clock-mhz`.
+    pub(crate) fn set_misaligned_costs(&mut self, read: MisalignedCost, write: MisalignedCost) {
+        self.misaligned_read = read;
+        self.misaligned_write = write;
+    }
+
+    /// Whole clocks charged by [`Self::enable_mem_timing`]'s model and
+    /// for misaligned accesses since the last call, for
+    /// `crate::backend`'s `run_via_cycles` to fold into the run's cycle
+    /// total.
     pub(crate) fn take_mem_timing_clocks(&mut self) -> u64 {
+        let misaligned = std::mem::take(&mut self.misaligned_clocks);
         match &mut self.mem_timing {
-            Some(timing) => timing.take_whole_clocks(),
-            None => 0,
+            Some(timing) => misaligned + timing.take_whole_clocks(),
+            None => misaligned,
         }
     }
 

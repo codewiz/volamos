@@ -36,7 +36,7 @@ use m68k::{AddressBus, CpuCore, StepResult};
 
 use crate::cpu::{AddressRegister, Cpu, DataRegister, StopReason, TrapInfo, TrapKind};
 use crate::m68kops::{self, ControlFlowOp};
-use crate::memory::{AddressSpace, FlatMemory, StoreSize};
+use crate::memory::{AddressSpace, FlatMemory, MisalignedCost, StoreSize};
 
 /// Re-exported so callers (the CLI's `--cpu` flag) can name a model
 /// without depending on the `m68k` crate directly -- see
@@ -293,6 +293,28 @@ impl AddressBus for FlatMemory {
             });
         }
         out
+    }
+}
+
+/// What misaligned reads and writes cost on `cpu_type`. The `m68k` crate's
+/// timing tables are for aligned accesses, and it leaves the rest to the
+/// bus.
+fn misaligned_costs(cpu_type: CpuType) -> (MisalignedCost, MisalignedCost) {
+    let cost = |boundary, clocks| MisalignedCost { boundary, clocks };
+    match cpu_type {
+        // Another bus cycle for the second longword (MC68030UM, Table 7-6),
+        // which takes at least three clocks on the 68020, and two on the
+        // 68030.
+        CpuType::M68EC020 | CpuType::M68020 => (cost(Some(4), 3), cost(Some(4), 3)),
+        CpuType::M68EC030 | CpuType::M68030 => (cost(Some(4), 2), cost(Some(4), 2)),
+        // Another cache access, where a read gets 8 bytes and a write is
+        // within a 16-byte line (MC68040UM, 4.3).
+        CpuType::M68EC040 | CpuType::M68LC040 | CpuType::M68040 => {
+            (cost(Some(8), 1), cost(Some(16), 1))
+        }
+        // MC68060UM, section 10.
+        CpuType::M68060 => (cost(None, 1), cost(None, 2)),
+        _ => Default::default(),
     }
 }
 
@@ -1150,6 +1172,9 @@ impl M68kCpu {
 
         const CYCLE_BUDGET: i32 = i32::MAX;
 
+        let (read, write) = misaligned_costs(self.core.cpu_type);
+        mem.set_misaligned_costs(read, write);
+
         loop {
             let pc = self.pc();
             // Two bytes: an opcode word. Mapped means in any RAM segment,
@@ -1180,7 +1205,7 @@ impl M68kCpu {
             // outbound only, and isn't called above the 68010), so the
             // data-cache/memory-latency model accumulates its charge in
             // `FlatMemory` and this -- the owner of the cycle total --
-            // folds it in. Zero unless `--mem-wait` installed a model.
+            // folds it in. So does the charge for misaligned accesses.
             self.cycles = self.cycles.saturating_add(mem.take_mem_timing_clocks());
             self.instructions = self
                 .instructions
@@ -2579,6 +2604,62 @@ mod tests {
 
         assert_eq!(reason, StopReason::BudgetExhausted);
         assert_eq!(cpu.pc(), start + 6);
+    }
+
+    /// The clocks that the instruction `opcode` takes, which accesses
+    /// memory through A0, at `offset` into a cache line.
+    fn clocks_at(cpu_type: CpuType, opcode: u16, offset: usize) -> u64 {
+        let line = (TRAP_TABLE_END + 0x100) & !15;
+        let mut mem = FlatMemory::new(TEST_MEM_SIZE);
+        let mut cpu = M68kCpu::with_config(cpu_type, false);
+        load_words(&mut mem, TRAP_TABLE_END, &[opcode, 0xA000]);
+        cpu.set_pc(TRAP_TABLE_END);
+        cpu.set_address_register(AddressRegister(0), line + offset as u32);
+        cpu.set_clock_mhz(Some(25.0));
+        cpu.run(&mut mem);
+        cpu.emulated_cycles()
+    }
+
+    #[test]
+    fn misaligned_accesses_take_extra_clocks() {
+        const READ_WORD: u16 = 0x3010; // move.w (a0),d0
+        const READ_LONG: u16 = 0x2010; // move.l (a0),d0
+        const WRITE_WORD: u16 = 0x3080; // move.w d0,(a0)
+        const WRITE_LONG: u16 = 0x2080; // move.l d0,(a0)
+
+        // The extra clocks at each offset, repeated to the end of the line.
+        let expected: [(CpuType, u16, &[u64]); 14] = [
+            // The 68000 can't access odd addresses.
+            (CpuType::M68000, READ_LONG, &[0]),
+            (CpuType::M68000, WRITE_LONG, &[0]),
+            (CpuType::M68020, READ_WORD, &[0, 0, 0, 3]),
+            (CpuType::M68020, READ_LONG, &[0, 3, 3, 3]),
+            (CpuType::M68020, WRITE_WORD, &[0, 0, 0, 3]),
+            (CpuType::M68020, WRITE_LONG, &[0, 3, 3, 3]),
+            (CpuType::M68030, READ_LONG, &[0, 2, 2, 2]),
+            (CpuType::M68030, WRITE_LONG, &[0, 2, 2, 2]),
+            (CpuType::M68040, READ_LONG, &[0, 0, 0, 0, 0, 1, 1, 1]),
+            (
+                CpuType::M68040,
+                WRITE_LONG,
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1],
+            ),
+            (CpuType::M68060, READ_WORD, &[0, 1]),
+            (CpuType::M68060, READ_LONG, &[0, 1, 1, 1]),
+            (CpuType::M68060, WRITE_WORD, &[0, 2]),
+            (CpuType::M68060, WRITE_LONG, &[0, 2, 2, 2]),
+        ];
+        for (cpu_type, opcode, extra) in expected {
+            let aligned = clocks_at(cpu_type, opcode, 0);
+            let step = if cpu_type == CpuType::M68000 { 2 } else { 1 };
+            for offset in (0..16).step_by(step) {
+                assert_eq!(
+                    clocks_at(cpu_type, opcode, offset),
+                    aligned + extra[offset % extra.len()],
+                    "{cpu_type:?} {opcode:#06x} at {offset}"
+                );
+            }
+        }
     }
 
     #[test]
