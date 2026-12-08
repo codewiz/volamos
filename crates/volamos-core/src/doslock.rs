@@ -39,9 +39,11 @@
 //! A file open with an exclusive lock is the exception: the calls that take
 //! its name (`Lock`, `Open`, `DeleteFile`, `Rename`, `SetProtection`,
 //! `SetComment` and `SetFileDate`) and `DupLockFromFH` fail on it with
-//! `ERROR_OBJECT_IN_USE`, as on an FFS volume on AmigaOS. `MODE_NEWFILE`
-//! opens a file that way (NDK 3.2 `dos/dos.h`), so a C library that checks
-//! for a file by locking it does not find one it is still writing.
+//! `ERROR_OBJECT_IN_USE`. This matches FFS on Kickstart 3.1 (tested under
+//! Copperline), but not `RAM:`, where `Rename` and the `Set` calls succeed.
+//! `MODE_NEWFILE` opens a file that way (NDK 3.2 `dos/dos.h`), so a C
+//! library that checks for a file by locking it does not find one it is
+//! still writing.
 //! `ChangeMode` can make a handle's lock shared or exclusive. This covers
 //! host volumes only, not ones on a disk image ([`crate::dosdev`]).
 //!
@@ -142,7 +144,7 @@ use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
 use crate::dosfile::{
     DosState, ERROR_INVALID_LOCK, ERROR_OBJECT_IN_USE, ERROR_OBJECT_WRONG_TYPE, HostHandle,
-    MODE_NEWFILE, MODE_OLDFILE, MODE_READWRITE, map_io_error, map_vfs_error,
+    map_io_error, map_vfs_error,
 };
 use crate::dosmeta;
 use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, read_c_string, write_c_string};
@@ -764,22 +766,16 @@ impl DosState {
     /// is to avoid. For `CHANGE_FH`, it decides whether `Lock` is denied
     /// on the file (see the module docs' "Lock model" section).
     ///
-    /// `newmode` is [`SHARED_LOCK`] or [`EXCLUSIVE_LOCK`]; for `CHANGE_FH`
-    /// it can also be one of `Open`'s modes, of which only `MODE_NEWFILE`
-    /// is exclusive (checked on AmigaOS).
+    /// Like FFS on Kickstart 3.1 (tested under Copperline), it accepts any
+    /// `newmode`, and treats all but [`EXCLUSIVE_LOCK`] as shared.
     ///
-    /// Returns `false` for an unknown lock/filehandle (per `type`), an
-    /// invalid `type` value or any other `newmode` -- real `ChangeMode`'s own warning is that
+    /// Returns `false` for an unknown lock/filehandle (per `type`) or an
+    /// invalid `type` value -- real `ChangeMode`'s own warning is that
     /// passing the *wrong* type for `object` "may crash the system", a
     /// risk that doesn't apply here since this is a plain lookup rather
     /// than a real handler dereferencing the object by its assumed
     /// type.
     pub fn change_mode(&mut self, change_type: i32, object_addr: u32, newmode: i32) -> bool {
-        let make_exclusive = match (change_type, newmode) {
-            (_, SHARED_LOCK) | (CHANGE_FH, MODE_OLDFILE | MODE_READWRITE) => false,
-            (_, EXCLUSIVE_LOCK) | (CHANGE_FH, MODE_NEWFILE) => true,
-            _ => return false,
-        };
         match change_type {
             CHANGE_LOCK => match self.locks.get_mut(&object_addr) {
                 Some(entry) => {
@@ -790,7 +786,7 @@ impl DosState {
             },
             CHANGE_FH => match self.handles.get_mut(&object_addr) {
                 Some(HostHandle::HostFile { exclusive, .. }) => {
-                    *exclusive = make_exclusive;
+                    *exclusive = newmode == EXCLUSIVE_LOCK;
                     true
                 }
                 Some(_) => true,
@@ -1787,7 +1783,7 @@ mod tests {
     use super::*;
     use crate::backend::{M68kCpu, TRAP_TABLE_END};
     use crate::dispatch::{Runtime, StartConfig};
-    use crate::dosfile::ERROR_OBJECT_NOT_FOUND;
+    use crate::dosfile::{ERROR_OBJECT_NOT_FOUND, MODE_NEWFILE, MODE_OLDFILE, MODE_READWRITE};
     use crate::memory::FlatMemory;
     use crate::vfs::{Vfs, VfsConfig};
     use std::fs;
@@ -2905,39 +2901,22 @@ mod tests {
                 .unwrap(),
         );
 
-        // The results of ChangeMode() and then Lock() on AmigaOS.
-        for (mode, changes, locks) in [
-            (0, false, false),
-            (SHARED_LOCK, true, true),
-            (EXCLUSIVE_LOCK, true, false),
-            (MODE_OLDFILE, true, true),
-            (MODE_NEWFILE, true, false),
-            (MODE_READWRITE, true, true),
-            (0, false, true),
+        // Each mode, and whether Lock() then succeeds.
+        for (mode, locks) in [
+            (SHARED_LOCK, true),
+            (EXCLUSIVE_LOCK, false),
+            (MODE_OLDFILE, true),
+            (MODE_NEWFILE, true),
+            (MODE_READWRITE, true),
+            (EXCLUSIVE_LOCK, false),
+            (0, true),
         ] {
-            assert_eq!(dos.change_mode(CHANGE_FH, fh, mode), changes, "{mode}");
+            assert!(dos.change_mode(CHANGE_FH, fh, mode), "{mode}");
             let lock = dos.lock(&mut heap, &mut mem, "SYS:f.txt", SHARED_LOCK);
             assert_eq!(lock.is_ok(), locks, "{mode}");
             if let Ok(lock) = lock {
                 dos.unlock(&mut heap, addr_from_bptr(lock));
             }
-        }
-    }
-
-    #[test]
-    fn change_mode_on_a_lock_takes_only_lock_modes() {
-        let tmp = TempDir::new("changemode-lock-modes");
-        fs::write(tmp.path().join("f.txt"), b"hi").unwrap();
-        let mut heap = GuestHeap::new(0x1000, 0x4000);
-        let mut mem = FlatMemory::new(0x4000);
-        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
-        let lock = addr_from_bptr(
-            dos.lock(&mut heap, &mut mem, "SYS:f.txt", SHARED_LOCK)
-                .unwrap(),
-        );
-        for mode in [0, MODE_OLDFILE, MODE_NEWFILE, MODE_READWRITE] {
-            assert!(!dos.change_mode(CHANGE_LOCK, lock, mode), "{mode}");
-            assert_eq!(dos.locks.get(&lock).unwrap().access, SHARED_LOCK);
         }
     }
 
