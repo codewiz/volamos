@@ -117,8 +117,10 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   on FFS, so the `st_ino` a libc `stat()` returns tells files apart.
   On a host volume, a file that is open with `MODE_NEWFILE` can't be locked,
   opened, deleted or renamed, nor its protection bits, comment or date set:
-  these fail with `ERROR_OBJECT_IN_USE`, as on an FFS volume on AmigaOS,
-  unless `ChangeMode` made the handle's lock shared.
+  these fail with `ERROR_OBJECT_IN_USE`, unless `ChangeMode` made the handle's
+  lock shared. This matches FFS on Kickstart 3.1 (tested under Copperline); on
+  `RAM:`, Kickstart 3.1 lets a program rename the file and set its protection
+  bits, comment and date.
   `ExAll` honours both `eac_MatchString` and `eac_MatchFunc`: a guest
   `struct Hook` is called for each entry once it is filled in (`A0` the hook,
   `A1` the `ExAllData`, `A2` a pointer to the `ED_*` type; `D0.W` the answer),
