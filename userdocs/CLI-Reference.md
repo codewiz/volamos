@@ -11,7 +11,8 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--max-instructions N] [--date WHEN [--date-advance]] [--jit|--no-jit] [--clock-mhz N] [--sanitize]
         [--sanitize-uninit] [--sanitize-lowmem] [--sanitize-wild]
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
-        [--emu68-debug] [--stack-report] [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net]
+        [--emu68-debug] [--stack-report] [--report-json FILE]
+        [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net]
         [--workbench] [--shell] [--config FILE|--no-config]
         <program> [args...]
 volamos --completions bash|elvish|fish|powershell|zsh
@@ -1899,6 +1900,111 @@ one stack says nothing about usage on another, so they're never summed
 together. Printed to stderr, like every other instrumentation flag's
 exit report, so it never mixes into the guest program's own stdout
 output.
+
+## `--report-json FILE`
+
+Writes one JSON document to `FILE` when the run ends: how it ended, what
+the sanitizer found, stack and `--clock-mhz` figures, and the
+configuration the run used. It is for a harness that wants the numbers
+without scraping the text on stderr, which is free to change between
+releases and shares the stream with the guest's own stderr. The text
+reports are still printed. CLI-only, like the other instrumentation
+flags: a stale `.volamos` should not be able to turn it on.
+
+```sh
+volamos --sanitize-lowmem --clock-mhz 25 --report-json run.json fixtures/hello
+```
+
+The file starts with `schema_version`, which is `1` and changes only when
+a field changes meaning or goes away; a field that is only added keeps
+it, so a reader should ignore names it does not know. Sections for
+something that was not asked for are `null`, never missing.
+
+| Field | Contents |
+| --- | --- |
+| `schema_version`, `volamos_version` | The format's version and the volamos that wrote it |
+| `outcome.reason` | How the run ended, from the table below |
+| `outcome.message` | The `volamos: …` diagnostic for `runtime_error` and `config_error`, else `null` |
+| `outcome.exit_code` | The status volamos exits with, as [Exit codes](#exit-codes) describes |
+| `outcome.guest_exit_code` | What the guest returned, before `97`/`99` replaced it; `null` if it never returned one |
+| `outcome.wall_seconds` | Host time the run took, from the start of option handling; the emulated time is `clock.emulated_seconds` |
+| `outcome.detail` | Where and why a run stopped, else `null`; see below |
+| `config` | The effective configuration, after the command line, config files and defaults are merged: `program`, `cpu`, `fpu`, `jit`, `ram_size`, `stack_size`, `memory_map` (each region's `kind`, `base` and `size`), `clock_mhz`, `cache`, `mem_wait`, `sanitize` (`enabled`, `uninit`, `low_memory`, `wild`), `stack_report`, `timeout_seconds`, `max_instructions`, `date`, `workbench`, `shell`, `gdbserver`. `null` for a run refused before it had one |
+| `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
+| `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total` (an empty list when no library call was ever dispatched) |
+| `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report) and `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) |
+
+`outcome.reason` is one of:
+
+| `reason` | Meaning | `exit_code` |
+| --- | --- | --- |
+| `normal` | The guest returned | its own |
+| `sanitizer` | [`--sanitize`](#-sanitize) reported violations | `99` |
+| `limit` | [`--timeout` or `--max-instructions`](#-timeout-seconds-max-instructions-n) stopped it | `97` |
+| `runtime_error` | volamos could not carry the run through | `98` |
+| `config_error` | A config file or the options were refused before the run | `98` |
+| `forced` | The process was ended from outside: `SIGTERM`, a second Ctrl-C, or `--timeout` on a guest blocked in a host call | `128` + the signal, or `97` |
+
+`outcome.detail` says more for three ways a run ends, each with `pc` and
+`location` (`file:line` or `symbol+offset` when the program's debug info
+or symbols give one, else `null`):
+
+- a `limit` stop has `limit` (`instructions` or `timeout`) and the
+  `instructions` retired so far;
+- a `runtime_error` from a library call volamos does not implement has
+  `failure` `unimplemented_call`, the trapping `opcode`, and `candidates`:
+  each a `library`, a `function` and the `offset` of the call. One
+  candidate with a `function` is a call to a named function in a known
+  library, so a harness sweeping many programs can group its failures by
+  `library` and `function` without parsing the message. When the address
+  names no function, the candidates are the library bases it was near,
+  with `function` `null`;
+- a `runtime_error` from an instruction the CPU could not run (an illegal
+  one, say) has `failure` `unexpected_stop` and the CPU's `reason`.
+
+The `sanitizer` section has `detectors` (which of `uninit`, `low_memory`
+and `wild` were on), a `total`, a `by_class` object and the `list` of
+findings. Counts come three ways: `sites` is distinct program counters,
+as the text report's "site(s)"; `findings` is distinct `(pc, address,
+kind)` records, the entries of `list`; `violations` is how often they
+happened. The sanitizer logs at most 1000 distinct findings: past that the
+counts and `list` hold the logged ones only, and `suppressed` is how many
+further violations were seen and dropped (`0` when none were).
+`by_class` has the same three counts for each detector, always
+all five, so a count of zero is `0` and not a missing key:
+
+| Class | Detector |
+| --- | --- |
+| `heap` | Reads and writes of redzones, freed memory and below the stack pointer (`--sanitize`) |
+| `uninit` | Reads of memory never written ([`--sanitize-uninit`](#-sanitize-uninit)) |
+| `return_address` | A corrupted return address |
+| `low_memory` | The NULL page and exception vector table ([`--sanitize-lowmem`](#-sanitize-lowmem)) |
+| `wild` | Addresses no memory backs ([`--sanitize-wild`](#-sanitize-wild)) |
+
+Each entry of `list` has `class`, `kind` (`invalid_read`, `invalid_write`,
+`uninit_read` or `return_address_corrupted`), `pc`, `location` (`file:line`
+or `symbol+offset` when the program's debug info or symbols give one,
+else `null`), `address`, `size`, `hits`, and `site` and `reason` when they
+apply (`null_pointer`, `vector_table`, `unmapped`, … and `redzone`,
+`freed`, …). Addresses are numbers, not hex strings.
+
+```sh
+jq '.sanitizer.by_class.low_memory.violations' run.json
+```
+
+The file is written however the run ends once the command line has been
+understood: after a normal run, after one that fails, and when the
+process is ended by `SIGTERM`, a second Ctrl-C, or `--timeout` on a guest
+that is blocked in a host call. A run ended that way has only `outcome`
+and `config`, because the guest is still running and its state is not
+safe to read: `sanitizer`, `stack` and `clock` are `null`. A report that
+cannot be written (a directory that does not exist, say) is a note on
+stderr and never changes the run's exit status.
+
+Only the top-level program is reported. A program it starts with
+`System()` or `Execute()` runs in its own runtime, and its sanitizer
+findings, stack use and cycles are not in the file (its output and
+status reach the parent as they always did).
 
 ## `--gdbserver [ADDR:]PORT`
 

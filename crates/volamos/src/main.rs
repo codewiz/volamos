@@ -94,6 +94,7 @@
 mod completions;
 mod config;
 mod gdbserver;
+mod report;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -304,6 +305,8 @@ struct Options {
     gdbserver: Option<std::net::SocketAddr>,
     /// `--gdbserver-nowait`: start the program without waiting for gdb.
     gdbserver_nowait: bool,
+    /// `--report-json FILE` (issue #458): see [`report`].
+    report_json: Option<PathBuf>,
     volumes: Vec<(String, PathBuf)>,
     /// `-D`/`--disk`/`DISK`: disk images for `scsi.device` (issue #461).
     disks: Vec<volamos_core::diskimage::DiskImageSpec>,
@@ -1384,6 +1387,24 @@ struct Cli {
     )]
     stack_report: bool,
 
+    /// Write a machine-readable report of the run to FILE at exit (JSON)
+    #[arg(
+        long = "report-json",
+        value_name = "FILE",
+        help_heading = "Instrumentation",
+        long_help = "Write one JSON document to FILE when the run ends, alongside the usual \
+                      text output on stderr: how it ended (the guest's exit status, volamos's \
+                      own and why), the sanitizer's findings with a count per detector, \
+                      --stack-report's usage, --clock-mhz's cycles and cache and native-call \
+                      totals, and the configuration the run used. The file is also written \
+                      when the run fails, and when the process is ended by a signal or by \
+                      --timeout on a guest blocked in a host call, though a run ended that way \
+                      has only the outcome and the configuration. Only the top-level program is \
+                      reported, not programs it starts with System() or Execute(). CLI-only. \
+                      See the CLI reference for the format."
+    )]
+    report_json: Option<PathBuf>,
+
     /// Wait for gdb on this TCP port before running the program
     #[arg(
         long = "gdbserver",
@@ -2407,6 +2428,7 @@ fn resolve(
         shell: false,
         gdbserver: None,
         gdbserver_nowait: false,
+        report_json: None,
         volumes: overrides.volumes,
         disks: overrides.disks,
         assigns: overrides.assigns,
@@ -2678,6 +2700,278 @@ fn report_sanitizer_violations(
         return true;
     }
     false
+}
+
+/// `--report-json`'s `config` section: what the run is using, so a report
+/// describes itself (issue #458). The effective values, after the command
+/// line, config files and defaults have been merged -- not what was typed.
+fn config_json(opts: &Options) -> report::Json {
+    use report::Json;
+    let regions = opts
+        .layout
+        .regions()
+        .iter()
+        .map(|r| {
+            Json::object([
+                ("kind", Json::str(r.kind.name())),
+                ("base", Json::UInt(u64::from(r.base))),
+                ("size", Json::UInt(u64::from(r.size))),
+            ])
+        })
+        .collect();
+    Json::object([
+        ("program", Json::str(opts.program.clone())),
+        ("cpu", Json::str(cpu_model_name(opts.cpu_type))),
+        ("fpu", Json::Bool(opts.fpu)),
+        ("jit", Json::Bool(opts.jit)),
+        ("ram_size", Json::UInt(u64::from(opts.ram_size))),
+        ("stack_size", Json::UInt(u64::from(opts.stack_size))),
+        ("memory_map", Json::Array(regions)),
+        ("clock_mhz", Json::opt(opts.clock_mhz, Json::Float)),
+        ("cache", Json::Bool(opts.cache)),
+        (
+            "mem_wait",
+            Json::opt(opts.mem_wait, |(read_line, write)| {
+                Json::object([
+                    ("read_line_clocks", Json::Float(read_line)),
+                    ("write_clocks", Json::Float(write)),
+                ])
+            }),
+        ),
+        (
+            "sanitize",
+            Json::object([
+                ("enabled", Json::Bool(opts.sanitize.enabled)),
+                ("uninit", Json::Bool(opts.sanitize.uninit)),
+                ("low_memory", Json::Bool(opts.sanitize.lowmem)),
+                ("wild", Json::Bool(opts.sanitize.wild)),
+            ]),
+        ),
+        ("stack_report", Json::Bool(opts.stack_report)),
+        ("timeout_seconds", Json::opt(opts.timeout, Json::Float)),
+        (
+            "max_instructions",
+            Json::opt(opts.max_instructions, Json::UInt),
+        ),
+        ("date", Json::opt(opts.date, Json::Int)),
+        ("workbench", Json::Bool(opts.workbench)),
+        ("shell", Json::Bool(opts.shell)),
+        ("gdbserver", Json::Bool(opts.gdbserver.is_some())),
+    ])
+}
+
+/// `--report-json`'s `sanitizer` section: the violations, each with the
+/// source location the debug info or symbols give, and a count per
+/// detector -- `low_memory` is `--sanitize-lowmem`'s, `wild`
+/// `--sanitize-wild`'s. `null` for a run without `--sanitize`.
+///
+/// The counts come three ways, over everything (`total`) and per detector
+/// (`by_class`): `sites` is distinct PCs, as the text report's "site(s)";
+/// `findings` distinct `(pc, address, kind)` records, the entries of
+/// `list`; `violations` how often they happened in all.
+fn sanitizer_json(
+    runtime: &Runtime<M68kCpu>,
+    program: Option<(&loader::HunkFile, &loader::LoadResult)>,
+) -> report::Json {
+    use report::Json;
+    use volamos_core::sanitize::{ViolationClass, ViolationKind};
+    let Some(shadow) = runtime.memory().shadow() else {
+        return Json::Null;
+    };
+    let violations = shadow.violations();
+    // Three counts, from coarse to fine, over any set of violations:
+    // distinct PCs (the text report's "site(s)"), distinct
+    // `(pc, address, kind)` records, and how often they happened.
+    let counts = |of: &mut dyn Iterator<Item = &volamos_core::sanitize::Violation>| {
+        let (mut pcs, mut findings, mut hits) = (std::collections::BTreeSet::new(), 0u64, 0u64);
+        for v in of {
+            pcs.insert(v.pc);
+            findings += 1;
+            hits += v.hits;
+        }
+        Json::object([
+            ("sites", Json::UInt(pcs.len() as u64)),
+            ("findings", Json::UInt(findings)),
+            ("violations", Json::UInt(hits)),
+        ])
+    };
+    let by_class = ViolationClass::ALL
+        .iter()
+        .map(|&class| {
+            let counted = counts(&mut violations.iter().filter(|v| v.class() == class));
+            (class.name().to_string(), counted)
+        })
+        .collect();
+    let list = violations
+        .iter()
+        .map(|v| {
+            let kind = match v.kind {
+                ViolationKind::InvalidRead => "invalid_read",
+                ViolationKind::InvalidWrite => "invalid_write",
+                ViolationKind::UninitRead => "uninit_read",
+                ViolationKind::ReturnAddressCorrupted => "return_address_corrupted",
+            };
+            let location = program
+                .and_then(|(file, load)| load.lookup_location(file, v.pc))
+                .map(|loc| format_location(&loc));
+            Json::object([
+                ("class", Json::str(v.class().name())),
+                ("kind", Json::str(kind)),
+                ("pc", Json::UInt(u64::from(v.pc))),
+                ("location", Json::opt(location, Json::Str)),
+                ("address", Json::UInt(u64::from(v.addr))),
+                ("size", Json::UInt(u64::from(v.size))),
+                ("hits", Json::UInt(v.hits)),
+                ("site", Json::opt(v.site, |site| Json::str(site.name()))),
+                ("reason", Json::opt(v.reason, |r| Json::str(r.name()))),
+            ])
+        })
+        .collect();
+    Json::object([
+        (
+            "detectors",
+            Json::object([
+                ("uninit", Json::Bool(shadow.report_uninit)),
+                ("low_memory", Json::Bool(shadow.report_low_memory)),
+                ("wild", Json::Bool(shadow.report_wild)),
+            ]),
+        ),
+        ("total", counts(&mut violations.iter())),
+        // Past `MAX_VIOLATIONS` distinct findings the log stops growing:
+        // the counts and `list` hold the logged ones only, and this is how
+        // many further violations were seen and dropped.
+        ("suppressed", Json::UInt(shadow.suppressed_count())),
+        ("by_class", Json::Object(by_class)),
+        ("list", Json::Array(list)),
+    ])
+}
+
+/// What `--report-json` says about a run that died inside the runtime,
+/// beyond the diagnostic text (`outcome.detail`): for a call volamos does
+/// not implement, which function it was, so a sweep can group failures by
+/// function without parsing prose; for an instruction the CPU could not
+/// run, where it was and why. `None` for any other failure.
+///
+/// `candidates` are the library entries the call could have been, as the
+/// diagnostic's own guess: one `library`/`function` when the offset names
+/// a function in a known library's table, else the bases the address was
+/// near, with `function` `null`.
+fn failure_detail(
+    error: &volamos_core::dispatch::RuntimeError,
+    locate: impl Fn(u32) -> Option<String>,
+) -> Option<report::Json> {
+    use report::Json;
+    use volamos_core::dispatch::{DispatchError, RuntimeError};
+    match error {
+        RuntimeError::Dispatch(DispatchError::UnknownCall {
+            pc,
+            opcode,
+            candidates,
+        }) => {
+            let candidates = candidates
+                .iter()
+                .map(|(name, offset)| {
+                    let (library, function) = match name.split_once('/') {
+                        Some((library, function)) => (library, Some(function)),
+                        None => (name.as_str(), None),
+                    };
+                    Json::object([
+                        ("library", Json::str(library)),
+                        ("function", Json::opt(function, Json::str)),
+                        ("offset", Json::Int(i64::from(*offset))),
+                    ])
+                })
+                .collect();
+            Some(Json::object([
+                ("failure", Json::str("unimplemented_call")),
+                ("pc", Json::UInt(u64::from(*pc))),
+                ("location", Json::opt(locate(*pc), Json::Str)),
+                ("opcode", Json::UInt(u64::from(*opcode))),
+                ("candidates", Json::Array(candidates)),
+            ]))
+        }
+        RuntimeError::UnexpectedStop { reason, pc } => Some(Json::object([
+            ("failure", Json::str("unexpected_stop")),
+            ("pc", Json::UInt(u64::from(*pc))),
+            ("location", Json::opt(locate(*pc), Json::Str)),
+            ("reason", Json::str(reason.clone())),
+        ])),
+        _ => None,
+    }
+}
+
+/// `--report-json`'s `stack` section: `--stack-report`'s regions, `null`
+/// without the flag and an empty list when no library call was dispatched.
+fn stack_json<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>) -> report::Json {
+    use report::Json;
+    let Some(entries) = runtime.stack_usage_report() else {
+        return Json::Null;
+    };
+    Json::Array(
+        entries
+            .iter()
+            .map(|entry| {
+                Json::object([
+                    ("lower", Json::UInt(u64::from(entry.sp_lower))),
+                    ("task", Json::UInt(u64::from(entry.task))),
+                    ("bytes_used", Json::UInt(u64::from(entry.bytes_used()))),
+                    ("bytes_total", Json::UInt(u64::from(entry.bytes_total()))),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// `--report-json`'s `clock` section: what `--clock-mhz` reports, `null`
+/// without it. `mem_timing` and `native_calls` are `null` when there was
+/// nothing to report, as the text report's lines are left out.
+fn clock_json<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>) -> report::Json {
+    use report::Json;
+    let Some((cycles, clock_hz)) = runtime.emulated_cycles() else {
+        return Json::Null;
+    };
+    let work = runtime.emulated_instruction_and_access_counts();
+    let mem_timing = runtime.mem_timing_counts().map(|c| {
+        Json::object([
+            ("data_reads", Json::UInt(c.reads)),
+            ("line_fills", Json::UInt(c.fills)),
+            ("line_hits", Json::UInt(c.hits)),
+            ("writes", Json::UInt(c.writes)),
+            ("dirty_line_writebacks", Json::UInt(c.evictions)),
+        ])
+    });
+    let native_calls = runtime
+        .native_call_counts()
+        .map(|(counts, copy_mem_bytes)| {
+            Json::object([
+                ("total", Json::UInt(counts.iter().map(|(_, n)| n).sum())),
+                ("copy_mem_bytes", Json::UInt(copy_mem_bytes)),
+                (
+                    "by_function",
+                    Json::Array(
+                        counts
+                            .iter()
+                            .map(|(name, n)| {
+                                Json::object([
+                                    ("function", Json::str(name.clone())),
+                                    ("calls", Json::UInt(*n)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])
+        });
+    Json::object([
+        ("cycles", Json::UInt(cycles)),
+        ("clock_hz", Json::Float(clock_hz)),
+        ("emulated_seconds", Json::Float(cycles as f64 / clock_hz)),
+        ("instructions", Json::opt(work, |(i, _, _)| Json::UInt(i))),
+        ("bus_reads", Json::opt(work, |(_, r, _)| Json::UInt(r))),
+        ("bus_writes", Json::opt(work, |(_, _, w)| Json::UInt(w))),
+        ("mem_timing", Json::opt(mem_timing, |j| j)),
+        ("native_calls", Json::opt(native_calls, |j| j)),
+    ])
 }
 
 /// The exit status of a `--sanitize` run that reported violations, in
@@ -3976,9 +4270,38 @@ fn run(opts: &Options) -> Result<i32, String> {
                 opts.program
             );
             limit_reached = true;
+            if report::active() {
+                let location = loaded
+                    .as_ref()
+                    .and_then(|load| load.lookup_location(&hunk_file, pc))
+                    .map(|loc| format_location(&loc));
+                let kind = match kind {
+                    volamos_core::cpu::LimitKind::Instructions => "instructions",
+                    volamos_core::cpu::LimitKind::Stopped => "timeout",
+                };
+                report::set_detail(report::Json::object([
+                    ("limit", report::Json::str(kind)),
+                    ("instructions", report::Json::UInt(instructions)),
+                    ("pc", report::Json::UInt(u64::from(pc))),
+                    ("location", report::Json::opt(location, report::Json::Str)),
+                ]));
+            }
             Ok(LIMIT_EXIT_CODE)
         }
-        Ok(other) => other.map_err(|e| format!("{}: {e}", opts.program)),
+        Ok(other) => {
+            if report::active()
+                && let Err(error) = &other
+                && let Some(detail) = failure_detail(error, |pc| {
+                    loaded
+                        .as_ref()
+                        .and_then(|load| load.lookup_location(&hunk_file, pc))
+                        .map(|loc| format_location(&loc))
+                })
+            {
+                report::set_detail(detail);
+            }
+            other.map_err(|e| format!("{}: {e}", opts.program))
+        }
     };
     let exempted = runtime.exempt_cpu_library_from_sanitizer();
     if exempted > 0 {
@@ -3991,6 +4314,13 @@ fn run(opts: &Options) -> Result<i32, String> {
         report_sanitizer_violations(&runtime, loaded.as_ref().map(|load| (&hunk_file, load)));
     report_emulated_cycles(&runtime);
     report_stack_usage(&runtime);
+    if report::active() {
+        report::set_sections(
+            sanitizer_json(&runtime, loaded.as_ref().map(|load| (&hunk_file, load))),
+            stack_json(&runtime),
+            clock_json(&runtime),
+        );
+    }
     if runtime.workbench_message_replied() == Some(false) && result.is_ok() {
         eprintln!(
             "volamos: {}: exited without replying to its WBStartup message \
@@ -4017,12 +4347,25 @@ fn run(opts: &Options) -> Result<i32, String> {
                 .map_or_else(String::new, |p| p.display().to_string()),
         ));
     }
+    let guest_exit = result.as_ref().ok().copied();
     match result {
         // A limit's 97 says the run never finished, which neither the
         // sanitizer's 99 nor a shell's return code may hide.
-        _ if limit_reached => Ok(LIMIT_EXIT_CODE),
-        Ok(_) if violated => Ok(SANITIZER_EXIT_CODE),
-        other => other,
+        _ if limit_reached => {
+            report::set_outcome(guest_exit, report::Reason::Limit);
+            Ok(LIMIT_EXIT_CODE)
+        }
+        Ok(_) if violated => {
+            report::set_outcome(guest_exit, report::Reason::Sanitizer);
+            Ok(SANITIZER_EXIT_CODE)
+        }
+        other => {
+            // An error is `main`'s to describe, with the detail noted above.
+            if other.is_ok() {
+                report::set_outcome(guest_exit, report::Reason::Normal);
+            }
+            other
+        }
     }
 }
 
@@ -4528,6 +4871,10 @@ fn main() -> ExitCode {
     let gdbserver = cli.gdbserver;
     let timeout_on_command_line = cli.timeout.is_some();
     let gdbserver_nowait = cli.gdbserver_nowait;
+    let report_json = cli.report_json.take();
+    if let Some(path) = &report_json {
+        report::begin_bare(path.clone());
+    }
     let (
         cli_overrides,
         sanitize,
@@ -4545,6 +4892,7 @@ fn main() -> ExitCode {
         Ok(overrides) => overrides,
         Err(msg) => {
             eprintln!("volamos: {msg}");
+            report::write_config_error(i32::from(RUNTIME_ERROR_EXIT_CODE), msg);
             return ExitCode::from(RUNTIME_ERROR_EXIT_CODE);
         }
     };
@@ -4588,9 +4936,11 @@ fn main() -> ExitCode {
         Ok(opts) => opts,
         Err(msg) => {
             eprintln!("volamos: {msg}");
+            report::write_config_error(i32::from(RUNTIME_ERROR_EXIT_CODE), msg);
             return ExitCode::from(RUNTIME_ERROR_EXIT_CODE);
         }
     };
+    opts.report_json = report_json;
     opts.workbench = workbench;
     opts.shell = shell;
     opts.guest_args_os = guest_args_os;
@@ -4613,6 +4963,9 @@ fn main() -> ExitCode {
     // destructor on the stack, so relying on a scope guard's `Drop`
     // here wouldn't fire in time.
     volamos_core::exectask::register_exit_cleanup_dirs(opts.ephemeral_dirs.clone());
+    if let Some(path) = &opts.report_json {
+        report::begin(path.clone(), config_json(&opts));
+    }
     let result = run(&opts);
     for dir in &opts.ephemeral_dirs {
         let _ = std::fs::remove_dir_all(dir);
@@ -4620,10 +4973,12 @@ fn main() -> ExitCode {
 
     match result {
         Ok(code) => {
+            report::write_final(host_exit_code(code), None);
             std::process::exit(host_exit_code(code));
         }
         Err(msg) => {
             eprintln!("volamos: {msg}");
+            report::write_final(i32::from(RUNTIME_ERROR_EXIT_CODE), Some(msg));
             ExitCode::from(RUNTIME_ERROR_EXIT_CODE)
         }
     }
@@ -5784,6 +6139,7 @@ mod tests {
             "--volumes-dir",
             "--libs-dir",
             "--cpu-library",
+            "--report-json",
             "--gdbserver",
             "--config",
             "--completions",

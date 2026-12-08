@@ -430,6 +430,17 @@ impl fmt::Display for PoisonReason {
 }
 
 impl PoisonReason {
+    /// The reason's name as a machine-readable report spells it (`Display`
+    /// is the phrase a person reads).
+    pub fn name(self) -> &'static str {
+        match self {
+            PoisonReason::Redzone => "redzone",
+            PoisonReason::Freed => "freed",
+            PoisonReason::AlignmentSlack => "alignment_slack",
+            PoisonReason::BelowStackPointer => "below_stack_pointer",
+        }
+    }
+
     /// All four variants -- used only by this module's own tests, to
     /// exercise the [`Self::ordinal`]/[`Self::from_ordinal`] round trip
     /// for every reason without hand-listing them a second time.
@@ -512,6 +523,20 @@ impl AccessSite {
     /// How far past the end of a RAM region an address still counts as
     /// [`Self::PastEndOfRam`].
     const PAST_END_SLACK: u64 = 0x1_0000;
+
+    /// The site's name as a machine-readable report spells it (`Display`
+    /// is the sentence a person reads).
+    pub fn name(self) -> &'static str {
+        match self {
+            AccessSite::NullPointer => "null_pointer",
+            AccessSite::VectorTable => "vector_table",
+            AccessSite::HardwareRegisters => "hardware_registers",
+            AccessSite::KickstartRom => "kickstart_rom",
+            AccessSite::ZorroAutoconfig => "zorro_autoconfig",
+            AccessSite::PastEndOfRam => "past_end_of_ram",
+            AccessSite::Unmapped => "unmapped",
+        }
+    }
 }
 
 impl fmt::Display for AccessSite {
@@ -622,6 +647,66 @@ pub struct Violation {
     /// How many times this exact `(pc, addr, kind)` combination has
     /// been recorded.
     pub hits: u64,
+}
+
+/// Which detector a [`Violation`] came from, for a count per detector
+/// (`--report-json`, issue #458). `--sanitize-lowmem` and
+/// `--sanitize-wild` are separate flags (#71/#72), so a harness that
+/// turned one on wants its findings apart from the heap bugs `--sanitize`
+/// reports on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViolationClass {
+    /// A read or write of a redzone, freed or otherwise poisoned heap or
+    /// stack byte.
+    Heap,
+    /// A read of memory never written ([`ViolationKind::UninitRead`]).
+    Uninit,
+    /// A corrupted return address ([`ViolationKind::ReturnAddressCorrupted`]).
+    ReturnAddress,
+    /// An access to the NULL page or the exception vector table
+    /// (`--sanitize-lowmem`): [`AccessSite::NullPointer`] and
+    /// [`AccessSite::VectorTable`].
+    LowMemory,
+    /// An access where no RAM is mapped (`--sanitize-wild`): every other
+    /// [`AccessSite`].
+    Wild,
+}
+
+impl ViolationClass {
+    /// Every class, in the order a report lists them.
+    pub const ALL: [ViolationClass; 5] = [
+        ViolationClass::Heap,
+        ViolationClass::Uninit,
+        ViolationClass::ReturnAddress,
+        ViolationClass::LowMemory,
+        ViolationClass::Wild,
+    ];
+
+    /// The class's name as a machine-readable report spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            ViolationClass::Heap => "heap",
+            ViolationClass::Uninit => "uninit",
+            ViolationClass::ReturnAddress => "return_address",
+            ViolationClass::LowMemory => "low_memory",
+            ViolationClass::Wild => "wild",
+        }
+    }
+}
+
+impl Violation {
+    /// The detector this violation came from.
+    pub fn class(&self) -> ViolationClass {
+        match (self.kind, self.site) {
+            (ViolationKind::UninitRead, _) => ViolationClass::Uninit,
+            (ViolationKind::ReturnAddressCorrupted, _) => ViolationClass::ReturnAddress,
+            (_, Some(AccessSite::NullPointer | AccessSite::VectorTable)) => {
+                ViolationClass::LowMemory
+            }
+            (_, Some(_)) => ViolationClass::Wild,
+            (_, None) => ViolationClass::Heap,
+        }
+    }
 }
 
 impl fmt::Display for Violation {
@@ -3675,6 +3760,62 @@ mod tests {
         shadow.report_wild = true;
         shadow.set_current_pc(0x500);
         shadow
+    }
+
+    #[test]
+    fn a_violation_belongs_to_the_detector_that_found_it() {
+        let shadow = access_shadow();
+        shadow.check_guest_access(0, 2, true); // NULL pointer
+        shadow.check_guest_access(0x101, 1, true); // vector table
+        shadow.check_guest_access(0xAAAA_4444, 4, false); // nowhere
+        shadow.check_guest_access(0x0000_8000, 4, false); // just past RAM
+        let classes: Vec<ViolationClass> =
+            shadow.violations().iter().map(Violation::class).collect();
+        assert_eq!(
+            classes,
+            [
+                ViolationClass::LowMemory,
+                ViolationClass::LowMemory,
+                ViolationClass::Wild,
+                ViolationClass::Wild
+            ]
+        );
+
+        // A heap access to poisoned memory, an uninitialized read and a
+        // corrupted return address are none of those two.
+        let mut heap = ShadowMap::new(0x2000);
+        heap.report_uninit = true;
+        heap.mark_unaddressable(0x1000, 4, PoisonReason::Redzone);
+        heap.check_read(0x1000, 4);
+        heap.mark_uninit(0x1100, 4);
+        heap.check_read(0x1100, 4);
+        let classes: Vec<ViolationClass> = heap.violations().iter().map(Violation::class).collect();
+        assert_eq!(classes, [ViolationClass::Heap, ViolationClass::Uninit]);
+    }
+
+    #[test]
+    fn the_machine_readable_names_are_stable_and_distinct() {
+        let classes: Vec<&str> = ViolationClass::ALL.iter().map(|c| c.name()).collect();
+        assert_eq!(
+            classes,
+            ["heap", "uninit", "return_address", "low_memory", "wild"]
+        );
+        let sites = [
+            AccessSite::NullPointer,
+            AccessSite::VectorTable,
+            AccessSite::HardwareRegisters,
+            AccessSite::KickstartRom,
+            AccessSite::ZorroAutoconfig,
+            AccessSite::PastEndOfRam,
+            AccessSite::Unmapped,
+        ];
+        let names: std::collections::BTreeSet<&str> = sites.iter().map(|s| s.name()).collect();
+        assert_eq!(names.len(), sites.len(), "every site has its own name");
+        assert_eq!(AccessSite::NullPointer.name(), "null_pointer");
+        assert_eq!(
+            PoisonReason::BelowStackPointer.name(),
+            "below_stack_pointer"
+        );
     }
 
     #[test]

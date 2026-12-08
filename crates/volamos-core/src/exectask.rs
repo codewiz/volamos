@@ -735,6 +735,37 @@ pub fn register_exit_cleanup_dirs(dirs: Vec<std::path::PathBuf>) {
     *EXIT_CLEANUP_DIRS.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
 }
 
+/// The function [`register_exit_hook`] registered, if any.
+type ExitHook = Box<dyn Fn(i32) + Send>;
+
+static EXIT_HOOK: std::sync::Mutex<Option<ExitHook>> = std::sync::Mutex::new(None);
+
+/// Registers a function to run just before the process is forced to exit
+/// -- by a second Ctrl-C, `SIGTERM`, or `--timeout` ending a guest that
+/// is blocked in a host call (see [`exit_now`]) -- with the exit status
+/// about to be used. It runs on the ordinary thread that does the exit,
+/// never in a signal handler, after the terminal is restored and the
+/// directories of [`register_exit_cleanup_dirs`] are gone, so it may
+/// allocate and write files. It does not run on a normal exit, where
+/// `main` still has the run's own results (`--report-json`, issue #458).
+pub fn register_exit_hook(hook: impl Fn(i32) + Send + 'static) {
+    *EXIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+}
+
+/// Runs the hook of [`register_exit_hook`] once. A lock another thread
+/// holds is not waited for: a thread stuck on it must not keep the
+/// process from ending.
+fn run_exit_hook(code: i32) {
+    let hook = match EXIT_HOOK.try_lock() {
+        Ok(mut guard) => guard.take(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().take(),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    if let Some(hook) = hook {
+        hook(code);
+    }
+}
+
 /// Ends the process now with `code`, from an ordinary thread rather
 /// than a signal handler: puts the terminal back, removes the
 /// directories [`register_exit_cleanup_dirs`] registered, and exits
@@ -747,6 +778,7 @@ pub fn exit_now(code: i32) -> ! {
     for dir in dirs {
         let _ = std::fs::remove_dir_all(dir);
     }
+    run_exit_hook(code);
     #[cfg(unix)]
     unsafe {
         _exit(code)
@@ -815,6 +847,7 @@ fn start_force_exit_thread() {
             for dir in dirs {
                 let _ = std::fs::remove_dir_all(dir);
             }
+            run_exit_hook(signal_exit_code(signum));
             unsafe { _exit(signal_exit_code(signum)) };
         });
     if spawned.is_ok() {
@@ -3790,6 +3823,38 @@ pub fn register_exectask_handlers<C: Cpu + 'static>(
 #[allow(clippy::vec_init_then_push)]
 mod tests {
     use super::*;
+
+    /// The only test that touches the process-wide hook (issue #458).
+    #[test]
+    fn the_exit_hook_runs_once_with_the_status_the_process_will_exit_with() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        register_exit_hook(move |code| sink.lock().unwrap().push(code));
+        run_exit_hook(143);
+        run_exit_hook(1);
+        assert_eq!(*seen.lock().unwrap(), [143], "taken by the first exit");
+
+        // A lock another thread holds is not waited for: the exit must not
+        // hang on it. (Same test: both use the one static.)
+        let sink = std::sync::Arc::clone(&seen);
+        register_exit_hook(move |code| sink.lock().unwrap().push(code));
+        let guard = EXIT_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::scope(|scope| {
+            scope.spawn(|| run_exit_hook(2));
+        });
+        drop(guard);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [143],
+            "nothing ran while it was held"
+        );
+        run_exit_hook(3);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [143, 3],
+            "and it is still registered"
+        );
+    }
     use crate::backend::{M68kCpu, TRAP_TABLE_END};
     use crate::dispatch::{EXIT_STUB_ADDR, Runtime, StartConfig, TraceEvent};
     use crate::memory::FlatMemory;
