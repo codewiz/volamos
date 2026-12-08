@@ -302,10 +302,11 @@ impl AddressBus for FlatMemory {
 fn misaligned_costs(cpu_type: CpuType) -> (MisalignedCost, MisalignedCost) {
     let cost = |boundary, clocks| MisalignedCost { boundary, clocks };
     match cpu_type {
-        // Another bus cycle for the second longword (MC68030UM, Table 7-6),
-        // which takes at least three clocks on the 68020, and two on the
-        // 68030.
+        // A second bus cycle (MC68020UM, Table 5-6), which takes three
+        // clocks without wait states (MC68020UM, 9.5).
         CpuType::M68EC020 | CpuType::M68020 => (cost(Some(4), 3), cost(Some(4), 3)),
+        // A second bus cycle (MC68030UM, Table 7-6), which takes two
+        // clocks.
         CpuType::M68EC030 | CpuType::M68030 => (cost(Some(4), 2), cost(Some(4), 2)),
         // Another cache access, where a read gets 8 bytes and a write is
         // within a 16-byte line (MC68040UM, 4.3).

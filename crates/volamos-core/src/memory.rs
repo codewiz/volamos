@@ -371,6 +371,7 @@ pub(crate) struct MisalignedCost {
 impl MisalignedCost {
     #[inline]
     fn clocks_for(self, address: u32, len: u32) -> u64 {
+        debug_assert!(len.is_power_of_two());
         let boundary = self.boundary.unwrap_or(len);
         if self.clocks != 0 && (address & (boundary - 1)) + len > boundary {
             u64::from(self.clocks)
@@ -877,6 +878,8 @@ pub struct FlatMemory {
     /// Clocks charged for misaligned accesses but not yet handed to the
     /// cycle total.
     misaligned_clocks: u64,
+    /// Whether [`Self::mem_timing`] or the misaligned costs are set.
+    timed: bool,
     /// Whether the most recent instruction-stream fetch hit
     /// [`Self::icache`] -- backs
     /// [`m68k::AddressBus::last_fetch_was_cached`] (via
@@ -933,6 +936,7 @@ impl FlatMemory {
             misaligned_read: MisalignedCost::default(),
             misaligned_write: MisalignedCost::default(),
             misaligned_clocks: 0,
+            timed: false,
             icache_last_fetch_cached: true,
             icache_fetches_cached_since_begin: true,
             fetch_fill_clocks: 0.0,
@@ -1263,13 +1267,30 @@ impl FlatMemory {
     #[inline]
     pub(crate) fn count_read(&mut self, address: u32, len: u32) {
         self.reads = self.reads.wrapping_add(1);
+        if self.timed {
+            self.time_read(address, len);
+        }
+        if self.shadow.is_some() {
+            self.check_guest_access(address, len, false);
+        }
+    }
+
+    /// Not inlined, which keeps untimed accesses fast.
+    #[inline(never)]
+    fn time_read(&mut self, address: u32, len: u32) {
         if let Some(timing) = &mut self.mem_timing {
             timing.note_read(address, len);
         }
         self.misaligned_clocks += self.misaligned_read.clocks_for(address, len);
-        if self.shadow.is_some() {
-            self.check_guest_access(address, len, false);
+    }
+
+    /// See [`Self::time_read`].
+    #[inline(never)]
+    fn time_write(&mut self, address: u32, len: u32) {
+        if let Some(timing) = &mut self.mem_timing {
+            timing.note_write(address, len);
         }
+        self.misaligned_clocks += self.misaligned_write.clocks_for(address, len);
     }
 
     /// Hands a guest-CPU data access to the sanitizer's NULL/wild-pointer
@@ -1323,10 +1344,9 @@ impl FlatMemory {
     #[inline]
     pub(crate) fn count_write(&mut self, address: u32, len: u32) {
         self.writes = self.writes.wrapping_add(1);
-        if let Some(timing) = &mut self.mem_timing {
-            timing.note_write(address, len);
+        if self.timed {
+            self.time_write(address, len);
         }
-        self.misaligned_clocks += self.misaligned_write.clocks_for(address, len);
     }
 
     /// The primary segment's bytes only (all of RAM unless the layout
@@ -1518,12 +1538,14 @@ impl FlatMemory {
             costs.read_line_clocks,
             costs.write_clocks,
         )));
+        self.timed = true;
     }
 
     /// Charges misaligned data reads and writes, for `--clock-mhz`.
     pub(crate) fn set_misaligned_costs(&mut self, read: MisalignedCost, write: MisalignedCost) {
         self.misaligned_read = read;
         self.misaligned_write = write;
+        self.timed = true;
     }
 
     /// Whole clocks charged by [`Self::enable_mem_timing`]'s model and
