@@ -1232,9 +1232,9 @@ struct Cli {
                       each part's real organization: 256 bytes direct-mapped and write-through \
                       on the 68030, 4 KiB 4-way copyback on the 68040, 8 KiB 4-way copyback on \
                       the 68060, and none at all on the 68000/68010/68020, where every data \
-                      read is a bus access as on the real part. 16-byte lines, LRU within a \
-                      set, flushed by CacheClearU/CacheClearE alongside --cache's instruction \
-                      cache. Stores follow the part: write-through bills every store, while \
+                      read is a bus access as on the real part. 16-byte lines, \
+                      pseudo-random replacement, flushed by CacheClearU/CacheClearE alongside \
+                      --cache's instruction cache. Stores follow the part: write-through bills every store, while \
                       copyback (what 68040.library configures for fast RAM, so what programs \
                       actually run under) bills nothing for a store that hits, allocates the \
                       line on one that misses, and pays once when a dirty line is evicted. \

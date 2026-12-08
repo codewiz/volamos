@@ -1185,7 +1185,8 @@ volamos: modeled memory: 67275 data reads touching 67378 cache lines — 50835 h
   | 68040 | 4 KiB | 4 (64 sets) | copyback |
   | 68060 | 8 KiB | 4 (128 sets) | copyback |
 
-  16-byte lines throughout, LRU within a set. "No data cache" is a real
+  16-byte lines throughout, with pseudo-random replacement, which is the
+  same in every run. "No data cache" is a real
   answer rather than "unmodeled" — the 68020 has an instruction cache
   and no data cache — so `--mem-wait` applies on every `--cpu`.
 - **Reads are charged per line fill, not per access.** The preset
