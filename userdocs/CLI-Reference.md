@@ -1052,7 +1052,9 @@ is:
 | 68060 | their own size | 1 for reads, 2 for writes |
 
 These are Motorola's figures for memory without wait states, or for data
-in the cache on the 68040 and 68060.
+in the cache on the 68040 and 68060. `--mem-wait` adds its own clocks to
+them. The 68000 and 68010 aren't affected: there, word and longword
+accesses to odd addresses cause an address error.
 
 **`--cpu 68060` times as a booted machine, not a freshly reset one.**
 A reset 68060 issues one instruction at a time; it is `68060.library`,

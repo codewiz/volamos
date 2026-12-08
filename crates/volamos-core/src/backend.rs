@@ -309,11 +309,12 @@ fn misaligned_costs(cpu_type: CpuType) -> (MisalignedCost, MisalignedCost) {
         // clocks.
         CpuType::M68EC030 | CpuType::M68030 => (cost(Some(4), 2), cost(Some(4), 2)),
         // Another cache access, where a read gets 8 bytes and a write is
-        // within a 16-byte line (MC68040UM, 4.3).
+        // within a 16-byte line (MC68040UM, 4.1).
         CpuType::M68EC040 | CpuType::M68LC040 | CpuType::M68040 => {
             (cost(Some(8), 1), cost(Some(16), 1))
         }
-        // MC68060UM, section 10.
+        // MC68060UM, 10.2. An estimate for FPU operands of several longwords:
+        // each misaligned longword is charged, not the operand once.
         CpuType::M68060 => (cost(None, 1), cost(None, 2)),
         _ => Default::default(),
     }

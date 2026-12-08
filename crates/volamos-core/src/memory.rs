@@ -1545,7 +1545,7 @@ impl FlatMemory {
     pub(crate) fn set_misaligned_costs(&mut self, read: MisalignedCost, write: MisalignedCost) {
         self.misaligned_read = read;
         self.misaligned_write = write;
-        self.timed = true;
+        self.timed |= read.clocks != 0 || write.clocks != 0;
     }
 
     /// Whole clocks charged by [`Self::enable_mem_timing`]'s model and
