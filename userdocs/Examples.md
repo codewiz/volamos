@@ -90,6 +90,74 @@ There's no display, windowing system, or Amiga hardware dependency —
 see the [README](https://github.com/sidick/volamos#platform-support)'s
 "Platform support" section.
 
+### Reading the result instead of scraping it
+
+The exit status says *that* a run failed, and the text on stderr says why,
+but that text is mixed with the guest's own stderr and is free to change
+wording between releases. `--report-json FILE` writes the same facts as one
+JSON document, so a job can test fields rather than grep:
+
+```sh
+volamos --sanitize-lowmem --report-json report.json fixtures/accesstest null
+echo "exit status $?"
+```
+```
+null: longword write through a NULL pointer, then read at +8
+sanitizer: 2 site(s), 3 violation(s):
+  invalid 2-byte write at 0x00000000 (NULL pointer or small offset from one) from PC 0x00003ef6
+  invalid 2-byte write at 0x00000002 (NULL pointer or small offset from one) from PC 0x00003ef6
+  invalid 4-byte read at 0x00000008 (NULL pointer or small offset from one) from PC 0x00003efa
+exit status 99
+```
+
+The text output is unchanged. The file says the same thing in a form a
+script can use (`jq` here, but anything that reads JSON will do):
+
+```console
+$ jq -r '.outcome.reason' report.json
+sanitizer
+$ jq -c '.outcome | {reason, exit_code, guest_exit_code}' report.json
+{"reason":"sanitizer","exit_code":99,"guest_exit_code":0}
+$ jq -c '.sanitizer.by_class | map_values(.violations)' report.json
+{"heap":0,"uninit":0,"return_address":0,"low_memory":3,"wild":0}
+```
+
+`guest_exit_code` is what the program itself returned: here `0`, with
+volamos's `99` the sanitizer's verdict on top of it, which is the
+distinction the exit status alone cannot make. The counts are per detector,
+so a job can fail on the class it cares about and let the others through:
+
+```console
+$ # Fail the job only on NULL-pointer and vector-table accesses.
+$ jq -e '.sanitizer.by_class.low_memory.violations == 0' report.json
+false
+$ echo "exit $?"
+exit 1
+```
+
+`jq -e` exits `1` when the test is false, here because the program made
+three such accesses, so a CI step that runs it fails on exactly that class.
+Each finding is in `.sanitizer.list` with its class, kind, PC, address and
+size; `site` names where a low-memory or wild-pointer access landed
+(`null_pointer`, `vector_table`, `unmapped`, ...); and `location`
+(`file:line` or `symbol+offset`) is set when the program carries debug info,
+and `null` when it does not, as here:
+
+```console
+$ jq -c '.sanitizer.list[] | {class, kind, pc, address, site}' report.json
+{"class":"low_memory","kind":"invalid_write","pc":16118,"address":0,"site":"null_pointer"}
+{"class":"low_memory","kind":"invalid_write","pc":16118,"address":2,"site":"null_pointer"}
+{"class":"low_memory","kind":"invalid_read","pc":16122,"address":8,"site":"null_pointer"}
+```
+
+A run that never finishes also leaves a report: when volamos stops at an
+instruction or time limit, or fails on a library call it does not
+implement, `.outcome.detail` says where (`pc`, and `location` with debug
+info) and, for a missing call, which `library` and `function` it was. That
+makes a sweep over many binaries a matter of grouping the failures by
+function rather than reading each log. The
+[CLI Reference](CLI-Reference.md#-report-json-file) lists every field.
+
 ## Running hunk binaries directly on Linux
 
 Linux's `binfmt_misc` hands any executed file whose first bytes match a
@@ -237,6 +305,194 @@ something to leave on.
 
 See [CLI Reference](CLI-Reference.md#-sanitize) for what each detector
 catches and the one class it can't see.
+
+## Profiling a program, and seeing what a test run covered
+
+`--clock-mhz` gives a run one number, its emulated cycles, which is enough
+to tell two builds apart but not to say *where* the time goes.
+`--profile FILE` breaks it down by function and source line, in the
+callgrind format that `kcachegrind`, `qcachegrind` and `callgrind_annotate`
+read, and prints the heaviest functions to stderr. `fixtures/proftest` is a
+small program with a loop and nested calls, which makes the numbers easy to
+check by hand:
+
+```sh
+volamos --clock-mhz 25 --profile prof.cg fixtures/proftest
+```
+```
+volamos: 304 emulated cycles, 0.000012 s at 25 MHz
+volamos: 27 instructions, 57 bus accesses (51 read / 6 write), 11.26 cycles/instr, 2.11 accesses/instr
+volamos: profile: 27 instructions, 304 cycles, by function (cycles):
+volamos:    self%         self    inclusive    calls  function
+volamos:    42.8%          130          304        1  start
+volamos:    37.5%          114          174        3  func_a
+volamos:    19.7%           60           60        3  func_b
+```
+
+*Self* is what a function's own instructions cost; *inclusive* adds
+everything it called. `func_a` spends 114 cycles itself and 174 with the
+`func_b` calls inside it, and `start`, which calls it, accounts for the
+whole 304, which is the same total the `--clock-mhz` line reports. Without
+`--clock-mhz` the counts are instructions only.
+
+`prof.cg` has the same figures per source line, and the call graph with the
+line each call was made from:
+
+```
+fl=WORK:proftest.s
+fn=start
+10 1 4
+11 3 54
+...
+cfl=WORK:proftest.s
+cfn=func_a
+calls=3 20
+11 15 174
+```
+
+That says line 11 of `start` called `func_a` three times, for 15
+instructions and 174 cycles in all. Open the file in `kcachegrind`, or run
+`callgrind_annotate prof.cg`, to see it as a call graph and as annotated
+source.
+
+The functions and lines come from the program's own debug hunks: symbols name
+the functions, and `LINE` blocks (SAS/C `DEBUG=LINE`, an assembler's
+line-debug option) give the lines. A binary with no debug information is
+still profiled, by hunk and offset:
+
+```console
+$ volamos --profile hello.cg fixtures/hello
+Hello from volamos
+volamos: profile: 4 instructions, by function (instructions):
+volamos:    self%         self    inclusive    calls  function
+volamos:   100.0%            4            4        1  hunk0+0x0
+volamos: 1 library calls, in no emulated time: dos.library/PutStr x1
+```
+
+The last line is the part to remember when reading any profile: library
+calls are done by volamos itself, in no emulated time, so a program that
+spends its time in `CopyMem` or `Read` looks cheaper than it would on real
+hardware. The profile counts those calls and names them, so you can see
+when that is the case.
+
+A gcc build carries symbols but not `LINE` blocks, so its profile is per
+function, with every cost on line `0`.
+
+### Coverage
+
+`--coverage FILE` writes the lines the run executed as lcov `.info`, for a
+test suite of 68k programs that wants a coverage report:
+
+```sh
+volamos --coverage cov.info fixtures/proftest
+```
+```
+TN:
+SF:WORK:proftest.s
+DA:10,1
+DA:11,3
+DA:12,3
+DA:13,3
+DA:14,1
+DA:15,1
+DA:20,3
+DA:21,3
+DA:22,3
+DA:30,3
+DA:31,3
+LF:11
+LH:11
+end_of_record
+```
+
+`DA:line,count` is how many times that line's code was entered, so line
+`11`, the loop's call, ran three times, and a line that never ran appears
+with `0`. `LF` is the lines the debug info names and `LH` how many of them
+ran. Any lcov tool reads it; `genhtml cov.info` makes an HTML report. Run
+the suite once per program and merge the files with `lcov -a` to cover it
+as a whole.
+
+Coverage needs the `LINE` blocks, so a gcc build has nothing to report:
+volamos says so on stderr and writes an empty file, so a job that expects
+the file still finds one.
+The file names are the ones in the debug info, such as the Amiga path
+`WORK:proftest.s`, not host paths.
+
+Both flags see every instruction one at a time, as `--sanitize` does, so the
+run is slower: about a quarter longer than a default run on a tight loop.
+The [CLI Reference](CLI-Reference.md#-profile-file) has the measurement and
+the rest of the details.
+
+### Training a profile-guided build (`-fprofile-use`)
+
+`--profile` is not what gcc's `-fprofile-use` reads. That wants `.gcda`
+files: arc counters from a binary built with `-fprofile-generate`, tied to
+gcc's own view of that source and those flags, and a profile of the finished
+binary has no way back to them. The way to get one is gcc's own, with
+volamos as the machine the training run happens on. The counters are exact
+whatever the emulator's speed, so a profile from volamos is the profile the
+program would have made on real hardware.
+
+Build with instrumentation, and give it a place to write its profile that is
+a valid Amiga path: a subdirectory on a volume you map with `-V`.
+
+```sh
+mkdir data
+m68k-amigaos-gcc -O2 -fprofile-generate -fprofile-dir=PGO:data -o prog prog.c
+volamos -V PGO:$PWD prog
+ls data
+```
+```
+5708
+#private#tmp#pgo456#prog-pgo.gcda
+```
+
+The program ran as usual (`5708` is its own output), and when it exited the
+profile was written into `data`. gcc names the file after the build path,
+with each `/` turned into `#`; the path above is from the machine this was
+tried on, so yours will differ, and so may the exact naming with another gcc. Then rebuild from the same source and flags,
+the same `-o` name, and point `-fprofile-use` at that directory:
+
+```sh
+m68k-amigaos-gcc -O2 -fprofile-use=$PWD/data -Wmissing-profile -o prog prog.c
+```
+
+No warning means gcc found and read it. To see what it learned, add
+`-fdump-ipa-profile` and look at the counts it put on each basic block:
+
+```
+<bb 2> [count: 1]:
+<bb 3> [count: 1000]:
+<bb 4> [count: 428]:
+<bb 5> [count: 572]:
+<bb 6> [count: 1000]:
+```
+
+That is the loop running a thousand times, with the two sides of its `i % 7`
+test taken 428 and 572 times. Run the program on inputs that look like what it
+will really see: the profile is only as representative as the run that made
+it.
+
+Two things go wrong, both quietly (the path in the second transcript is again
+the one from the test machine). A profile directory that is not a valid
+Amiga path (the default, an absolute host path, or a bare `PGO:` volume root,
+whose `PGO:/...` means the parent) makes the program print
+`profiling:/path/prog-pgo.gcda:Skip` and write nothing:
+
+```console
+$ m68k-amigaos-gcc -O2 -fprofile-generate -o prog_abs prog.c
+$ volamos prog_abs
+5708
+profiling:/private/tmp/pgo456/prog_abs-pgo.gcda:Skip
+```
+
+And `-fprofile-use` with a different `-o` name than the instrumented build
+looks for a differently named file, and says `profile count data file not
+found` under `-Wmissing-profile`; that is why the flag is worth passing.
+
+This is the standard gcc flow run under volamos, tried here on a small
+program; it has not been tried on a large one, with tasks started by
+`CreateNewProc`, or with `-fprofile-update`.
 
 ## Debugging a program with gdb
 
