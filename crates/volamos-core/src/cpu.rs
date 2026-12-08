@@ -445,6 +445,19 @@ pub trait Cpu {
         0
     }
 
+    /// Starts collecting an execution profile for `--profile` and
+    /// `--coverage` (issue #456; see [`crate::profile`]): every instruction
+    /// from here on is recorded with its cost, one per batch, whatever the
+    /// JIT setting. A backend that cannot do this ignores the call, and
+    /// [`Cpu::take_profile`] then has nothing to give.
+    fn enable_profile(&mut self) {}
+
+    /// The profile [`Cpu::enable_profile`] collected, with calls still open
+    /// closed, ending the collection. `None` if it was never enabled.
+    fn take_profile(&mut self) -> Option<crate::profile::Profiler> {
+        None
+    }
+
     /// Instructions retired over the same span [`Cpu::emulated_cycles`]
     /// counts cycles over -- `0` by default, for the same reason and with
     /// the same caveat: only [`Cpu::run`] accumulates, never

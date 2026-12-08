@@ -94,6 +94,7 @@
 mod completions;
 mod config;
 mod gdbserver;
+mod profile_out;
 mod report;
 
 use std::io;
@@ -307,6 +308,10 @@ struct Options {
     gdbserver_nowait: bool,
     /// `--report-json FILE` (issue #458): see [`report`].
     report_json: Option<PathBuf>,
+    /// `--profile FILE` (issue #456): see [`profile_out`].
+    profile: Option<PathBuf>,
+    /// `--coverage FILE` (issue #456): see [`profile_out`].
+    coverage: Option<PathBuf>,
     volumes: Vec<(String, PathBuf)>,
     /// `-D`/`--disk`/`DISK`: disk images for `scsi.device` (issue #461).
     disks: Vec<volamos_core::diskimage::DiskImageSpec>,
@@ -1405,6 +1410,38 @@ struct Cli {
     )]
     report_json: Option<PathBuf>,
 
+    /// Write a profile of the run to FILE (callgrind format)
+    #[arg(
+        long = "profile",
+        value_name = "FILE",
+        help_heading = "Instrumentation",
+        long_help = "Write a profile of the run to FILE, in the callgrind format that \
+                      kcachegrind, qcachegrind and callgrind_annotate read: instructions \
+                      executed (and cycles, with --clock-mhz) per function and source line, \
+                      self and inclusive, and the call graph. A table of the heaviest functions \
+                      is printed to stderr too. Functions are named by the program's symbols, \
+                      and lines by its LINE debug info; a binary with neither is profiled by \
+                      hunk and offset. Time inside library handlers is not counted -- they run \
+                      in no emulated time -- but the table lists how many calls each served. \
+                      Executes one instruction at a time, as --sanitize does, so it turns the \
+                      JIT off if --jit was given; the bookkeeping makes a tight loop take about a quarter longer than a default run. CLI-only."
+    )]
+    profile: Option<PathBuf>,
+
+    /// Write the source lines the run executed to FILE (lcov)
+    #[arg(
+        long = "coverage",
+        value_name = "FILE",
+        help_heading = "Instrumentation",
+        long_help = "Write line coverage of the run to FILE, in the lcov .info format: for \
+                      every source line the program's LINE debug info names, how many times its \
+                      code was entered, with zero for the lines that never ran. A binary \
+                      without LINE info (gcc builds carry symbols but not lines) has nothing to \
+                      report, and says so. Executes one instruction at a time, as --sanitize \
+                      does, so it turns the JIT off if --jit was given; the bookkeeping makes a tight loop take about a quarter longer than a default run. CLI-only."
+    )]
+    coverage: Option<PathBuf>,
+
     /// Wait for gdb on this TCP port before running the program
     #[arg(
         long = "gdbserver",
@@ -2429,6 +2466,8 @@ fn resolve(
         gdbserver: None,
         gdbserver_nowait: false,
         report_json: None,
+        profile: None,
+        coverage: None,
         volumes: overrides.volumes,
         disks: overrides.disks,
         assigns: overrides.assigns,
@@ -2700,6 +2739,56 @@ fn report_sanitizer_violations(
         return true;
     }
     false
+}
+
+/// Writes `--profile`'s and `--coverage`'s files and prints the profile
+/// table, once the run is over (issue #456). `program` is the parsed
+/// executable and where it was loaded, for names and lines; a run without
+/// it (an overlay executable has no [`loader::LoadResult`]) cannot be
+/// resolved, and says so.
+fn write_profile_outputs(
+    runtime: &mut Runtime<M68kCpu>,
+    opts: &Options,
+    program: Option<(&loader::HunkFile, &loader::LoadResult)>,
+) {
+    let library_calls = runtime.library_call_counts();
+    let Some(profiler) = runtime.take_profile() else {
+        return;
+    };
+    let Some((file, load)) = program else {
+        for (flag, path) in [("--profile", &opts.profile), ("--coverage", &opts.coverage)] {
+            if path.is_some() {
+                eprintln!(
+                    "volamos: {flag}: an overlay executable is not supported: \
+                     its hunks are not all loaded up front"
+                );
+            }
+        }
+        return;
+    };
+    if let Some(path) = &opts.profile {
+        let resolver = profile_out::Resolver::new(file, load, profile_out::entries(&profiler));
+        profile_out::write(
+            "--profile",
+            path,
+            &profile_out::callgrind(&profiler, &resolver, &opts.program),
+        );
+        eprint!(
+            "{}",
+            profile_out::table(&profiler, &resolver, &library_calls)
+        );
+    }
+    if let Some(path) = &opts.coverage {
+        let text = profile_out::lcov(&profiler, file, load);
+        if text.is_empty() {
+            eprintln!(
+                "volamos: --coverage: {} has no LINE debug info, so there are no source \
+                 lines to report",
+                opts.program
+            );
+        }
+        profile_out::write("--coverage", path, &text);
+    }
 }
 
 /// `--report-json`'s `config` section: what the run is using, so a report
@@ -4179,6 +4268,16 @@ fn run(opts: &Options) -> Result<i32, String> {
     // Everything that picks where the program starts has run by now, so the
     // prologue that opens the CPU library can jump to the right place.
     let program_start = volamos_core::cpu::Cpu::pc(runtime.cpu());
+    let profiling = opts.profile.is_some() || opts.coverage.is_some();
+    if profiling {
+        // An overlay executable's hunks are not all loaded up front, so there
+        // is nothing to name addresses by: refused before a slow run that
+        // could not be reported.
+        if hunk_file.overlay.is_some() {
+            return Err("--profile and --coverage do not support overlay executables".to_string());
+        }
+        runtime.enable_profile();
+    }
     if let Some(name) = &cpu_library_name {
         runtime.prepare_cpu_library(name)?;
     }
@@ -4313,6 +4412,13 @@ fn run(opts: &Options) -> Result<i32, String> {
     let violated =
         report_sanitizer_violations(&runtime, loaded.as_ref().map(|load| (&hunk_file, load)));
     report_emulated_cycles(&runtime);
+    if profiling {
+        write_profile_outputs(
+            &mut runtime,
+            opts,
+            loaded.as_ref().map(|load| (&hunk_file, load)),
+        );
+    }
     report_stack_usage(&runtime);
     if report::active() {
         report::set_sections(
@@ -4872,6 +4978,8 @@ fn main() -> ExitCode {
     let timeout_on_command_line = cli.timeout.is_some();
     let gdbserver_nowait = cli.gdbserver_nowait;
     let report_json = cli.report_json.take();
+    let profile = cli.profile.take();
+    let coverage = cli.coverage.take();
     if let Some(path) = &report_json {
         report::begin_bare(path.clone());
     }
@@ -4941,6 +5049,8 @@ fn main() -> ExitCode {
         }
     };
     opts.report_json = report_json;
+    opts.profile = profile;
+    opts.coverage = coverage;
     opts.workbench = workbench;
     opts.shell = shell;
     opts.guest_args_os = guest_args_os;
@@ -6140,6 +6250,8 @@ mod tests {
             "--libs-dir",
             "--cpu-library",
             "--report-json",
+            "--profile",
+            "--coverage",
             "--gdbserver",
             "--config",
             "--completions",

@@ -12,6 +12,7 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--sanitize-uninit] [--sanitize-lowmem] [--sanitize-wild]
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
         [--emu68-debug] [--stack-report] [--report-json FILE]
+        [--profile FILE] [--coverage FILE]
         [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net]
         [--workbench] [--shell] [--config FILE|--no-config]
         <program> [args...]
@@ -2021,6 +2022,91 @@ Only the top-level program is reported. A program it starts with
 `System()` or `Execute()` runs in its own runtime, and its sanitizer
 findings, stack use and cycles are not in the file (its output and
 status reach the parent as they always did).
+
+## `--profile FILE`
+
+Writes a profile of the run to `FILE`, in the
+[callgrind](https://valgrind.org/docs/manual/cl-format.html) format that
+`kcachegrind`, `qcachegrind` and `callgrind_annotate` read: the
+instructions executed per function and source line, as self cost and
+inclusive of the calls it made, and the call graph. A table of the
+heaviest functions is printed to stderr as well. CLI-only, like the other
+instrumentation flags.
+
+```sh
+volamos --clock-mhz 25 --profile prof.cg fixtures/proftest
+callgrind_annotate prof.cg      # or: kcachegrind prof.cg
+```
+```
+volamos: profile: 27 instructions, 304 cycles, by function (cycles):
+volamos:    self%         self    inclusive    calls  function
+volamos:    42.8%          130          304        1  start
+volamos:    37.5%          114          174        3  func_a
+volamos:    19.7%           60           60        3  func_b
+```
+
+- **Cycles need `--clock-mhz`.** Without it the file counts instructions
+  only (`events: Instructions`) and the table says so; with it every cost
+  carries cycles as well (`events: Instructions Cycles`), which include
+  the [`--cache`](#-cache) and [`--mem-wait`](#-mem-wait-spec) charges,
+  and the self costs add up to the total in the
+  [`--clock-mhz`](#-clock-mhz-n) exit report.
+- **Names.** Functions are named by the program's `HUNK_SYMBOL` entries,
+  and lines come from its `LINE` debug info (SAS/C `DEBUG=LINE`, an
+  assembler's line-debug option). A call into code with no symbol before it
+  is named `hunk<N>+0x<offset>`, so a binary with no debug hunks at all can
+  still be profiled by hunk and offset. A gcc build has symbols but no
+  `LINE` blocks, so its costs are per function, with line `0`.
+- **Library calls.** The library handlers run in no emulated time, so
+  their work is in neither column. The table ends with how many calls each
+  served, the way the `--clock-mhz` exit report does:
+  `1 library calls, in no emulated time: dos.library/PutStr x1`.
+- **Inclusive cost** follows `JSR`/`BSR` and the returns that undo them by
+  the stack pointer, so a return that skips frames closes them all.
+  A recursive function's inclusive cost counts each outermost call once.
+  One call stack serves the whole run: tasks started with `CreateNewProc`
+  switch on the same CPU, so a profile of a multitasking guest mixes their
+  inclusive costs.
+- **Speed.** It sees every instruction on its own, as
+  [`--sanitize`](#-sanitize) does, so [`--jit`](#-jit-no-jit) is ignored
+  while it runs. The bookkeeping is the cost: a tight loop took 3.1 s
+  against 2.5 s for a default run, about a quarter longer. A run without
+  the flag is unaffected.
+- Only the top-level program is profiled, not programs it starts with
+  `System()` or `Execute()`, and an overlay executable is not supported.
+
+## `--coverage FILE`
+
+Writes the source lines the run executed to `FILE`, as [lcov](https://github.com/linux-test-project/lcov)
+`.info`: for every line the program's `LINE` debug info names, how many
+times its code was entered, with `0` for the lines that never ran. It is
+for a 68k test suite run under volamos that wants a coverage report
+(`genhtml` reads it).
+
+```sh
+volamos --coverage cov.info fixtures/proftest
+```
+```
+TN:
+SF:WORK:proftest.s
+DA:10,1
+DA:11,3
+...
+LF:11
+LH:11
+end_of_record
+```
+
+- **`LINE` info is needed.** A binary without it (gcc builds carry symbols
+  but not lines) has nothing to report: volamos says so and writes an empty
+  file. The file names are the ones the debug info records, such as the
+  Amiga path `WORK:proftest.s`, not host paths.
+- **A line's count** is how many times the first instruction of each piece
+  of code the info assigns to the line ran, summed when a line has several
+  (a loop's test and its body). It is a count of entries into the line, not
+  of instructions.
+- Like `--profile`, it runs one instruction at a time with the JIT off, and
+  covers only the top-level program. The two can be given together.
 
 ## `--gdbserver [ADDR:]PORT`
 

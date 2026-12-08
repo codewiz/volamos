@@ -1508,6 +1508,19 @@ name (their line numbers are the ones in it), for gdb to show. It exits 0.
 `crates/volamos/tests/gdbserver_e2e.rs` and `gdbserver_gdb_e2e.rs` use it to
 check that `--gdbserver` gives gdb the symbols of both hunks.
 
+## Profiling fixture: `proftest`
+
+`gen_proftest.py` (no assembler: the point is the counts) writes a hunk
+executable with a loop and nested calls, `HUNK_SYMBOL` names and a `LINE`
+block, for `--profile` and `--coverage` (issue #456): `start` loops three
+times calling `func_a`, which calls `func_b`. It runs 27 instructions --
+`start` 12, `func_a` 9 (three calls of three), `func_b` 6 (three calls of
+two) -- and `func_a` costs 5 a call all told. The lines the block names are
+`start` 10-15, `func_a` 20-22 and `func_b` 30-31 of `WORK:proftest.s`, which
+is not a file in this directory (the generator's header comment lists the
+source). It exits 0. `crates/volamos/tests/profile_e2e.rs` checks every
+count.
+
 ## SAS/C link-map fixture: `sasc_statics`
 
 `sasc_statics.c` and `sasc_statics2.c` built with the real SAS/C 6.58 (`sc

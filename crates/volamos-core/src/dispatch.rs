@@ -5303,6 +5303,27 @@ impl<C: Cpu + 'static> Runtime<C> {
         Some((self.table.call_counts(), self.table.copy_mem_bytes()))
     }
 
+    /// Starts collecting an execution profile (`--profile`, `--coverage`):
+    /// see [`crate::profile`]. Call it once the program's entry point is
+    /// set, since that is where the profile's outermost code is taken to
+    /// begin.
+    pub fn enable_profile(&mut self) {
+        self.cpu.enable_profile();
+    }
+
+    /// The profile [`Self::enable_profile`] collected, ending collection;
+    /// `None` if it was not enabled.
+    pub fn take_profile(&mut self) -> Option<crate::profile::Profiler> {
+        self.cpu.take_profile()
+    }
+
+    /// How many calls each library handler serviced, as `(library/function,
+    /// calls)` sorted most first, whether or not `--clock-mhz` is on
+    /// ([`Self::native_call_counts`] is that one's).
+    pub fn library_call_counts(&self) -> Vec<(String, u64)> {
+        self.table.call_counts()
+    }
+
     /// Applies a switch [`TaskScheduler::block_current_on_signal`]/
     /// [`TaskScheduler::yield_to_ready`]/[`TaskScheduler::
     /// terminate_current`] has already decided on (issue #121), honoring
