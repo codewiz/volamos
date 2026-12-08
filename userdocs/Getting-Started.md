@@ -116,7 +116,7 @@ libraries a real, unfamiliar binary actually depends on:
 
 ```console
 $ volamos -s fixtures/echoargs foo bar
-snoop: library "dos.library" -> base 0x00000800 (real)
+snoop: library "dos.library" -> base 0x00000C00 (real)
 foo bar
 ```
 

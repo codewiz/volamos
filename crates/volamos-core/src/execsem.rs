@@ -506,10 +506,10 @@ const SIGNAL_SEMAPHORE_SIZE: u32 = 46;
 /// [`crate::dispatch`]'s docs -- a fixed address, like
 /// `battclock.resource`'s, so no heap allocation shifts every other
 /// block a guest sees. The 46-byte semaphore ends at `0x02AE`.
-pub(crate) const SETPATCH_SEMAPHORE_ADDR: u32 = 0x0280;
+pub(crate) const SETPATCH_SEMAPHORE_ADDR: u32 = 0x0680;
 /// Where the semaphore's `ln_Name` string lives: just past it, still
 /// below `dos.library`'s lowest registered vector at `0x02CC`.
-const SETPATCH_SEMAPHORE_NAME_ADDR: u32 = 0x02B0;
+const SETPATCH_SEMAPHORE_NAME_ADDR: u32 = 0x06B0;
 
 // The semaphore and its name must stay clear of `version.library`'s header
 // below them and `dos.library`'s lowest vector (`0x02CC`) above them: the
@@ -518,7 +518,7 @@ const _: () = {
     assert!(crate::dispatch::VERSION_LIBRARY_BASE + 0x40 <= SETPATCH_SEMAPHORE_ADDR);
     assert!(SETPATCH_SEMAPHORE_ADDR + SIGNAL_SEMAPHORE_SIZE <= SETPATCH_SEMAPHORE_NAME_ADDR);
     // The name's bytes and their NUL.
-    assert!(SETPATCH_SEMAPHORE_NAME_ADDR + (SETPATCH_SEMAPHORE_NAME.len() as u32) < 0x02CC);
+    assert!(SETPATCH_SEMAPHORE_NAME_ADDR + (SETPATCH_SEMAPHORE_NAME.len() as u32) < 0x06CC);
 };
 
 /// Adds the public semaphore a real Amiga has by the time any user

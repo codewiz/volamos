@@ -529,30 +529,25 @@ impl fmt::Display for AccessSite {
 }
 
 /// End (exclusive) of the low memory guest data accesses are not allowed
-/// into: `0x000..0x200`, the part of the classic 68000 exception vector
-/// table (`0x000..0x400`) that volamos itself leaves alone (apart from
-/// the three cells above).
+/// into: `0x000..0x400`, the whole classic 68000 exception vector table,
+/// which is where the runtime's own structures begin
+/// ([`crate::backend::TRAP_TABLE_BASE`]).
 ///
-/// It stops at [`crate::dispatch::VERSION_LIBRARY_BASE`] because that is
-/// where the runtime starts keeping things a guest legitimately reads:
-/// `version.library`'s node (`0x200`, whose `lib_Version`/`lib_IdString`
-/// `C:Version` reads -- this is how the first version of this check, which
-/// guarded all of `0..0x400`, turned out to report real Workbench
-/// software), and then `dos.library`'s jump table from `0x2CC` (see
-/// [`crate::dispatch::EXEC_LIBRARY_BASE`]'s "Reserved-region memory
-/// map"). Below it the runtime only keeps the vectors themselves, left
-/// zero for a guest handler, plus a cache-bits cell and two stub opcodes
-/// at `0x100..0x108` that no guest reads.
+/// It used to stop at `0x200`, because the runtime kept things a guest
+/// legitimately reads in the table's upper half: `version.library`'s node
+/// (`C:Version` reads its `lib_Version`/`lib_IdString` -- this is how the
+/// first version of this check, which guarded all of `0..0x400`, turned
+/// out to report real Workbench software) and `dos.library`'s jump table.
+/// Those moved above the table (issue #414), so now the guard matches the
+/// table exactly and a stray access anywhere in it is reported.
 ///
-/// That still covers what the check is for: a NULL pointer plus any
-/// struct offset under 512 bytes, and LawBreaker's `$0000`/`$0101`/
-/// `$0102` writes. The cost is that a stray access at `0x200..0x400`
-/// goes unreported, which is the price of the runtime's own structures
-/// living there.
-pub const LOW_MEMORY_GUARD_END: u32 = 0x200;
+/// That covers what the check is for: a NULL pointer plus any struct
+/// offset under 1 KiB, and LawBreaker's `$0000`/`$0101`/`$0102` writes.
+/// The allowed accesses are listed on [`ShadowMap::check_guest_access`].
+pub const LOW_MEMORY_GUARD_END: u32 = 0x400;
 
 const _: () = assert!(
-    LOW_MEMORY_GUARD_END <= crate::dispatch::VERSION_LIBRARY_BASE,
+    LOW_MEMORY_GUARD_END <= crate::backend::TRAP_TABLE_BASE,
     "the low-memory guard must stay below the runtime's own structures"
 );
 
@@ -3829,13 +3824,26 @@ mod tests {
     }
 
     #[test]
-    fn low_memory_guard_stops_where_the_runtimes_own_structures_begin() {
-        // version.library's node is at 0x200 and C:Version reads it (the
-        // regression this bound exists for).
+    fn low_memory_guard_covers_the_vector_table_and_stops_at_the_runtimes_structures() {
+        // The user vectors 64-255 (0x100..0x400) are a program's too.
+        let shadow = access_shadow();
+        shadow.check_guest_access(0x200, 4, false);
+        shadow.check_guest_access(0x3FC, 4, true);
+        assert_eq!(shadow.violation_count(), 2);
+        assert!(
+            shadow
+                .violations()
+                .iter()
+                .all(|v| v.site == Some(AccessSite::VectorTable))
+        );
+
+        // version.library's node and dos.library's base sit above the
+        // table, and C:Version reads the former (the regression the old
+        // bound of 0x200 existed for).
         let shadow = access_shadow();
         shadow.check_guest_access(LOW_MEMORY_GUARD_END, 4, false);
         shadow.check_guest_access(crate::dispatch::VERSION_LIBRARY_BASE + 20, 2, false);
-        shadow.check_guest_access(0x800, 4, false); // dos.library's base
+        shadow.check_guest_access(crate::dispatch::DOS_LIBRARY_BASE, 4, false);
         assert_eq!(shadow.violation_count(), 0);
     }
 

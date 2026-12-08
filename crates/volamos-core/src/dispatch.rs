@@ -90,15 +90,6 @@ const EXIT_SLOT: u16 = MAX_LIBRARY_SLOTS - 1;
 /// address. Not available to [`LibraryTable::register`].
 const UNKNOWN_SLOT: u16 = 0;
 
-/// Size in bytes of the real m68k exception vector table region left
-/// genuinely zeroed rather than prefilled with the "unknown call"
-/// sentinel -- see [`EXEC_LIBRARY_BASE`]'s "Reserved-region memory map"
-/// doc for the full rationale. Covers vectors `0..=63` (`0x100 / 4`), every
-/// vector the 680x0 family defines: through `TRAP #15` (47) and on to the
-/// FPU and MMU ones (48-63), which a real `68040.library`/`68060.library`
-/// fills with its FPSP/ISP handlers.
-const EXCEPTION_VECTOR_TABLE_SIZE: u32 = 0x100;
-
 /// The slot index reserved for the shared fake-library-vector handler
 /// (see [`fake_lib_vector_handler`] and the "vamos escape hatch" module
 /// docs). Exactly one handler instance serves *every* auto-created fake
@@ -229,7 +220,7 @@ pub const EXIT_STUB_ADDR: u32 = TRAP_TABLE_END - 4;
 /// currently emulates (`PutStr` at -948) lands inside the reserved
 /// low-memory region `[`TRAP_TABLE_BASE`, `TRAP_TABLE_END`)`, comfortably
 /// below [`EXIT_STUB_ADDR`].
-pub const DOS_LIBRARY_BASE: u32 = 0x0800;
+pub const DOS_LIBRARY_BASE: u32 = 0x0C00;
 
 /// `dos.library`'s `PutStr` LVO (library vector offset): -948, i.e.
 /// `_LVOPutStr`.
@@ -241,37 +232,44 @@ pub const LVO_PUTSTR: i32 = -948;
 ///
 /// # Reserved-region memory map
 ///
-/// The whole reserved region is `[`TRAP_TABLE_BASE`] (`0x0000`),
-/// [`crate::backend::TRAP_TABLE_END`]) (`0x1000`). Within it:
+/// The reserved region is `[`TRAP_TABLE_BASE`] (`0x0400`),
+/// [`crate::backend::TRAP_TABLE_END`]) (`0x3E04`), above the exception
+/// vector table, which belongs to the guest (issue #414). Within it:
 ///
 /// ```text
-/// 0x0000 .. 0x0004   (unused; kept clear so AbsExecBase's own pointer,
-///                      one word below the lowest thing anyone reads at
-///                      absolute 0, is unambiguous)
+/// 0x0000 .. 0x0004   (unused: vector 0, the reset stack pointer)
 /// 0x0004 .. 0x0008   AbsExecBase: holds EXEC_LIBRARY_BASE (u32), the
 ///                     value a real program reads via `move.l 4,a6`.
-///                     Not a jump-table entry -- never executed.
-/// 0x0008 .. 0x0100   the real m68k exception vector table for vectors
-///                     2-63 (bus error through the MMU/reserved ones) --
-///                     deliberately left genuinely zeroed (excluded from
-///                     the "unknown call" prefill sweep below) rather
-///                     than filled with trap opcodes, so a guest program
-///                     that installs its own handler here (a real,
-///                     common idiom -- e.g. probing for an FPU by
-///                     executing a real F-line instruction and catching
-///                     the resulting exception) gets genuine 68000
-///                     exception semantics via
+///                     Vector 1's slot, as on a real Amiga, where
+///                     Kickstart overwrites the reset PC with ExecBase.
+///                     Not a jump-table entry -- never executed. A guest
+///                     that writes vector 1 (or 0) overwrites it, as it
+///                     would on hardware; the runtime relies on guests
+///                     leaving it alone.
+/// 0x0008 .. 0x0400   the m68k exception vector table for vectors 2-255,
+///                     the guest's, left genuinely zeroed rather than
+///                     filled with trap opcodes (the "unknown call"
+///                     prefill sweep starts at TRAP_TABLE_BASE), so a
+///                     guest program that installs its own handler here
+///                     (a real, common idiom -- e.g. probing for an FPU
+///                     by executing a real F-line instruction and
+///                     catching the resulting exception) gets genuine
+///                     68000 exception semantics via
 ///                     `Cpu::take_hardware_exception`, not a bogus jump
 ///                     into this runtime's own unrelated trap-table
-///                     bytes. `0x0100` covers every vector the 680x0
-///                     family defines, including 48-55 (the FPU
+///                     bytes. That covers every vector the 680x0 family
+///                     defines (0-63), including 48-55 (the FPU
 ///                     exceptions), which the real `68040.library`/
-///                     `68060.library` fill with their FPSP handlers:
-///                     nothing of the runtime's may live there (the
-///                     continuation and task-exit stubs once sat at
-///                     `0xC4`/`0xC6`, and the library's handler pointers
-///                     overwrote them).
-/// 0x0100 .. 0x0104   CACHE_BITS_ADDR: a plain guest-memory `u32` cell
+///                     `68060.library` fill with their FPSP handlers,
+///                     and the user vectors 64-255, which a program is
+///                     entitled to use. Nothing of the runtime's may
+///                     live there: the continuation and task-exit stubs
+///                     once sat at `0xC4`/`0xC6`, and the library's
+///                     handler pointers overwrote them; the rest of the
+///                     runtime's structures sat in `0x100..0x400` until
+///                     this layout.
+/// 0x0400 .. 0x0500   unused headroom
+/// 0x0500 .. 0x0504   CACHE_BITS_ADDR: a plain guest-memory `u32` cell
 ///                     holding the current `CACRF_*` cache-control
 ///                     bits (`crate::execmem`'s `CacheControl` handler
 ///                     reads/writes it directly) -- guest memory is the
@@ -279,71 +277,78 @@ pub const LVO_PUTSTR: i32 = -948;
 ///                     "no separate host-side mirror" convention
 ///                     `crate::exectask`'s module docs establish for
 ///                     task/signal state.
-/// 0x0104 .. 0x0106   CONTINUATION_STUB_ADDR: a single A-line opcode
+/// 0x0504 .. 0x0506   CONTINUATION_STUB_ADDR: a single A-line opcode
 ///                     word bound to CONTINUATION_SLOT -- the trampoline
 ///                     primitive's fixed "resume here after a
 ///                     trampolined guest subroutine's rts" address. See
 ///                     ContinuationStack's docs for the full mechanism.
-/// 0x0106 .. 0x0108   TASK_EXIT_STUB_ADDR: a single A-line opcode word
+/// 0x0506 .. 0x0508   TASK_EXIT_STUB_ADDR: a single A-line opcode word
 ///                     bound to TASK_EXIT_SLOT -- every CreateNewProc
 ///                     child task's initial stack return address (issue
 ///                     #121). See crate::taskswitch's module doc.
-/// 0x0108 .. 0x0200   unused headroom
-/// 0x0200 ..          VERSION_LIBRARY_BASE's header
-/// 0x0280 .. 0x02AE   SETPATCH_SEMAPHORE_ADDR: the `" SetPatch "` marker
+/// 0x0508 .. 0x0600   unused headroom
+/// 0x0600 ..          VERSION_LIBRARY_BASE's header
+/// 0x0680 .. 0x06AE   SETPATCH_SEMAPHORE_ADDR: the `" SetPatch "` marker
 ///                     semaphore on SemaphoreList (see
 ///                     crate::execsem::install_setpatch_semaphore);
-///                     its name string follows at 0x02B0
-/// ..    .. 0x02CC   unused headroom
-/// 0x02CC .. 0x0800   dos.library's registered LVOs live here (T10/T11
+///                     its name string follows at 0x06B0
+/// ..    .. 0x06CC   unused headroom
+/// 0x06CC .. 0x0C00   dos.library's registered LVOs live here (T10/T11
 ///                     handlers register LVOs as negative as -1356 off
-///                     DOS_LIBRARY_BASE; 0x0800 - 1356 = 0x02CC)
-/// 0x0800             DOS_LIBRARY_BASE
-/// 0x0800 .. 0x0BAC   headroom above dos.library's jump table, below
+///                     DOS_LIBRARY_BASE; 0x0C00 - 1356 = 0x06CC)
+/// 0x0C00             DOS_LIBRARY_BASE
+/// 0x0C00 .. 0x0FAC   headroom above dos.library's jump table, below
 ///                     utility.library's
-/// 0x0BAC .. 0x0C00   utility.library's registered LVOs (T17: lowest is
-///                     ToLower at -180 = 0x0C00 - 180 = 0x0BAC; ordinary
+/// 0x0FAC .. 0x1000   utility.library's registered LVOs (T17: lowest is
+///                     ToLower at -180 = 0x1000 - 180 = 0x0FAC; ordinary
 ///                     headroom below that for any future utility.
 ///                     library addition down to about -1024 before it
 ///                     would reach dos.library's region)
-/// 0x0C00             UTILITY_LIBRARY_BASE
-/// 0x0C00 .. 0x0C4E   headroom above utility.library's jump table, below
-///                     exec.library's (0x0C4E - 0x0C00 = 0x4E bytes --
+/// 0x1000             UTILITY_LIBRARY_BASE
+/// 0x1000 .. 0x104E   headroom above utility.library's jump table, below
+///                     exec.library's (0x104E - 0x1000 = 0x4E bytes --
 ///                     enough that the two bases' negative-offset ranges
 ///                     never overlap, though this is the tightest gap in
 ///                     the map, worth rechecking if either library's
 ///                     lowest LVO grows more negative)
-/// 0x0C4E .. 0x0F00   exec.library's registered LVOs (T16 pushed the
-///                     lowest down to FreeVec at -690 = 0x0F00 - 690 =
-///                     0x0C4E; T12's OpenLibrary/OldOpenLibrary/
+/// 0x104E .. 0x1300   exec.library's registered LVOs (T16 pushed the
+///                     lowest down to FreeVec at -690 = 0x1300 - 690 =
+///                     0x104E; T12's OpenLibrary/OldOpenLibrary/
 ///                     CloseLibrary sit at -552/-408/-414, all above
 ///                     that)
-/// 0x0F00             EXEC_LIBRARY_BASE
-/// 0x0F00 .. 0x107A   headroom (below the real struct ExecBase's LibList)
-/// 0x107A .. 0x1088   ExecBase.LibList (a real struct List -- see
+/// 0x1300             EXEC_LIBRARY_BASE
+/// 0x1300 .. 0x147A   headroom (below the real struct ExecBase's LibList)
+/// 0x147A .. 0x1488   ExecBase.LibList (a real struct List -- see
 ///                     EXEC_BASE_LIBLIST_OFFSET's docs -- at the real
 ///                     NDK-documented offset 378 from EXEC_LIBRARY_BASE,
 ///                     since real guest code, not just this runtime's
 ///                     own handlers, walks it directly by that offset)
-/// 0x1088 .. 0x1190   the rest of the real struct ExecBase (PortList
+/// 0x1488 .. 0x1590   the rest of the real struct ExecBase (PortList
 ///                     through ex_EClockFrequency at offset 568 =
-///                     0x1138, incl. VBlankFrequency/
-///                     PowerSupplyFrequency at 0x1112/0x1113 and
-///                     SemaphoreList at 0x1114); only the fields this
+///                     0x1538, incl. VBlankFrequency/
+///                     PowerSupplyFrequency at 0x1512/0x1513 and
+///                     SemaphoreList at 0x1514); only the fields this
 ///                     runtime populates hold data, the rest read 0
-/// 0x1190 .. 0x11C0   the three real libraries' ln_Name strings
+/// 0x1590 .. 0x15C0   the three real libraries' ln_Name strings
 ///                     ("dos.library"/"exec.library"/
 ///                     "utility.library", pointed to by their LibList
 ///                     nodes -- see write_library_list_nodes). They
-///                     used to sit at 0x1088, which is inside the
+///                     used to sit at 0x1488, which is inside the
 ///                     struct ExecBase fields above
-/// 0x11C0 .. 0x11EC   the chip region's MemHeader (32 bytes) and its name
+/// 0x15C0 .. 0x15EC   the chip region's MemHeader (32 bytes) and its name
 ///                     ("chip memory"); ExecBase.MemList links it and the
 ///                     other regions' headers (CHIP_MEMHEADER_ADDR)
-/// 0x11EC .. 0x11F0   RESMODULES_ARRAY_ADDR: ExecBase.ResModules' (empty)
+/// 0x15EC .. 0x15F0   RESMODULES_ARRAY_ADDR: ExecBase.ResModules' (empty)
 ///                     array, a lone 0 terminator
-/// 0x11F0 .. 0x11FC   headroom
-/// 0x11FC .. 0x1200   EXIT_STUB_ADDR (the last word of the region)
+/// 0x15F0 .. 0x1600   headroom
+/// 0x1600 .. 0x3E00   the other library, device and resource bases, each
+///                     in its own `0x200` chunk (`0x400` for
+///                     intuition.library and scsi.device) from
+///                     MATHTRANS_LIBRARY_BASE up to SCSI_DEVICE_BASE,
+///                     and SetFunction's stub pool (STUB_POOL_BASE);
+///                     see each constant's doc for its chunk
+/// 0x3E00 .. 0x3E02   EXIT_STUB_ADDR (TRAP_TABLE_END - 4)
+/// 0x3E02 .. 0x3E04   LINE_F_DECLINE_STUB_ADDR (TRAP_TABLE_END - 2)
 /// ```
 ///
 /// Every real (non-fake) library base and its currently-implemented
@@ -352,42 +357,42 @@ pub const LVO_PUTSTR: i32 = -948;
 /// (see the "vamos escape hatch" docs on [`open_library_handler`]) are
 /// carved from the guest *heap* instead, well above this region, since
 /// their number and jump-table extent aren't known up front.
-pub const EXEC_LIBRARY_BASE: u32 = 0x0F00;
+pub const EXEC_LIBRARY_BASE: u32 = 0x1300;
 
 /// Fake `utility.library` base address (T17). Chosen inside the gap
 /// between `dos.library`'s registered LVOs (ending at [`DOS_LIBRARY_BASE`]
-/// = `0x0800`) and `exec.library`'s lowest registered LVO (`FreeVec` at
-/// `EXEC_LIBRARY_BASE - 690 = 0x0C4E`) -- see [`EXEC_LIBRARY_BASE`]'s doc
-/// for the full reserved-region memory map. `0x0C00` leaves `0x400` bytes
+/// = `0x0C00`) and `exec.library`'s lowest registered LVO (`FreeVec` at
+/// `EXEC_LIBRARY_BASE - 690 = 0x104E`) -- see [`EXEC_LIBRARY_BASE`]'s doc
+/// for the full reserved-region memory map. `0x1000` leaves `0x400` bytes
 /// of headroom below it (room for `utility.library` LVOs down to about
 /// `-1024` before ever reaching `dos.library`'s region) and `0x4E` bytes
 /// above it before `exec.library`'s lowest LVO -- collision-free against
 /// both neighbors as currently registered.
-pub const UTILITY_LIBRARY_BASE: u32 = 0x0C00;
+pub const UTILITY_LIBRARY_BASE: u32 = 0x1000;
 
 /// Real `mathtrans.library` base address (see `crate::mathlibs`'s module
 /// docs). Placed in the space [`crate::backend::TRAP_TABLE_SIZE`] was
-/// grown to fit, past the original region's `0x1200` end: `0x1200`..
-/// `0x1400` is this library's own chunk, base near its end
-/// (`0x13B0`) leaves `0x1B0` (432) bytes of negative-offset headroom --
+/// grown to fit, past the original region's `0x1600` end: `0x1600`..
+/// `0x1800` is this library's own chunk, base near its end
+/// (`0x17B0`) leaves `0x1B0` (432) bytes of negative-offset headroom --
 /// far more than its deepest real LVO (`SPLog10` at `-126`) -- and `0x50`
 /// (80) bytes of positive-offset room for [`write_library_node`]'s
 /// `struct Library` header (34 bytes needed) before the next chunk
 /// starts, with margin to spare.
-pub const MATHTRANS_LIBRARY_BASE: u32 = 0x13B0;
+pub const MATHTRANS_LIBRARY_BASE: u32 = 0x17B0;
 
 /// Real `mathieeedoubbas.library` base address -- same chunked layout as
-/// [`MATHTRANS_LIBRARY_BASE`], in the next `0x1400`..`0x1600` chunk.
+/// [`MATHTRANS_LIBRARY_BASE`], in the next `0x1800`..`0x1A00` chunk.
 /// Deepest real LVO: `IEEEDPCeil` at `-96`.
-pub const MATHIEEEDOUBBAS_LIBRARY_BASE: u32 = 0x15B0;
+pub const MATHIEEEDOUBBAS_LIBRARY_BASE: u32 = 0x19B0;
 
 /// Real `mathieeedoubtrans.library` base address -- same chunked layout
-/// as [`MATHTRANS_LIBRARY_BASE`], in the `0x1600`..`0x1800` chunk.
+/// as [`MATHTRANS_LIBRARY_BASE`], in the `0x1A00`..`0x1C00` chunk.
 /// Deepest real LVO: `IEEEDPLog10` at `-138`.
-pub const MATHIEEEDOUBTRANS_LIBRARY_BASE: u32 = 0x17B0;
+pub const MATHIEEEDOUBTRANS_LIBRARY_BASE: u32 = 0x1BB0;
 
 /// Real `timer.device` base address -- same chunked layout as
-/// [`MATHTRANS_LIBRARY_BASE`], in the `0x1800`..`0x1A00` chunk.
+/// [`MATHTRANS_LIBRARY_BASE`], in the `0x1C00`..`0x1E00` chunk.
 ///
 /// A *device* base, not a library one, but timer.device famously
 /// doubles as a library: its time-arithmetic functions (`AddTime`/
@@ -401,7 +406,7 @@ pub const MATHIEEEDOUBTRANS_LIBRARY_BASE: u32 = 0x17B0;
 /// (`jsr -48(A6)` = `SubTime` off `io_Device`) and previously jumped
 /// through the placeholder sentinel `1` this field used to hold. See
 /// `crate::exectask`'s timer handlers.
-pub const TIMER_DEVICE_BASE: u32 = 0x19B0;
+pub const TIMER_DEVICE_BASE: u32 = 0x1DB0;
 
 /// Byte offset of `struct DosLibrary`'s `dl_TimeReq` field from
 /// [`DOS_LIBRARY_BASE`] (real NDK `dos/dosextens.h` struct layout):
@@ -420,7 +425,7 @@ pub(crate) const DOS_DL_TIMEREQ_OFFSET: u32 = 58;
 
 /// Guest address of a small, permanently-resident fake `timerequest`
 /// pointed to by `dl_TimeReq` (see [`DOS_DL_TIMEREQ_OFFSET`]) -- carved
-/// from the same `0x0800`..`0x0BAC` headroom [`UTILITY_LIBRARY_BASE`]'s
+/// from the same `0x0C00`..`0x0FAC` headroom [`UTILITY_LIBRARY_BASE`]'s
 /// doc describes between `dos.library`'s base and `utility.library`'s
 /// own jump table, well clear of both. Only its `io_Device` field (at
 /// [`DOS_TIMEREQ_IO_DEVICE_OFFSET`]) is ever read -- real guest code
@@ -439,24 +444,24 @@ const DOS_TIMEREQ_IO_DEVICE_OFFSET: u32 = 20;
 const DOS_TIMEREQ_SIZE: u32 = 24;
 
 /// Real `mathffp.library` base address -- same chunked layout as
-/// [`MATHTRANS_LIBRARY_BASE`], in the `0x1A00`..`0x1C00` chunk. Deepest
+/// [`MATHTRANS_LIBRARY_BASE`], in the `0x1E00`..`0x2000` chunk. Deepest
 /// real LVO: `SPCeil` at `-96` (per its `.fd` file, `##bias 30` then 12
 /// entries at `-6` apart: `SPFix`/`SPFlt`/`SPCmp`/`SPTst`/`SPAbs`/
 /// `SPNeg`/`SPAdd`/`SPSub`/`SPMul`/`SPDiv`/`SPFloor`/`SPCeil`, `-30`
 /// through `-96`).
-pub const MATHFFP_LIBRARY_BASE: u32 = 0x1BB0;
+pub const MATHFFP_LIBRARY_BASE: u32 = 0x1FB0;
 
 /// Real `locale.library` base address -- same chunked layout as
-/// [`MATHTRANS_LIBRARY_BASE`], in the `0x1C00`..`0x1E00` chunk. Deepest
+/// [`MATHTRANS_LIBRARY_BASE`], in the `0x2000`..`0x2200` chunk. Deepest
 /// real (public) LVO: `StrnCmp` at `-180` (private slots continue
 /// deeper still, but no handler is ever registered for those --
 /// `crate::locale`'s LVO table only names them so unknown-call
 /// diagnostics can print a real function name).
-pub const LOCALE_LIBRARY_BASE: u32 = 0x1DB0;
+pub const LOCALE_LIBRARY_BASE: u32 = 0x21B0;
 
 /// Real `intuition.library` base address -- same chunked layout idea as
 /// [`MATHTRANS_LIBRARY_BASE`], but a *double*-size chunk
-/// (`0x1E00`..`0x2200`, 1024 bytes instead of the usual 512): deepest
+/// (`0x2200`..`0x2600`, 1024 bytes instead of the usual 512): deepest
 /// real (implemented) LVO here is `EasyRequestArgs` at `-588`, deeper
 /// than the standard 512-byte chunk's usual `0x1B0` (432 byte)
 /// headroom can cover (the full `intuition.library` interface goes
@@ -467,26 +472,26 @@ pub const LOCALE_LIBRARY_BASE: u32 = 0x1DB0;
 /// into the chunk: comfortably past `-588`'s magnitude, with `0x1A0`
 /// (416) bytes of positive-offset room left after it for
 /// [`write_library_node`]'s `struct Library` header.
-pub const INTUITION_LIBRARY_BASE: u32 = 0x2060;
+pub const INTUITION_LIBRARY_BASE: u32 = 0x2460;
 
 /// `bsdsocket.library` base address -- same chunked layout idea as
-/// [`MATHTRANS_LIBRARY_BASE`], in the `0x2200`..`0x2400` chunk (right
+/// [`MATHTRANS_LIBRARY_BASE`], in the `0x2600`..`0x2800` chunk (right
 /// after [`INTUITION_LIBRARY_BASE`]'s double-size chunk, which ends at
-/// `0x2200`). Deepest implemented LVO: `inet_addr` at `-180` (see
+/// `0x2600`). Deepest implemented LVO: `inet_addr` at `-180` (see
 /// `crate::lvos::bsdsocket`'s table) -- well within the standard `0x1B0`
 /// (432 byte) headroom a normal-size chunk provides. Unlike every other
 /// real-library base above, this one is **not** registered
 /// unconditionally by [`Runtime::new`] -- see [`crate::bsdsocket`]'s
 /// module docs ("Opt-in, not always-on") and [`Runtime::
 /// enable_bsdsocket`].
-pub const BSDSOCKET_LIBRARY_BASE: u32 = 0x23B0;
+pub const BSDSOCKET_LIBRARY_BASE: u32 = 0x27B0;
 
 /// `graphics.library` base address -- same chunked layout idea as
-/// [`BSDSOCKET_LIBRARY_BASE`], in the `0x2400`..`0x2600` chunk (right
+/// [`BSDSOCKET_LIBRARY_BASE`], in the `0x2800`..`0x2A00` chunk (right
 /// after it), base at the chunk's usual `+0x1B0` so its negative LVO
 /// slots stay inside its *own* chunk. (The first version of this
-/// constant sat at the chunk *start*, `0x2400` -- which put
-/// `OpenFont`(-72)/`CloseFont`(-78)'s trap words at `0x23B8`/`0x23B2`,
+/// constant sat at the chunk *start*, `0x2800` -- which put
+/// `OpenFont`(-72)/`CloseFont`(-78)'s trap words at `0x27B8`/`0x27B2`,
 /// inside `bsdsocket.library`'s positive-offset `struct Library`
 /// header; `enable_bsdsocket`'s `write_library_node` then zeroed them,
 /// turning every graphics call under `--net` into a silent
@@ -498,22 +503,22 @@ pub const BSDSOCKET_LIBRARY_BASE: u32 = 0x23B0;
 /// `crate::graphics`'s module docs for why this library stays otherwise
 /// deliberately unimplemented -- no real rendering, no
 /// `layers.library`).
-pub const GRAPHICS_LIBRARY_BASE: u32 = 0x25B0;
+pub const GRAPHICS_LIBRARY_BASE: u32 = 0x29B0;
 
 /// Real `mathieeesingbas.library` base address -- same chunked layout
-/// as [`MATHTRANS_LIBRARY_BASE`], in the `0x2600`..`0x2800` chunk.
+/// as [`MATHTRANS_LIBRARY_BASE`], in the `0x2A00`..`0x2C00` chunk.
 /// Deepest real LVO: `IEEESPCeil` at `-96`.
-pub const MATHIEEESINGBAS_LIBRARY_BASE: u32 = 0x27B0;
+pub const MATHIEEESINGBAS_LIBRARY_BASE: u32 = 0x2BB0;
 
 /// Real `mathieeesingtrans.library` base address -- same chunked layout
-/// as [`MATHTRANS_LIBRARY_BASE`], in the `0x2800`..`0x2A00` chunk.
+/// as [`MATHTRANS_LIBRARY_BASE`], in the `0x2C00`..`0x2E00` chunk.
 /// Deepest real LVO: `IEEESPLog10` at `-126`.
-pub const MATHIEEESINGTRANS_LIBRARY_BASE: u32 = 0x29B0;
+pub const MATHIEEESINGTRANS_LIBRARY_BASE: u32 = 0x2DB0;
 
 /// Real `battclock.resource` base address -- same chunked layout as
-/// [`MATHTRANS_LIBRARY_BASE`], in the `0x2C04`..`0x2E00` chunk past
+/// [`MATHTRANS_LIBRARY_BASE`], in the `0x3004`..`0x3200` chunk past
 /// `SetFunction`'s stub pool (`crate::execsetfunc::STUB_POOL_BASE`,
-/// `0x2A00`..`0x2C00`) and the 4 bytes after it. A *resource* base,
+/// `0x2E00`..`0x3000`) and the 4 bytes after it. A *resource* base,
 /// not a library or device one, but the same shape: guest code holds
 /// what `OpenResource` returned (`BattClockBase`, which NDK
 /// `proto/battclock.h` declares a `struct Library *`) and calls
@@ -525,11 +530,11 @@ pub const MATHIEEESINGTRANS_LIBRARY_BASE: u32 = 0x29B0;
 /// See [`crate::battclock`]'s module docs for the resource itself and
 /// why it is the one system resource volamos can provide without
 /// emulating hardware (issue #278).
-pub const BATTCLOCK_RESOURCE_BASE: u32 = 0x2DB0;
+pub const BATTCLOCK_RESOURCE_BASE: u32 = 0x31B0;
 
-/// Real `expansion.library` base address -- the `0x2E04`..`0x3000`
+/// Real `expansion.library` base address -- the `0x3204`..`0x3400`
 /// chunk past [`BATTCLOCK_RESOURCE_BASE`]'s. Placed lower in its chunk
-/// than the library bases before it (`0x2F80`, not `0x2FB0`) because
+/// than the library bases before it (`0x3380`, not `0x33B0`) because
 /// `struct ExpansionBase` is the largest header this runtime builds:
 /// 88 bytes through `eb_MountList` (see
 /// [`crate::expansion::EXPANSION_BASE_SIZE`]), where the usual `0x50`
@@ -541,39 +546,39 @@ pub const BATTCLOCK_RESOURCE_BASE: u32 = 0x2DB0;
 /// expansion bus has this library at all: it is in Kickstart on every
 /// real Amiga, and its absence had the real `BindDrivers` exiting `20`
 /// instead of reporting -- correctly -- that there is nothing to bind.
-pub const EXPANSION_LIBRARY_BASE: u32 = 0x2F80;
+pub const EXPANSION_LIBRARY_BASE: u32 = 0x3380;
 
-/// Real `icon.library` base address -- the `0x3004`..`0x3204` chunk past
+/// Real `icon.library` base address -- the `0x3404`..`0x3604` chunk past
 /// [`EXPANSION_LIBRARY_BASE`]'s, at the usual `0x1AC` into it. Deepest
 /// LVO is `ChangeToSelectedIconColor` at `-198`, well inside the `0x1AC`
 /// bytes of negative-offset room; the `0x50` positive bytes hold
 /// [`write_library_node`]'s header. See [`crate::icon`]'s module docs
 /// for which calls are implemented and why the rest fail loudly.
-pub const ICON_LIBRARY_BASE: u32 = 0x31B0;
+pub const ICON_LIBRARY_BASE: u32 = 0x35B0;
 
-/// Real `console.device` base address -- the `0x3204`..`0x3404` chunk
+/// Real `console.device` base address -- the `0x3604`..`0x3804` chunk
 /// past [`ICON_LIBRARY_BASE`]'s, at the usual `0x1AC` into it. Only the
 /// library unit (`-1`) opens, and only its two library vectors exist:
 /// `CDInputHandler` at `-42` and `RawKeyConvert` at `-48`, after the six
 /// standard device vectors. A device base, so its node type is
 /// `NT_DEVICE`, like [`TIMER_DEVICE_BASE`]'s. See [`crate::console`]'s
 /// module docs (issue #425).
-pub const CONSOLE_DEVICE_BASE: u32 = 0x33B0;
+pub const CONSOLE_DEVICE_BASE: u32 = 0x37B0;
 
-/// Real `keymap.library` base address -- the `0x3404`..`0x3604` chunk
+/// Real `keymap.library` base address -- the `0x3804`..`0x3A04` chunk
 /// past [`CONSOLE_DEVICE_BASE`]'s, at the usual `0x1AC` into it. Deepest
 /// LVO is `MapANSI` at `-48`. See [`crate::keymap`]'s module docs (issue
 /// #462).
-pub const KEYMAP_LIBRARY_BASE: u32 = 0x35B0;
+pub const KEYMAP_LIBRARY_BASE: u32 = 0x39B0;
 
-/// Real `scsi.device` base address -- a double `0x3604`..`0x3A04` chunk
+/// Real `scsi.device` base address -- a double `0x3A04`..`0x3E04` chunk
 /// past [`KEYMAP_LIBRARY_BASE`]'s, base at the usual `0x1AC` into it. The
 /// negative side holds the six standard device vectors (`-6..-36`); the
 /// positive side the `struct Library` header, name, id string and
 /// `NSCMD_DEVICEQUERY`'s `SupportedCommands` list (see
 /// [`crate::scsidev`], issue #461), which needs more room than a
 /// single chunk leaves above the base.
-pub const SCSI_DEVICE_BASE: u32 = 0x37B0;
+pub const SCSI_DEVICE_BASE: u32 = 0x3BB0;
 
 /// `exec/nodes.h`'s `NT_DEVICE` -- [`TIMER_DEVICE_BASE`]'s node type
 /// (a device's base is `struct Device`, a `struct Library` whose
@@ -590,9 +595,9 @@ const NT_DEVICE: u8 = 3;
 /// it only needs [`write_library_node`]'s header, not jump-table
 /// headroom -- placed in the otherwise-unused gap between
 /// [`ABS_EXEC_BASE_ADDR`] and `dos.library`'s lowest registered LVO
-/// (`0x02CC`, see [`EXEC_LIBRARY_BASE`]'s doc), nowhere near any jump
+/// (`0x06CC`, see [`EXEC_LIBRARY_BASE`]'s doc), nowhere near any jump
 /// table.
-pub const VERSION_LIBRARY_BASE: u32 = 0x0200;
+pub const VERSION_LIBRARY_BASE: u32 = 0x0600;
 
 /// Guest address holding the running "system's" `ExecBase` pointer --
 /// `AbsExecBase`, read by real AmigaOS startup code via `move.l 4,a6`
@@ -833,7 +838,7 @@ pub(crate) const EXEC_BASE_THISTASK_OFFSET: u32 = 276;
 /// Guest address of the `u32` cell holding the current `CACRF_*` cache-
 /// control bits -- see [`EXEC_LIBRARY_BASE`]'s "Reserved-region memory
 /// map" doc.
-pub const CACHE_BITS_ADDR: u32 = 0x0100;
+pub const CACHE_BITS_ADDR: u32 = 0x0500;
 
 /// [`CACHE_BITS_ADDR`]'s value at `Runtime::new` time: every
 /// documented "enable"/"burst" bit set (`CACRF_EnableI`/`IBE`/
@@ -851,8 +856,8 @@ pub(crate) const CACHE_BITS_DEFAULT: u32 = 0xC000_3111;
 /// [`ContinuationStack`]'s docs and [`EXEC_LIBRARY_BASE`]'s "Reserved-
 /// region memory map" doc. Sits in the headroom immediately after
 /// [`CACHE_BITS_ADDR`]'s cell, well clear of `dos.library`'s registered
-/// LVOs starting at `0x02CC`.
-pub const CONTINUATION_STUB_ADDR: u32 = 0x0104;
+/// LVOs starting at `0x06CC`.
+pub const CONTINUATION_STUB_ADDR: u32 = 0x0504;
 
 /// The time slice an equal-or-higher-priority ready task waits for the
 /// running one to finish before taking the CPU (issue #461, see
@@ -874,7 +879,7 @@ const HOST_BREAK_POLL: std::time::Duration = std::time::Duration::from_millis(10
 /// [`crate::taskswitch`]'s module doc and [`crate::exectask::
 /// create_task`]'s doc. Sits in the same unused headroom immediately
 /// after [`CONTINUATION_STUB_ADDR`], well clear of `dos.library`'s
-/// registered LVOs starting at `0x02CC`. Every `CreateNewProc` child
+/// registered LVOs starting at `0x06CC`. Every `CreateNewProc` child
 /// task's initial stack has this pushed as its return address, so a
 /// child that falls off the end of its `NP_Entry` without calling
 /// anything terminal itself traps here instead of resuming into
@@ -882,18 +887,23 @@ const HOST_BREAK_POLL: std::time::Duration = std::time::Duration::from_millis(10
 /// whose `finalPC` is NULL gets it too (issue #461): there it is exec's
 /// "general finalizer", `RemTask(NULL)`, and the handler tells the two
 /// kinds of task apart.
-pub const TASK_EXIT_STUB_ADDR: u32 = 0x0106;
+pub const TASK_EXIT_STUB_ADDR: u32 = 0x0506;
 
 // None of the runtime's own cells may sit in the exception vector table: a
 // real `68040.library`/`68060.library` writes handler pointers into vectors
 // 48-55 (`0xC0..0xE0`), which once overwrote the continuation stub and the
-// cache-bits cell (#409).
+// cache-bits cell (#409). The whole table is the guest's, all 256 vectors
+// (issue #414).
 const _: () = {
-    // 64 vectors of 4 bytes: every one the 680x0 family defines.
-    assert!(EXCEPTION_VECTOR_TABLE_SIZE == 64 * 4);
-    assert!(CACHE_BITS_ADDR >= EXCEPTION_VECTOR_TABLE_SIZE);
-    assert!(CONTINUATION_STUB_ADDR >= EXCEPTION_VECTOR_TABLE_SIZE);
-    assert!(TASK_EXIT_STUB_ADDR >= EXCEPTION_VECTOR_TABLE_SIZE);
+    assert!(TRAP_TABLE_BASE == 256 * 4);
+    assert!(CACHE_BITS_ADDR >= TRAP_TABLE_BASE);
+    assert!(CONTINUATION_STUB_ADDR >= TRAP_TABLE_BASE);
+    assert!(TASK_EXIT_STUB_ADDR >= TRAP_TABLE_BASE);
+    assert!(DOS_LIBRARY_BASE >= TRAP_TABLE_BASE);
+    assert!(VERSION_LIBRARY_BASE >= TRAP_TABLE_BASE);
+    // The highest base, plus the room its header and tables need, must
+    // end before the exit stub that closes the region.
+    assert!(SCSI_DEVICE_BASE + 0x200 <= EXIT_STUB_ADDR);
 };
 
 /// Guest address of a single `ILLEGAL` (`0x4AFC`) opcode word, pre-seeded
@@ -3171,7 +3181,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         // handler for still traps cleanly (as an `UnknownCall`) instead
         // of falling through to whatever raw (zeroed) bytes happen to
         // sit there.
-        let mut addr = TRAP_TABLE_BASE + EXCEPTION_VECTOR_TABLE_SIZE;
+        let mut addr = TRAP_TABLE_BASE;
         while addr < TRAP_TABLE_END {
             mem.write_u16(addr, 0xA000 | UNKNOWN_SLOT);
             addr = addr.wrapping_add(2);
@@ -8624,10 +8634,10 @@ mod tests {
         assert_eq!(rt.shell_return_code(), Some(7));
     }
 
-    /// A guest (or a CPU library) owns all 64 exception vectors, 48-55
-    /// included: filling them must not touch what the runtime keeps below
-    /// `0x200`. `CacheControl` reads its cache bits back from guest memory
-    /// and the continuation stub's opcode must still be in place.
+    /// A guest (or a CPU library) owns all 256 exception vectors, 48-55
+    /// included: filling them must not touch what the runtime keeps from
+    /// `0x400` up. `CacheControl` reads its cache bits back from guest
+    /// memory and the continuation stub's opcode must still be in place.
     #[test]
     fn filling_every_exception_vector_leaves_the_runtime_cells_intact() {
         let mut words = vec![
@@ -8635,7 +8645,7 @@ mod tests {
             (EXEC_LIBRARY_BASE >> 16) as u16,
             EXEC_LIBRARY_BASE as u16,
         ];
-        for vector in 2..64u32 {
+        for vector in 2..256u32 {
             // move.l #0x0BAD0BAD,<vector*4>.l
             words.extend_from_slice(&[0x23FC, 0x0BAD, 0x0BAD, 0, (vector * 4) as u16]);
         }
@@ -8654,18 +8664,19 @@ mod tests {
             mem,
             StartConfig {
                 entry,
-                load_end: entry + 0x400,
+                // 254 stores of 10 bytes each, plus the rest.
+                load_end: entry + 0x1000,
                 args: Vec::new(),
                 ..StartConfig::default()
             },
         );
-        // Before the guest writes anything, all of vectors 2-63 are
+        // Before the guest writes anything, all of vectors 2-255 are
         // genuinely zero (not the "unknown call" sentinel), up to the
         // address the runtime's own cells start at.
-        for vector in 2..64u32 {
+        for vector in 2..256u32 {
             assert_eq!(rt.memory().read_u32(vector * 4), 0, "vector {vector}");
         }
-        assert_eq!(CACHE_BITS_ADDR, 64 * 4);
+        assert_eq!(TRAP_TABLE_BASE, 256 * 4);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code as u32, CACHE_BITS_DEFAULT);
@@ -8676,6 +8687,11 @@ mod tests {
         );
         assert_eq!(mem.read_u16(TASK_EXIT_STUB_ADDR), 0xA000 | TASK_EXIT_SLOT);
         assert_eq!(mem.read_u32(0xDC), 0x0BAD_0BAD, "vector 55 is the guest's");
+        assert_eq!(
+            mem.read_u32(0x3FC),
+            0x0BAD_0BAD,
+            "vector 255 is the guest's"
+        );
     }
 
     #[test]

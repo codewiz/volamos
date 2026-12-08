@@ -106,7 +106,7 @@ requested, and whether it resolved to a real/unimplemented library or
 succeeded/failed for a file:
 
 ```
-snoop: library "dos.library" -> base 0x00000800 (real)
+snoop: library "dos.library" -> base 0x00000C00 (real)
 ```
 
 Useful for quickly seeing which libraries and files a real, unfamiliar
@@ -1374,7 +1374,7 @@ initialized because something in it was written. `AllocMem` with
 
 Adds reporting of **NULL-pointer and low-memory accesses** on top of
 `--sanitize`, which it implies: any data access the program makes into
-addresses `0`–`0x1FF`, where the 68000 keeps its exception vector table
+addresses `0`–`0x3FF`, where the 68000 keeps its exception vector table
 and where a NULL pointer (plus a small struct offset) lands. This is the
 bug class [Enforcer](https://aminet.net/package/util/moni/Enforcer)
 exists for, and the most common Amiga crash there is.
@@ -1415,14 +1415,14 @@ What is deliberately **not** reported:
 - Anything volamos's own library code does: only the emulated CPU's
   data accesses are checked.
 
-!!! note "Why it stops at `0x1FF`, and why it is a separate flag"
-    A real Amiga's vector table runs to `0x3FF`, but volamos keeps its
-    own structures from `0x200` up (`version.library`'s node, then
-    `dos.library`'s jump table), and a program legitimately reads those:
-    an earlier version that guarded all of `0`–`0x3FF` reported the stock
-    Workbench 3.1 `C:Version`. So only the part volamos leaves alone is
-    guarded. That still covers a NULL pointer plus any struct offset under
-    512 bytes.
+!!! note "Why it is a separate flag"
+    The guard covers the whole 68000 exception vector table, `0`–`0x3FF`:
+    volamos keeps its own structures from `0x400` up, so everything below
+    belongs to the program, as on a real Amiga. (Before that it stopped at
+    `0x1FF`, because `version.library`'s node and `dos.library`'s jump
+    table sat in the table's upper half and a program legitimately reads
+    them; an early version that guarded all of `0`–`0x3FF` reported the
+    stock Workbench 3.1 `C:Version`.)
 
     It is opt-in, like `--sanitize-uninit`, so that turning on
     `--sanitize` for heap bugs does not start reporting a new class of

@@ -107,7 +107,7 @@ const STUB_POOL_SLOTS: u32 = 64;
 /// library base. Placed in the chunk `crate::backend::TRAP_TABLE_SIZE`
 /// was grown to fit, right after `mathieeesingtrans.library`'s chunk
 /// (see that constant's doc for the full growth history).
-pub const STUB_POOL_BASE: u32 = 0x2A00;
+pub const STUB_POOL_BASE: u32 = 0x2E00;
 
 /// Byte size of the stub pool: [`STUB_POOL_SLOTS`] slots of
 /// [`STUB_SLOT_SIZE`] bytes each, rounded up to the `0x200` chunk size

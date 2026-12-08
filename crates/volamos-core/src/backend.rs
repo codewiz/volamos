@@ -51,7 +51,13 @@ pub use m68k::CpuType;
 /// from a library base pointer) so that guest `JSR`/`JMP` instructions
 /// through a library base land here and surface as [`StopReason::Trap`].
 /// Guest code and data must be loaded above [`TRAP_TABLE_END`].
-pub const TRAP_TABLE_BASE: u32 = 0x0000;
+///
+/// The region starts at `0x400`, not 0: `0x000..0x400` is the 68000
+/// exception vector table (256 vectors of 4 bytes) and belongs to the
+/// guest, which may install handlers in any of them -- `AbsExecBase` at
+/// address 4 is the one cell of it the runtime fills in, as on a real
+/// Amiga (issue #414).
+pub const TRAP_TABLE_BASE: u32 = 0x0400;
 
 /// Size in bytes of the reserved trap table region.
 ///
@@ -3065,7 +3071,7 @@ mod tests {
         words.push(disp as u16);
         words.push(0xA000); // A-line trap: stop here
 
-        let mut mem = FlatMemory::new(0x4000);
+        let mut mem = FlatMemory::new(TEST_MEM_SIZE);
         load_words(&mut mem, TRAP_TABLE_END, &words);
         let mut cpu = M68kCpu::with_config(CpuType::M68020, false);
         cpu.set_pc(TRAP_TABLE_END);
@@ -3081,7 +3087,7 @@ mod tests {
             words.push(0x5280 | (i % 5)); // addq.l #1,d0..d4
         }
         words.push(0xA000);
-        let mut mem = FlatMemory::new(0x4000);
+        let mut mem = FlatMemory::new(TEST_MEM_SIZE);
         load_words(&mut mem, TRAP_TABLE_END, &words);
         let mut cpu = M68kCpu::with_config(cpu_type, false);
         cpu.set_pc(TRAP_TABLE_END);
@@ -3095,7 +3101,7 @@ mod tests {
     fn nop_run_cycles(cpu_type: CpuType, n: usize, stall: Option<f64>) -> u64 {
         let mut words = vec![0x4E71; n];
         words.push(0xA000);
-        let mut mem = FlatMemory::new(0x4000);
+        let mut mem = FlatMemory::new(TEST_MEM_SIZE);
         load_words(&mut mem, TRAP_TABLE_END, &words);
         if let Some(fill) = stall {
             mem.enable_fetch_stall(4096, 16, 4, fill);
@@ -3179,7 +3185,7 @@ mod tests {
             0x66FC,   // bne.s loop
             0xA000,
         ]);
-        let mut mem = FlatMemory::new(0x4000);
+        let mut mem = FlatMemory::new(TEST_MEM_SIZE);
         load_words(&mut mem, TRAP_TABLE_END, &words);
         let mut cpu = M68kCpu::with_config(cpu_type, false);
         cpu.core.cacr = edit_cacr(cpu.core.cacr);
