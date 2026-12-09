@@ -426,9 +426,10 @@ struct CacheLine {
 /// the count, but volamos has none. So this uses a pseudo-random number
 /// generator.
 ///
-/// The counter selects different lines for two accesses in a row, so a copy's
-/// write doesn't replace the line that it just read. This doesn't select the
-/// same line twice in a row either.
+/// The whole cache shares that counter, so two accesses in a row select
+/// different ways, whatever their sets. A copy's write doesn't replace the
+/// line just read, if both are in the same set. This doesn't select the same
+/// way twice in a row either.
 #[derive(Default)]
 struct Replacement {
     random: u32,
@@ -2837,6 +2838,25 @@ mod tests {
             !mem.icache_last_fetch_was_cached(),
             "evicted by the access to 16"
         );
+    }
+
+    #[test]
+    fn icache_fills_the_empty_ways_of_a_set_before_it_replaces_a_line() {
+        let mut icache = IcacheModel::new(64, 16, 4); // a single set
+        let lines = [0x00, 0x10, 0x20, 0x30];
+        for line in lines {
+            assert!(!icache.access(line));
+        }
+        for line in lines {
+            assert!(icache.access(line));
+        }
+
+        assert!(!icache.access(0x40));
+        assert!(icache.access(0x40));
+        let kept = lines
+            .iter()
+            .filter(|&&line| icache.lines.contains(&Some(line)));
+        assert_eq!(kept.count(), 3);
     }
 
     #[test]
