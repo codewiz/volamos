@@ -2359,6 +2359,14 @@ fn open_library_common<C: Cpu>(
     name: &str,
     requested_version: u32,
 ) -> Result<(), DispatchError> {
+    // A library already loaded from disk, from `LIBS:` or from the
+    // `--libs-dir` override below, is opened again, as exec finds it in its
+    // library list: loading it again would give it a second copy of its
+    // code and data.
+    if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(name) {
+        return crate::execlib::reopen(ctx, name, base, requested_version);
+    }
+
     // `--libs-dir` override (see [`Runtime::enable_libs_dir_override`]):
     // checked before everything else below, including a `Real`/`Faked`
     // registry hit -- the whole point of this flag is to let a real
@@ -2396,10 +2404,7 @@ fn open_library_common<C: Cpu>(
         }
     }
 
-    if let Some((base, kind)) = ctx.registry.lookup(name) {
-        if kind == LibraryKind::Loaded {
-            return crate::execlib::reopen(ctx, name, base, requested_version);
-        }
+    if let Some((base, _)) = ctx.registry.lookup(name) {
         // Real Kickstart checks `lib_Version` with a 68000 `CMP.W`, so
         // only the low word of `requested_version` matters -- same
         // reasoning as `execlib::after_init`/`reopen`'s matching check

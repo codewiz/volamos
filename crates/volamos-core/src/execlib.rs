@@ -2925,6 +2925,38 @@ mod loaded_library_e2e {
         );
     }
 
+    /// `--libs-dir` override: opening the library again opens the one
+    /// already loaded, as exec does, instead of loading a second copy of its
+    /// code and data. Its Open vector counts both opens in `lib_OpenCnt`.
+    #[test]
+    fn libs_dir_override_opens_a_loaded_library_again() {
+        let mut words = Vec::new();
+        movea_imm(&mut words, 1, 0);
+        words.push(movea_an(2, 1)); // A2 = the name, kept across the call
+        movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+        words.push(moveq(0, 0));
+        jsr(&mut words, 6, -552); // OpenLibrary -> D0 = base
+        words.push(movea_an(1, 2));
+        words.push(moveq(0, 0));
+        jsr(&mut words, 6, -552); // OpenLibrary again -> D0 = base
+        words.push(RTS);
+
+        let (result, rt) = run_against_override_library(
+            "override-reopen",
+            "test.library",
+            TESTLIB,
+            b"test.library\0",
+            words,
+        );
+        let base = result.expect("run should succeed") as u32;
+        assert_ne!(base, 0, "both opens should succeed");
+        assert_eq!(
+            rt.memory().read_u16(base + 32), // LIB_OPENCNT_OFFSET
+            2,
+            "the second open should open the same library, not load a second one"
+        );
+    }
+
     /// `--libs-dir` override: a miss (the override volume doesn't have
     /// this name) falls straight through to this runtime's normal
     /// resolution, unchanged -- here, no `LIBS:` at all and not a
