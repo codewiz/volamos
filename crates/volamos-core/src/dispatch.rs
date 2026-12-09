@@ -2332,13 +2332,18 @@ fn tagged_open_library_handler<C: Cpu>(
 /// Shared `OpenLibrary`/`OldOpenLibrary` implementation
 /// (`library-device-loading-plan.md` §2.3's lookup order):
 ///
-/// 1. [`HandlerContext::registry`] hit: `Real`/`Faked` return the cached
-///    base unchanged; [`LibraryKind::Loaded`] re-runs the real open
-///    protocol via [`crate::execlib::reopen`] (a real library maintains
-///    its own `lib_OpenCnt`, so a repeat open must genuinely call its
-///    `Open` vector again, not just hand back the cached base -- see
+/// 1. [`HandlerContext::registry`] hit on a [`LibraryKind::Loaded`]
+///    library, from `LIBS:` or from the `--libs-dir` override: re-runs the
+///    real open protocol via [`crate::execlib::reopen`] (a real library
+///    maintains its own `lib_OpenCnt`, so a repeat open must genuinely call
+///    its `Open` vector again, not just hand back the cached base -- see
 ///    `library-device-loading-plan.md` §2.4).
-/// 2. No hit: resolve `name` on the `Vfs` (full path as-is if it contains
+/// 2. With [`Runtime::enable_libs_dir_override`], `name` in the
+///    [`LIBS_DIR_OVERRIDE_VOLUME`] volume: a real load via
+///    [`crate::execlib::begin_open`], ahead of a `Real`/`Faked` hit; a
+///    structural load failure is a hard error.
+/// 3. Registry hit on a `Real`/`Faked` library: the cached base, unchanged.
+/// 4. No hit: resolve `name` on the `Vfs` (full path as-is if it contains
 ///    `:`, else `LIBS:name` -- see the NDK `OpenLibrary` autodoc's own
 ///    "A full path name for the library name is legitimate" note, found
 ///    needed by the real SAS/C `sc` driver's `"sc:libs/sc1.library"`).
@@ -2351,7 +2356,7 @@ fn tagged_open_library_handler<C: Cpu>(
 ///    this prints one loud, named `stderr` line and falls back to the
 ///    fake-stub path below, so every previously-working case (a corpus
 ///    binary that doesn't yet get a real load) keeps working.
-/// 3. Not resolved on the `Vfs` (or no `Vfs` at all): [`STANDARD_WORKBENCH_
+/// 5. Not resolved on the `Vfs` (or no `Vfs` at all): [`STANDARD_WORKBENCH_
 ///    LIBRARIES`] names still fake-succeed unconditionally (see
 ///    [`open_library_handler`]'s doc); everything else fails (`D0` = `0`).
 fn open_library_common<C: Cpu>(
@@ -2362,14 +2367,16 @@ fn open_library_common<C: Cpu>(
     // A library already loaded from disk, from `LIBS:` or from the
     // `--libs-dir` override below, is opened again, as exec finds it in its
     // library list: loading it again would give it a second copy of its
-    // code and data.
-    if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(name) {
+    // code and data. Nothing below changes the registry before it returns,
+    // so `known` stays valid for the `Real`/`Faked` check after the override.
+    let known = ctx.registry.lookup(name);
+    if let Some((base, LibraryKind::Loaded)) = known {
         return crate::execlib::reopen(ctx, name, base, requested_version);
     }
 
     // `--libs-dir` override (see [`Runtime::enable_libs_dir_override`]):
     // checked before everything else below, including a `Real`/`Faked`
-    // registry hit -- the whole point of this flag is to let a real
+    // registry hit (but after a `Loaded` one, above) -- the whole point of this flag is to let a real
     // disk-loaded library stand in for this runtime's own native
     // implementation of the *same* name. A miss here (the override
     // directory doesn't have this library) falls straight through to
@@ -2404,7 +2411,7 @@ fn open_library_common<C: Cpu>(
         }
     }
 
-    if let Some((base, _)) = ctx.registry.lookup(name) {
+    if let Some((base, _)) = known {
         // Real Kickstart checks `lib_Version` with a 68000 `CMP.W`, so
         // only the low word of `requested_version` matters -- same
         // reasoning as `execlib::after_init`/`reopen`'s matching check
@@ -3946,10 +3953,11 @@ impl<C: Cpu + 'static> Runtime<C> {
     }
 
     /// Enables the `--libs-dir` override: `OpenLibrary` checks the
-    /// [`LIBS_DIR_OVERRIDE_VOLUME`] volume first, before this runtime's
-    /// own native/fake library resolution, for every subsequent
-    /// `OpenLibrary` call -- see [`open_library_common`]'s doc for the
-    /// full tier ordering. Must be called *after* [`Self::set_vfs`]
+    /// [`LIBS_DIR_OVERRIDE_VOLUME`] volume before this runtime's own
+    /// native/fake library resolution, for every subsequent `OpenLibrary`
+    /// call, but after the libraries already loaded from disk, which it
+    /// opens again -- see [`open_library_common`]'s doc for the full tier
+    /// ordering. Must be called *after* [`Self::set_vfs`]
     /// with a [`Vfs`] that already has [`LIBS_DIR_OVERRIDE_VOLUME`]
     /// mounted onto the override's host directory (a CLI's own job --
     /// `crates/volamos/src/main.rs`'s `vfs_config_from_opts` adds it
