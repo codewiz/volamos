@@ -410,14 +410,41 @@ enum WritePolicy {
     CopyBack,
 }
 
-/// One modeled cache line: which line it holds, whether a store has
-/// dirtied it since, and when it was last used (for LRU within its
-/// set).
+/// One modeled cache line: which line it holds, and whether a store has
+/// dirtied it since.
 #[derive(Clone, Copy)]
 struct CacheLine {
     tag: Option<u32>,
     dirty: bool,
-    used: u64,
+}
+
+/// Selects which line of a set to replace.
+///
+/// The 68040's "pseudo-random" algorithm counts the cache accesses, modulo 4
+/// (MC68040UM, 4.1). In a loop, that counter can select the same line every
+/// time. On real hardware, interrupts access the cache too, which changes
+/// the count, but volamos has none. So this uses a pseudo-random number
+/// generator.
+///
+/// The whole cache shares that counter, so two accesses in a row select
+/// different ways, whatever their sets. A copy's write doesn't replace the
+/// line just read, if both are in the same set. This doesn't select the same
+/// way twice in a row either.
+#[derive(Default)]
+struct Replacement {
+    random: u32,
+    last: usize,
+}
+
+impl Replacement {
+    fn select(&mut self, ways: usize) -> usize {
+        self.random = self.random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        if ways > 1 {
+            let skip = (self.random >> 16) as usize % (ways - 1);
+            self.last = (self.last + 1 + skip) % ways;
+        }
+        self.last
+    }
 }
 
 struct MemTimingModel {
@@ -429,13 +456,7 @@ struct MemTimingModel {
     sets: usize,
     /// Associativity -- lines per set.
     ways: usize,
-    /// Monotonic counter stamped into [`CacheLine::used`] on every
-    /// access, so the least-recently-used line in a set is the one with
-    /// the smallest stamp. Real 68040 replacement is pseudo-random and
-    /// the 68060's is not quite LRU either; LRU is deterministic, which
-    /// is what an A/B comparison needs, and reads slightly optimistic
-    /// rather than slightly noisy.
-    clock: u64,
+    replacement: Replacement,
     /// How stores behave -- see [`WritePolicy`].
     write_policy: WritePolicy,
     /// Clocks charged for one read line fill.
@@ -497,13 +518,12 @@ impl MemTimingModel {
         let empty = CacheLine {
             tag: None,
             dirty: false,
-            used: 0,
         };
         Self {
             lines: vec![empty; sets * ways],
             sets,
             ways,
-            clock: 0,
+            replacement: Replacement::default(),
             write_policy,
             read_line_clocks,
             write_clocks,
@@ -526,33 +546,21 @@ impl MemTimingModel {
     }
 
     /// Looks `line` up in its set. `Some(index)` into [`Self::lines`]
-    /// on a hit, with the line's LRU stamp refreshed.
-    fn find(&mut self, line: u32) -> Option<usize> {
+    /// on a hit.
+    fn find(&self, line: u32) -> Option<usize> {
         let base = self.set_of(line) * self.ways;
-        for index in base..base + self.ways {
-            if self.lines[index].tag == Some(line) {
-                self.clock += 1;
-                self.lines[index].used = self.clock;
-                return Some(index);
-            }
-        }
-        None
+        (base..base + self.ways).find(|&index| self.lines[index].tag == Some(line))
     }
 
     /// Brings `line` into its set, charging the read line fill, and
     /// charging a write for the victim's dirty data if it had any (a
     /// single 16-byte burst, as the hardware does). Returns the index
-    /// it was placed at. Prefers an empty way, else the
-    /// least-recently-used one.
+    /// it was placed at. Prefers an empty way.
     fn fill(&mut self, line: u32) -> usize {
         let base = self.set_of(line) * self.ways;
         let victim = (base..base + self.ways)
-            .min_by_key(|&index| {
-                // An empty way always wins: `None` sorts before any
-                // occupied line regardless of its stamp.
-                (self.lines[index].tag.is_some(), self.lines[index].used)
-            })
-            .expect("ways >= 1, so the set is never empty");
+            .find(|&index| self.lines[index].tag.is_none())
+            .unwrap_or_else(|| base + self.replacement.select(self.ways));
 
         if self.lines[victim].dirty {
             // Copyback only: a write-through cache never holds dirty
@@ -562,11 +570,9 @@ impl MemTimingModel {
         }
         self.fills += 1;
         self.owed += self.read_line_clocks;
-        self.clock += 1;
         self.lines[victim] = CacheLine {
             tag: Some(line),
             dirty: false,
-            used: self.clock,
         };
         victim
     }
@@ -618,17 +624,7 @@ impl MemTimingModel {
     fn note_write(&mut self, addr: u32, len: u32) {
         self.writes += 1;
         match self.write_policy {
-            WritePolicy::WriteThrough => {
-                self.owed += self.write_clocks;
-                // Keeps residency (and LRU) accurate without
-                // allocating: a write-through store that hits leaves
-                // the line valid and clean.
-                let mut lines = Vec::new();
-                Self::for_each_line(addr, len, |line| lines.push(line));
-                for line in lines {
-                    self.find(line);
-                }
-            }
+            WritePolicy::WriteThrough => self.owed += self.write_clocks,
             WritePolicy::CopyBack => {
                 if self.lines.is_empty() {
                     // Nothing to hold the store: it goes to the bus,
@@ -670,7 +666,6 @@ impl MemTimingModel {
             self.lines[index] = CacheLine {
                 tag: None,
                 dirty: false,
-                used: 0,
             };
         }
     }
@@ -705,12 +700,10 @@ impl MemTimingModel {
 /// so only [`FlatMemory::invalidate_icache`] ever clears it.
 struct IcacheModel {
     lines: Vec<Option<u32>>,
-    /// LRU stamps, parallel to `lines`; only consulted when `ways > 1`.
-    used: Vec<u64>,
     line_size: u32,
     ways: usize,
     sets: usize,
-    clock: u64,
+    replacement: Replacement,
 }
 
 impl IcacheModel {
@@ -722,18 +715,17 @@ impl IcacheModel {
     /// `size_bytes` is the CLI's `--cache` sizing by `--cpu` (256 on
     /// 68020/68030, 4096 on 68040/68060); rounded down to a whole
     /// number of `line_size`-byte lines, at least one, arranged as
-    /// `ways`-way sets with LRU replacement (`ways == 1` is the
-    /// direct-mapped default every existing `--cache` run uses).
+    /// `ways`-way sets (`ways == 1` is the direct-mapped default every
+    /// existing `--cache` run uses).
     fn new(size_bytes: u32, line_size: u32, ways: usize) -> Self {
         let total = ((size_bytes / line_size) as usize).max(1);
         let ways = ways.clamp(1, total);
         Self {
             lines: vec![None; total],
-            used: vec![0; total],
             line_size,
             ways,
             sets: (total / ways).max(1),
-            clock: 0,
+            replacement: Replacement::default(),
         }
     }
 
@@ -748,19 +740,14 @@ impl IcacheModel {
     fn access(&mut self, addr: u32) -> bool {
         let base = self.line_base(addr);
         let first = (base / self.line_size) as usize % self.sets * self.ways;
-        self.clock += 1;
-        for i in first..first + self.ways {
-            if self.lines[i] == Some(base) {
-                self.used[i] = self.clock;
-                return true;
-            }
+        let set = &mut self.lines[first..first + self.ways];
+        if set.contains(&Some(base)) {
+            return true;
         }
-        // Prefer an empty way, else the least recently used.
-        let victim = (first..first + self.ways)
-            .min_by_key(|&i| (self.lines[i].is_some(), self.used[i]))
-            .expect("ways >= 1");
-        self.lines[victim] = Some(base);
-        self.used[victim] = self.clock;
+        // Prefer an empty way.
+        let victim = (set.iter().position(Option::is_none))
+            .unwrap_or_else(|| self.replacement.select(self.ways));
+        set[victim] = Some(base);
         false
     }
 
@@ -1480,7 +1467,7 @@ impl FlatMemory {
     }
 
     /// Installs an instruction cache of `size_bytes`, `line_bytes` per
-    /// line and `ways`-way set-associative (LRU), and bills each line
+    /// line and `ways`-way set-associative, and bills each line
     /// fill `fill_clocks` through
     /// [`m68k::AddressBus::instruction_fetch_stall_cycles`] -- the hook
     /// the `m68k` crate added so a host can charge 68040 fetch stalls
@@ -2588,35 +2575,31 @@ mod tests {
     }
 
     #[test]
-    fn lru_evicts_the_least_recently_used_way() {
-        // Five lines competing for one 4-way set: the fifth evicts the
-        // oldest, and re-reading the three still resident must hit.
+    fn any_line_of_a_set_can_be_replaced_but_not_twice_in_a_row() {
         const STRIDE: u32 = 4096;
         let mut mem = FlatMemory::new(0x2_0000);
         mem_040(&mut mem);
         for i in 0..4 {
             mem.count_read(i * STRIDE, 4); // fills ways 0..4
         }
-        mem.count_read(STRIDE, 4); // touch line 1, making line 0 the LRU
-        mem.count_read(4 * STRIDE, 4); // fills, evicting line 0
-        let before = mem.mem_timing_counts().expect("installed");
 
-        mem.count_read(STRIDE, 4);
-        mem.count_read(2 * STRIDE, 4);
-        mem.count_read(3 * STRIDE, 4);
-        let after = mem.mem_timing_counts().expect("installed");
-        assert_eq!(
-            after.fills, before.fills,
-            "lines 1..4 must still be resident; LRU evicted line 0"
-        );
-
-        mem.count_read(0, 4);
-        let final_counts = mem.mem_timing_counts().expect("installed");
-        assert_eq!(
-            final_counts.fills,
-            before.fills + 1,
-            "line 0 was the evicted one, so it refills"
-        );
+        let set = |mem: &FlatMemory| {
+            let timing = mem.mem_timing.as_ref().expect("installed");
+            std::array::from_fn(|way| timing.lines[way].tag)
+        };
+        let mut replaced = [false; 4];
+        let mut last = None;
+        for i in 4..24 {
+            let before: [_; 4] = set(&mem);
+            mem.count_read(i * STRIDE, 4);
+            let after = set(&mem);
+            let changed: Vec<_> = (0..4).filter(|&way| after[way] != before[way]).collect();
+            assert_eq!(changed.len(), 1);
+            assert_ne!(last, Some(changed[0]));
+            last = Some(changed[0]);
+            replaced[changed[0]] = true;
+        }
+        assert_eq!(replaced, [true; 4]);
     }
 
     #[test]
@@ -2659,9 +2642,9 @@ mod tests {
             "a store miss allocates by reading the line in, as the 040 does"
         );
 
-        // Fill the other three ways, then a fifth line to force the
-        // dirty one out.
-        for i in 1..5 {
+        // Fill the other three ways, then replace lines until the dirty
+        // one is out.
+        for i in 1..24 {
             mem.count_read(i * STRIDE, 4);
         }
         let counts = mem.mem_timing_counts().expect("installed");
@@ -2855,6 +2838,25 @@ mod tests {
             !mem.icache_last_fetch_was_cached(),
             "evicted by the access to 16"
         );
+    }
+
+    #[test]
+    fn icache_fills_the_empty_ways_of_a_set_before_it_replaces_a_line() {
+        let mut icache = IcacheModel::new(64, 16, 4); // a single set
+        let lines = [0x00, 0x10, 0x20, 0x30];
+        for line in lines {
+            assert!(!icache.access(line));
+        }
+        for line in lines {
+            assert!(icache.access(line));
+        }
+
+        assert!(!icache.access(0x40));
+        assert!(icache.access(0x40));
+        let kept = lines
+            .iter()
+            .filter(|&&line| icache.lines.contains(&Some(line)));
+        assert_eq!(kept.count(), 3);
     }
 
     #[test]
