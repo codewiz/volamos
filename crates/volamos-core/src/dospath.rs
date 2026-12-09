@@ -96,14 +96,26 @@ fn file_part_offset(path: &[u8]) -> usize {
 
 /// Core of `PathPart`: the byte offset of the end of the next-to-last
 /// component -- i.e. where a `NUL` would need to go to leave just the
-/// directory containing the last component. Identical to
-/// [`file_part_offset`] except it doesn't include the separator itself,
-/// and a single-component path returns `path.len()` (points at the
-/// input's own end, since there's no "directory containing it" to cut
-/// at).
+/// directory containing the last component. Per the NDK 3.2 autodoc, "the
+/// only real difference between this and `FilePart()` is the handling of
+/// '/'": a `/` before the last component is left out of the directory
+/// (`"xxx:yyy/zzz/qqq"` gives the last `/`), but a `:` is kept
+/// (`"xxx:yyy"` gives the first `y`, so the directory is `"xxx:"`), and
+/// "if there is only one component, it returns a pointer to the beginning
+/// of the string". Slashes that start the path are kept too, as each
+/// names a parent directory (several of them as AROS's `PathPart` has
+/// it; one was checked). Checked against Kickstart 3.1 (40.68, A1200,
+/// under Copperline) with `W:test.db`, `W:`, `RAM:x`, `test.db`,
+/// `dir/test.db`, `/test.db` and `W:dir/test.db`.
 fn path_part_offset(path: &[u8]) -> usize {
     let off = file_part_offset(path);
-    if off == 0 { path.len() } else { off - 1 }
+    // Slashes that start the path are parent steps, not separators.
+    let separator = path[..off].iter().any(|&b| b != b'/');
+    if separator && path[off - 1] == b'/' {
+        off - 1
+    } else {
+        off
+    }
 }
 
 /// `AddPart` (`D1` = `dirname` buffer, `D2` = `filename`, `D3` =
@@ -326,7 +338,30 @@ mod tests {
     #[test]
     fn path_part_offset_points_just_before_the_last_components_separator() {
         assert_eq!(path_part_offset(b"SYS:work/foo.txt"), 8); // just after "work"
-        assert_eq!(path_part_offset(b"foo.txt"), 7); // single component -> end of string
+        assert_eq!(path_part_offset(b"W:dir/test.db"), 5);
+        assert_eq!(path_part_offset(b"dir/test.db"), 3);
+    }
+
+    /// The offsets real Kickstart 3.1 gives: the directory of a file in a
+    /// volume's root is `"W:"`, not `"W"`.
+    #[test]
+    fn path_part_offset_keeps_the_colon_of_a_device_name() {
+        assert_eq!(path_part_offset(b"W:test.db"), 2);
+        assert_eq!(path_part_offset(b"W:"), 2);
+        assert_eq!(path_part_offset(b"RAM:x"), 4);
+    }
+
+    #[test]
+    fn path_part_offset_of_a_single_component_is_the_start_of_the_string() {
+        assert_eq!(path_part_offset(b"test.db"), 0);
+        assert_eq!(path_part_offset(b""), 0);
+    }
+
+    #[test]
+    fn path_part_offset_keeps_a_leading_slash() {
+        assert_eq!(path_part_offset(b"/test.db"), 1);
+        assert_eq!(path_part_offset(b"//test.db"), 2);
+        assert_eq!(path_part_offset(b"/dir/test.db"), 4);
     }
 
     // --- split_name: unit-level ---

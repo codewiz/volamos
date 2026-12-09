@@ -207,6 +207,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   than an omission — a caller needing the general case is documented
   to `SetIoErr(code)` first.
 - Path strings: `SplitName` (alongside `AddPart`/`FilePart`/`PathPart`).
+  `PathPart` keeps a device name's colon, as Kickstart 3.1 does: the
+  directory of `W:test.db` is `W:`, and a name with no directory gives
+  an empty one.
 - Formatted output: `VPrintf`/`VFPrintf` (C `printf` directives) and
   `VFWritef`/`FWritef` (the BCPL set: `%S %Tw %C %Ow %Xw %Iw %Uw %N %$`,
   with `w` one base-36 digit). Any other `%c` prints `c` and takes no
