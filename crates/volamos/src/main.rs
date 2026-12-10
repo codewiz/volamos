@@ -2283,6 +2283,23 @@ fn attn_flags_for(cpu_type: CpuType, fpu: bool) -> u16 {
     flags
 }
 
+/// `ExecBase.AttnFlags` at the start of a run: [`attn_flags_for`]'s, but
+/// with `--cpu-library` (`cpu_library`) on a 68040 or 68060 FPU without
+/// `AFF_68881 | AFF_68882`, as Kickstart leaves them before SetPatch: the
+/// library sets them once its handlers are in, and AROS's 680x0.library
+/// installs none if they are set already.
+fn start_attn_flags(cpu_type: CpuType, fpu: bool, cpu_library: bool) -> u16 {
+    const AFF_68881: u16 = 1 << 4;
+    const AFF_68882: u16 = 1 << 5;
+    const AFF_FPU40: u16 = 1 << 6;
+    let flags = attn_flags_for(cpu_type, fpu);
+    if cpu_library && flags & AFF_FPU40 != 0 {
+        flags & !(AFF_68881 | AFF_68882)
+    } else {
+        flags
+    }
+}
+
 /// Splits `NAME:rest` on the *first* `:` -- a volume/assign name can't
 /// itself contain `:` (it's the Amiga path syntax's own separator), so
 /// this is unambiguous even though the `rest` (a host directory, or an
@@ -4102,7 +4119,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             args: Vec::new(),
             raw_command_line: Some(guest_command_line(opts)),
             stack_size: opts.stack_size,
-            attn_flags: attn_flags_for(opts.cpu_type, opts.fpu),
+            attn_flags: start_attn_flags(opts.cpu_type, opts.fpu, opts.cpu_library.is_some()),
             program_name,
             memory_layout: Some(opts.layout.clone()),
         };
@@ -4154,7 +4171,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             args: Vec::new(),
             raw_command_line: Some(guest_command_line(opts)),
             stack_size: opts.stack_size,
-            attn_flags: attn_flags_for(opts.cpu_type, opts.fpu),
+            attn_flags: start_attn_flags(opts.cpu_type, opts.fpu, opts.cpu_library.is_some()),
             program_name,
             memory_layout: Some(opts.layout.clone()),
         };
@@ -6988,6 +7005,30 @@ mod tests {
         assert_eq!(
             attn_flags_for(CpuType::M68060, false),
             0x1 | 0x2 | 0x4 | 0x8 | 0x80
+        );
+    }
+
+    #[test]
+    fn cpu_library_leaves_the_68881_68882_pair_to_the_library() {
+        // Before SetPatch a 68040 or 68060 FPU is AFF_FPU40 alone: the
+        // CPU library sets the pair once its handlers are in.
+        assert_eq!(
+            start_attn_flags(CpuType::M68060, true, true),
+            0x1 | 0x2 | 0x4 | 0x8 | (1 << 6) | 0x80
+        );
+        assert_eq!(
+            start_attn_flags(CpuType::M68040, true, true),
+            0x1 | 0x2 | 0x4 | 0x8 | (1 << 6)
+        );
+        // Without the flag, the state after SetPatch.
+        assert_eq!(
+            start_attn_flags(CpuType::M68060, true, false),
+            attn_flags_for(CpuType::M68060, true)
+        );
+        // A 68881/68882 coprocessor needs no library: its bits stay.
+        assert_eq!(
+            start_attn_flags(CpuType::M68030, true, true),
+            attn_flags_for(CpuType::M68030, true)
         );
     }
 

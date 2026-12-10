@@ -782,6 +782,11 @@ What it does, and needs:
   init runs as it would on a booted machine: it patches `exec`, creates
   `fpsp.resource` and installs its handlers in the exception vector
   table.
+- `AttnFlags` start as Kickstart sets them before `SetPatch`: a 68040 or
+  68060 FPU is `AFF_FPU40` alone, and the library sets `AFF_68881` and
+  `AFF_68882` once its handlers are in. AROS's `680x0.library` installs
+  none when they are set already. Without `--cpu-library` the three are
+  set from the start, as after `SetPatch`.
 - The libraries from MMULib need `mmu.library` too, found the ordinary
   way through `LIBS:` (`-V LIBS:DIR`, `-a LIBS:...`, or
   [`--libs-dir`](Supported-Libraries.md)). A machine without an MMU is
