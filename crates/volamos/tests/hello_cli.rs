@@ -646,3 +646,22 @@ fn old_fpsp_emulate_spelling_works_with_a_note_and_fpsp_has_none() {
         String::from_utf8_lossy(&program.stderr)
     );
 }
+
+/// `fixtures/relreloc32`, linked by vlink, has a `HUNK_RELRELOC32` in the
+/// 16-bit layout a load file uses. It exits 0 when the loader read it and
+/// made the longword the distance to its target in another hunk, as
+/// AmigaOS 3.2.3's `LoadSeg` does.
+#[test]
+fn a_vlink_relreloc32_loads_as_on_amigaos() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/relreloc32");
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .arg(path)
+        .output()
+        .expect("failed to run volamos");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

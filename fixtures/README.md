@@ -1676,3 +1676,21 @@ unit), 5 with no argument, or a failed `OpenDevice`'s error.
 vasmm68k_mot -Fhunkexe -nosym -o fixtures/removabletest fixtures/removabletest.s
 vasmm68k_mot -Fhunkexe -nosym -o fixtures/tdeject fixtures/tdeject.s
 ```
+
+## `relreloc32`
+
+Source: `relreloc32.s`, linked with vlink. A data hunk holds a PC-relative
+longword pointing into another data hunk, which vlink writes as
+`HUNK_RELRELOC32` in the 16-bit layout of `HUNK_RELOC32SHORT`, the layout
+AmigaOS's `LoadSeg` reads in a load file. The program exits 0 when the
+loader made the longword the distance to its target, 10 when it subtracted
+the hunk's address instead of the longword's, and 20 otherwise. The
+committed binary exits 0 on AmigaOS 3.2.3 (Kickstart 47.115).
+`crates/volamos/tests/hello_cli.rs` runs it.
+
+### Regenerating
+
+```sh
+vasmm68k_mot -quiet -Fhunk -o relreloc32.o fixtures/relreloc32.s
+vlink -bamigahunk -s -o fixtures/relreloc32 relreloc32.o
+```

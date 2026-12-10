@@ -28,14 +28,16 @@
 //! `count == 0`-terminated list, since 16-bit entries can leave the
 //! read position mid-longword).
 //!
-//! `HUNK_RELRELOC32` (hit loading a real-world `rustc`-for-m68k-Amiga
-//! `-fPIC`-style binary that volamos initially rejected outright as an
-//! unrecognized block type): on-disk shape identical to `HUNK_RELOC32`
-//! (same `uint32` count/hunk-number/offsets list), but the arithmetic is
-//! **PC-relative, not absolute**: `mem[loc] += target_hunk_addr -
-//! (this_hunk_addr + loc)`, i.e. the patched longword becomes the
-//! *displacement* from the patch site to the target, not the target's
-//! absolute address. See [`RelocKind::PcRelative`].
+//! `HUNK_RELRELOC32`: in a load file, the on-disk shape of
+//! `HUNK_RELOC32SHORT` (`uint16` count/hunk-number/offsets list, realigned
+//! after), as AmigaOS's `LoadSeg` reads it and vlink writes it ("requires
+//! 16-bit offsets in executables due to a bug in AmigaDOS"); object files
+//! use `HUNK_RELOC32`'s `uint32` list. The arithmetic is **PC-relative, not
+//! absolute**: `mem[loc] += target_hunk_addr - (this_hunk_addr + loc)`,
+//! i.e. the patched longword becomes the *displacement* from the patch site
+//! to the target, not the target's absolute address. See
+//! [`RelocKind::PcRelative`]. Both checked on AmigaOS 3.2.3 (Kickstart
+//! 47.115) with `fixtures/relreloc32`.
 //!
 //! `HUNK_NAME` (0x3E8), `HUNK_SYMBOL` (0x3F0) and `HUNK_DEBUG` (0x3F1)
 //! blocks are recognized wherever a hunk boundary allows one to appear --
@@ -1385,24 +1387,6 @@ fn parse_node(r: &mut Reader<'_>) -> Result<(HeaderInfo, Vec<Hunk>), LoadError> 
                         });
                     }
                 },
-                // Same uint32 count/hunk-number/offsets list as
-                // HUNK_RELOC32, but PC-relative arithmetic -- see the
-                // module docs' `HUNK_RELRELOC32` section.
-                HUNK_RELRELOC32 => loop {
-                    let count = r.read_u32()?;
-                    if count == 0 {
-                        break;
-                    }
-                    let target_hunk = r.read_u32()? as usize;
-                    for _ in 0..count {
-                        let offset = r.read_u32()?;
-                        relocs.push(Reloc32 {
-                            offset,
-                            target_hunk,
-                            kind: RelocKind::PcRelative,
-                        });
-                    }
-                },
                 // HUNK_RELOC32SHORT and HUNK_DREL32 are two different
                 // linker-assigned IDs for the identical on-disk format and
                 // fixup arithmetic (confirmed against
@@ -1415,7 +1399,16 @@ fn parse_node(r: &mut Reader<'_>) -> Result<(HeaderInfo, Vec<Hunk>), LoadError> 
                 // for this identical optimization (found while auditing
                 // this file's hunk-type coverage against the spec, not
                 // from a specific corpus binary yet).
-                HUNK_DREL32 | HUNK_RELOC32SHORT => {
+                //
+                // HUNK_RELRELOC32 has the same uint16 list in a load file,
+                // with PC-relative arithmetic: see the module docs'
+                // `HUNK_RELRELOC32` section.
+                HUNK_DREL32 | HUNK_RELOC32SHORT | HUNK_RELRELOC32 => {
+                    let kind = if block_type == HUNK_RELRELOC32 {
+                        RelocKind::PcRelative
+                    } else {
+                        RelocKind::Absolute
+                    };
                     loop {
                         let count = r.read_u16()?;
                         if count == 0 {
@@ -1427,7 +1420,7 @@ fn parse_node(r: &mut Reader<'_>) -> Result<(HeaderInfo, Vec<Hunk>), LoadError> 
                             relocs.push(Reloc32 {
                                 offset,
                                 target_hunk,
-                                kind: RelocKind::Absolute,
+                                kind,
                             });
                         }
                     }
@@ -2068,8 +2061,7 @@ mod tests {
     /// address -- unlike every other reloc type in this file, all of
     /// which are absolute despite some having "relative"-sounding names
     /// (see `inter_hunk_drel32_applies_like_reloc32_despite_the_name`).
-    /// Hit loading a real-world `rustc`-for-m68k-Amiga `-fPIC`-style
-    /// binary.
+    /// In a load file its list is 16-bit, as `HUNK_RELOC32SHORT`'s.
     #[test]
     fn inter_hunk_relreloc32_patches_pc_relative_displacement() {
         let mut buf = Vec::new();
@@ -2078,19 +2070,18 @@ mod tests {
         push_u32(&mut buf, 2);
         push_u32(&mut buf, 0);
         push_u32(&mut buf, 1);
-        push_u32(&mut buf, 1); // hunk 0 size: 1 longword
+        push_u32(&mut buf, 2); // hunk 0 size: 2 longwords
         push_u32(&mut buf, 1); // hunk 1 size: 1 longword
 
-        // Hunk 0: HUNK_CODE containing one longword (addend 0),
+        // Hunk 0: HUNK_CODE, two longwords, the second (addend 0) a
         // RELRELOC32 against hunk 1, then HUNK_END.
         push_u32(&mut buf, HUNK_CODE);
-        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 2);
+        push_u32(&mut buf, 0x4E71_4E71);
         push_u32(&mut buf, 0); // addend placeholder
         push_u32(&mut buf, HUNK_RELRELOC32);
-        push_u32(&mut buf, 1); // one offset
-        push_u32(&mut buf, 1); // target hunk 1
-        push_u32(&mut buf, 0); // offset 0 within hunk 0
-        push_u32(&mut buf, 0); // terminate reloc groups
+        push_u32(&mut buf, 0x0001_0001); // one offset, target hunk 1
+        push_u32(&mut buf, 0x0004_0000); // offset 4, end of groups
         push_u32(&mut buf, HUNK_END);
 
         // Hunk 1: HUNK_DATA, one longword, no relocs.
@@ -2105,15 +2096,16 @@ mod tests {
         let mut mem = FlatMemory::new(0x1000);
         let result = load(&file, &mut mem, 0x100).unwrap();
 
-        // Hunk 0 at 0x100, hunk 1 at 0x104: displacement from the patch
-        // site (0x100) to hunk 1's base (0x104) is 4, not 0x104.
-        assert_eq!(result.hunk_addrs, vec![0x100, 0x104]);
+        // Hunk 0 at 0x100, hunk 1 at 0x108: displacement from the patch
+        // site (0x104) to hunk 1's base (0x108) is 4, not 0x108, nor 8
+        // from hunk 0's base.
+        assert_eq!(result.hunk_addrs, vec![0x100, 0x108]);
         assert_eq!(
-            mem.read_u32(0x100),
+            mem.read_u32(0x104),
             4,
             "PC-relative displacement, not absolute address"
         );
-        assert_eq!(mem.read_u32(0x104), 0xDEAD_BEEF);
+        assert_eq!(mem.read_u32(0x108), 0xDEAD_BEEF);
     }
 
     #[test]
