@@ -2188,8 +2188,9 @@ fn icache_size_for_cpu(cpu_type: CpuType) -> Option<u32> {
 /// `AFF_68030`/`AFF_68040` together, not just its own bit), so this
 /// builds the flags cumulatively. `SCC68070` (a system-on-chip, not a
 /// real desktop Amiga CPU) reports `0` -- no documented `AFF_*` bit
-/// exists for it.
-fn attn_flags_for(cpu_type: CpuType, fpu: bool) -> u16 {
+/// exists for it. `cpu_library` is `--cpu-library`, which changes what a
+/// 68040 or 68060 FPU reports: see the arm for those below.
+fn attn_flags_for(cpu_type: CpuType, fpu: bool, cpu_library: bool) -> u16 {
     const AFF_68010: u16 = 1 << 0;
     const AFF_68020: u16 = 1 << 1;
     const AFF_68030: u16 = 1 << 2;
@@ -2270,6 +2271,14 @@ fn attn_flags_for(cpu_type: CpuType, fpu: bool) -> u16 {
             // transcendentals those libraries would trap-and-emulate
             // being available via `--fpsp` rather than a trap
             // being the only outcome.
+            //
+            // With `--cpu-library` the run starts before SetPatch
+            // instead: `AFF_FPU40` alone, as Kickstart leaves it, and the
+            // library sets the other two once its handlers are in. AROS's
+            // 680x0.library installs none if they are set already.
+            CpuType::M68040 | CpuType::M68060 if cpu_library => {
+                flags |= AFF_FPU40;
+            }
             CpuType::M68040 | CpuType::M68060 => {
                 flags |= AFF_FPU40 | AFF_68881 | AFF_68882;
             }
@@ -2281,23 +2290,6 @@ fn attn_flags_for(cpu_type: CpuType, fpu: bool) -> u16 {
     }
 
     flags
-}
-
-/// `ExecBase.AttnFlags` at the start of a run: [`attn_flags_for`]'s, but
-/// with `--cpu-library` (`cpu_library`) on a 68040 or 68060 FPU without
-/// `AFF_68881 | AFF_68882`, as Kickstart leaves them before SetPatch: the
-/// library sets them once its handlers are in, and AROS's 680x0.library
-/// installs none if they are set already.
-fn start_attn_flags(cpu_type: CpuType, fpu: bool, cpu_library: bool) -> u16 {
-    const AFF_68881: u16 = 1 << 4;
-    const AFF_68882: u16 = 1 << 5;
-    const AFF_FPU40: u16 = 1 << 6;
-    let flags = attn_flags_for(cpu_type, fpu);
-    if cpu_library && flags & AFF_FPU40 != 0 {
-        flags & !(AFF_68881 | AFF_68882)
-    } else {
-        flags
-    }
 }
 
 /// Splits `NAME:rest` on the *first* `:` -- a volume/assign name can't
@@ -3629,7 +3621,7 @@ fn build_nested_runtime(
         args: Vec::new(),
         raw_command_line: Some(args.to_vec()),
         stack_size,
-        attn_flags: attn_flags_for(cpu_type, fpu),
+        attn_flags: attn_flags_for(cpu_type, fpu, cpu_library.is_some()),
         program_name: program.file_name(),
         memory_layout: Some(layout),
     };
@@ -4119,7 +4111,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             args: Vec::new(),
             raw_command_line: Some(guest_command_line(opts)),
             stack_size: opts.stack_size,
-            attn_flags: start_attn_flags(opts.cpu_type, opts.fpu, opts.cpu_library.is_some()),
+            attn_flags: attn_flags_for(opts.cpu_type, opts.fpu, opts.cpu_library.is_some()),
             program_name,
             memory_layout: Some(opts.layout.clone()),
         };
@@ -4171,7 +4163,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             args: Vec::new(),
             raw_command_line: Some(guest_command_line(opts)),
             stack_size: opts.stack_size,
-            attn_flags: start_attn_flags(opts.cpu_type, opts.fpu, opts.cpu_library.is_some()),
+            attn_flags: attn_flags_for(opts.cpu_type, opts.fpu, opts.cpu_library.is_some()),
             program_name,
             memory_layout: Some(opts.layout.clone()),
         };
@@ -6945,26 +6937,29 @@ mod tests {
 
     #[test]
     fn attn_flags_68000_is_zero() {
-        assert_eq!(attn_flags_for(CpuType::M68000, false), 0);
+        assert_eq!(attn_flags_for(CpuType::M68000, false, false), 0);
         // --fpu on a 68000 is a no-op -- no coprocessor interface at
         // all below 68020 (see M68kCpu::with_config's doc).
-        assert_eq!(attn_flags_for(CpuType::M68000, true), 0);
+        assert_eq!(attn_flags_for(CpuType::M68000, true, false), 0);
     }
 
     #[test]
     fn attn_flags_68010_sets_only_its_own_bit() {
-        assert_eq!(attn_flags_for(CpuType::M68010, false), 0x1);
+        assert_eq!(attn_flags_for(CpuType::M68010, false, false), 0x1);
     }
 
     #[test]
     fn attn_flags_68020_sets_68010_and_68020_bits() {
-        assert_eq!(attn_flags_for(CpuType::M68020, false), 0x1 | 0x2);
-        assert_eq!(attn_flags_for(CpuType::M68EC020, false), 0x1 | 0x2);
+        assert_eq!(attn_flags_for(CpuType::M68020, false, false), 0x1 | 0x2);
+        assert_eq!(attn_flags_for(CpuType::M68EC020, false, false), 0x1 | 0x2);
     }
 
     #[test]
     fn attn_flags_68030_sets_68010_68020_68030_bits() {
-        assert_eq!(attn_flags_for(CpuType::M68030, false), 0x1 | 0x2 | 0x4);
+        assert_eq!(
+            attn_flags_for(CpuType::M68030, false, false),
+            0x1 | 0x2 | 0x4
+        );
     }
 
     #[test]
@@ -6980,7 +6975,7 @@ mod tests {
         // test AFF_68881 alone to mean "an FPU is present"
         // (ixemul.library's init is one, issue #175).
         assert_eq!(
-            attn_flags_for(CpuType::M68040, true),
+            attn_flags_for(CpuType::M68040, true, false),
             0x1 | 0x2 | 0x4 | 0x8 | (1 << 4) | (1 << 5) | (1 << 6)
         );
     }
@@ -6989,7 +6984,7 @@ mod tests {
     fn attn_flags_68060_with_fpu_sets_fpu40_and_the_68881_68882_pair() {
         // Same as the 68040 test above, plus the 68060's own bit.
         assert_eq!(
-            attn_flags_for(CpuType::M68060, true),
+            attn_flags_for(CpuType::M68060, true, false),
             0x1 | 0x2 | 0x4 | 0x8 | (1 << 4) | (1 << 5) | (1 << 6) | 0x80
         );
     }
@@ -7003,7 +6998,7 @@ mod tests {
         // probing AttnFlags must see the same "no FPU" a real LC/EC060
         // machine reports.
         assert_eq!(
-            attn_flags_for(CpuType::M68060, false),
+            attn_flags_for(CpuType::M68060, false, false),
             0x1 | 0x2 | 0x4 | 0x8 | 0x80
         );
     }
@@ -7013,29 +7008,24 @@ mod tests {
         // Before SetPatch a 68040 or 68060 FPU is AFF_FPU40 alone: the
         // CPU library sets the pair once its handlers are in.
         assert_eq!(
-            start_attn_flags(CpuType::M68060, true, true),
+            attn_flags_for(CpuType::M68060, true, true),
             0x1 | 0x2 | 0x4 | 0x8 | (1 << 6) | 0x80
         );
         assert_eq!(
-            start_attn_flags(CpuType::M68040, true, true),
+            attn_flags_for(CpuType::M68040, true, true),
             0x1 | 0x2 | 0x4 | 0x8 | (1 << 6)
-        );
-        // Without the flag, the state after SetPatch.
-        assert_eq!(
-            start_attn_flags(CpuType::M68060, true, false),
-            attn_flags_for(CpuType::M68060, true)
         );
         // A 68881/68882 coprocessor needs no library: its bits stay.
         assert_eq!(
-            start_attn_flags(CpuType::M68030, true, true),
-            attn_flags_for(CpuType::M68030, true)
+            attn_flags_for(CpuType::M68030, true, true),
+            attn_flags_for(CpuType::M68030, true, false)
         );
     }
 
     #[test]
     fn attn_flags_68020_with_fpu_sets_68881_and_68882() {
         assert_eq!(
-            attn_flags_for(CpuType::M68020, true),
+            attn_flags_for(CpuType::M68020, true, false),
             0x1 | 0x2 | (1 << 4) | (1 << 5)
         );
     }
@@ -7043,7 +7033,7 @@ mod tests {
     #[test]
     fn attn_flags_68030_with_fpu_sets_68881_and_68882() {
         assert_eq!(
-            attn_flags_for(CpuType::M68030, true),
+            attn_flags_for(CpuType::M68030, true, false),
             0x1 | 0x2 | 0x4 | (1 << 4) | (1 << 5)
         );
     }
@@ -7053,16 +7043,16 @@ mod tests {
         // M68EC040 has no on-die FPU and no external-68881-socket
         // option -- --fpu is a documented no-op there.
         assert_eq!(
-            attn_flags_for(CpuType::M68EC040, true),
-            attn_flags_for(CpuType::M68EC040, false)
+            attn_flags_for(CpuType::M68EC040, true, false),
+            attn_flags_for(CpuType::M68EC040, false, false)
         );
     }
 
     #[test]
     fn attn_flags_scc68070_is_zero() {
         // No documented AFF_* bit exists for this model.
-        assert_eq!(attn_flags_for(CpuType::SCC68070, false), 0);
-        assert_eq!(attn_flags_for(CpuType::SCC68070, true), 0);
+        assert_eq!(attn_flags_for(CpuType::SCC68070, false, false), 0);
+        assert_eq!(attn_flags_for(CpuType::SCC68070, true, false), 0);
     }
 
     /// Appends a big-endian `u32` to `buf`.
