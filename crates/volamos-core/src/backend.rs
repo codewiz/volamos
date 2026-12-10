@@ -98,8 +98,9 @@ pub const TRAP_TABLE_BASE: u32 = 0x0400;
 /// own doc relies on -- no library involved at all) from `0x2C00` for
 /// [`crate::dispatch::LINE_F_DECLINE_STUB_ADDR`] (issue #167's
 /// second half): the fixed-address stub pre-seeded into the slots of
-/// vectors 11, 55, 60 and 61 on a 68040/68060, so the `m68k` crate's internal 68060
-/// FPU-disabled and unimplemented-FPU-instruction exception delivery (which bypasses
+/// vectors 11, 51, 53, 55, 60 and 61 on a 68040/68060, so the `m68k` crate's
+/// internal FPU-disabled, unimplemented-instruction and nonmaskable
+/// overflow/underflow exception delivery (which bypasses
 /// [`Cpu::take_hardware_exception`] entirely -- see that constant's doc
 /// for the full mechanism) lands on a clean trap instead of falling
 /// through the deliberately-zeroed exception-vector-table span into

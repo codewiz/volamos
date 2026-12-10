@@ -908,8 +908,9 @@ const _: () = {
 
 /// Guest address of a single `ILLEGAL` (`0x4AFC`) opcode word, pre-seeded
 /// into vector 11's slot (`m68k::core::exceptions::vector::LINE_1111 * 4`
-/// = guest address `0x2C`), and those of vectors 55, 60 and 61, when the
-/// resolved CPU is a 68040 or 68060 -- see [`install_line_f_decline_stub`].
+/// = guest address `0x2C`), and those of vectors 51, 53, 55, 60 and 61,
+/// when the resolved CPU is a 68040 or 68060 -- see
+/// [`install_line_f_decline_stub`].
 ///
 /// # Why this exists (issue #167, second half; widened by #217)
 ///
@@ -918,8 +919,10 @@ const _: () = {
 /// exception (the original reason, below), and -- since #217 -- the
 /// unimplemented-FPU-instruction exception of a 68040/68060 whose FPU
 /// is on but has no `--fpsp`. Those chips deliver what they
-/// dropped from silicon the same way through vectors 55, 60 and 61, so
-/// the stub sits in those slots too. All of these are raised inside the
+/// dropped from silicon the same way through vectors 55, 60 and 61, and
+/// -- since #556 -- the floating-point underflow and overflow they take
+/// even when disabled, for the package to supply the result, through 51
+/// and 53, so the stub sits in those slots too. All of these are raised inside the
 /// `m68k` crate and jump straight through the slot, so without a stub a
 /// guest with no handler ran off through address 0 into the continuation
 /// stub. Because the slot is now non-zero on those CPUs, a *plain*
@@ -996,8 +999,8 @@ const _: () = {
 pub const LINE_F_DECLINE_STUB_ADDR: u32 = TRAP_TABLE_END - 2;
 
 /// Pre-seeds [`LINE_F_DECLINE_STUB_ADDR`]'s opcode and installs its
-/// address into the slots of vectors 11, 55, 60 and 61, but only on a
-/// 68040 or 68060 -- see that constant's doc for the full "why". A no-op
+/// address into the slots of vectors 11, 51, 53, 55, 60 and 61, but only
+/// on a 68040 or 68060 -- see that constant's doc for the full "why". A no-op
 /// on the other CPUs: vector 11's slot stays genuinely zero, matching
 /// [`EXEC_LIBRARY_BASE`]'s documented "guest can install its own real
 /// FPU-probe handler there" behavior, completely unaffected.
@@ -1024,7 +1027,11 @@ pub fn install_line_f_decline_stub<C: Cpu>(
     // The 68040 and 68060 take the same internal jump, with an FPU too,
     // for what they dropped from silicon unless --fpsp executes
     // it: FPU instructions, data types and addressing forms (vectors 11,
-    // 55, 60) and on the 68060 integer instructions (61).
+    // 55, 60) and on the 68060 integer instructions (61). They also take
+    // floating-point underflow and overflow (51, 53) whether or not the
+    // FPCR enables them, for the package to supply the result: "All
+    // exceptions except the OVFL and UNFL are maskable" (M68060UM 6.6.2;
+    // M68040UM 9.7.4.2 and 9.7.5.2 for the 68040). Issue #556.
     if !matches!(
         cpu_type,
         CpuType::M68040 | CpuType::M68EC040 | CpuType::M68LC040 | CpuType::M68060
@@ -1044,6 +1051,8 @@ pub fn install_line_f_decline_stub<C: Cpu>(
         .write_u16(LINE_F_DECLINE_STUB_ADDR, ILLEGAL_OPCODE);
     for vec_num in [
         vector::LINE_1111,
+        vector::FP_UNFL,
+        vector::FP_OVFL,
         vector::FP_UNSUPP_DATA_TYPE,
         vector::FP_UNIMPLEMENTED_EA,
         vector::UNIMPLEMENTED_INTEGER,
@@ -5416,8 +5425,10 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// The report for a stop at [`LINE_F_DECLINE_STUB_ADDR`], and the
     /// address of the instruction that trapped, from the frame its
     /// exception left on the stack: the frame's PC, except in format $2
-    /// frames and those of vector 55, where that is the next instruction
-    /// and FPIAR has the one that trapped. `None` when the stack holds no
+    /// frames and those of vectors 51, 53 and 55, where that is the next
+    /// instruction (for 51 and 53 the floating-point instruction that took
+    /// the exception the previous one left pending) and FPIAR has the one
+    /// that trapped. `None` when the stack holds no
     /// frame of a vector the stub is installed for (a guest jumped to it).
     fn unimplemented_trap_report(&self) -> Option<(String, u32)> {
         use m68k::core::exceptions::vector;
@@ -5427,17 +5438,23 @@ impl<C: Cpu + 'static> Runtime<C> {
         let format = format_vector >> 12;
         let vec_num = u32::from(format_vector & 0x0FFF) >> 2;
         let what = match vec_num {
-            vector::LINE_1111 => "FPU instruction",
-            vector::FP_UNSUPP_DATA_TYPE => "FPU operand data type",
-            vector::FP_UNIMPLEMENTED_EA => "FPU addressing mode",
-            vector::UNIMPLEMENTED_INTEGER => "integer instruction",
+            vector::LINE_1111 => "unimplemented FPU instruction",
+            vector::FP_UNFL => "floating-point underflow",
+            vector::FP_OVFL => "floating-point overflow",
+            vector::FP_UNSUPP_DATA_TYPE => "unimplemented FPU operand data type",
+            vector::FP_UNIMPLEMENTED_EA => "unimplemented FPU addressing mode",
+            vector::UNIMPLEMENTED_INTEGER => "unimplemented integer instruction",
             _ => return None,
         };
         // the formats the 68040/68060 stack for these vectors
         if !matches!(format, 0 | 2 | 3 | 4) {
             return None;
         }
-        let pc = if format == 2 || vec_num == vector::FP_UNSUPP_DATA_TYPE {
+        let pc = if format == 2
+            || matches!(
+                vec_num,
+                vector::FP_UNFL | vector::FP_OVFL | vector::FP_UNSUPP_DATA_TYPE
+            ) {
             self.cpu.fpiar()
         } else {
             self.mem.read_u32(sp.wrapping_add(2))
@@ -5460,9 +5477,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                 "{op0:04x} {op1:04x}: FPU instruction on {cpu} with no FPU (exception vector {vec_num})"
             )
         } else {
-            format!(
-                "{op0:04x} {op1:04x}: unimplemented {what} on {cpu} (exception vector {vec_num})"
-            )
+            format!("{op0:04x} {op1:04x}: {what} on {cpu} (exception vector {vec_num})")
         };
         if !no_fpu && !self.cpu.fpsp_emulate() {
             reason.push_str("\nhint: --fpsp adds trap handlers equivalent to 680x0.library");
@@ -6899,7 +6914,7 @@ mod tests {
     #[test]
     fn install_line_f_decline_stub_is_a_no_op_for_every_other_combination() {
         // issue #167 (second half): vector 11's slot must stay genuinely
-        // zero before the 68040 -- otherwise a guest program that
+        // zero before the 68040, and so must 51 and 53 (#556) -- otherwise a guest program that
         // installs its own real handler there (a real, common idiom --
         // e.g. probing for an FPU) would stop seeing genuine 68000
         // exception semantics. See EXEC_LIBRARY_BASE's "Reserved-region
@@ -6912,6 +6927,13 @@ mod tests {
                 0,
                 "vector 11's slot should stay zero for cpu_type={cpu_type:?}"
             );
+            for vec_num in [51, 53] {
+                assert_eq!(
+                    rt.mem.read_u32(vec_num * 4),
+                    0,
+                    "vector {vec_num}, {cpu_type:?}"
+                );
+            }
         }
     }
 
@@ -7081,6 +7103,79 @@ mod tests {
                 "got {reason:?}"
             );
             assert_eq!(pc, TRAP_TABLE_END + 4, "{cpu_type:?}");
+        }
+    }
+
+    /// LEA 14(PC),A0, FMOVE.X (A0),FP0, then FMUL.X FP0,FP0 at +8, then
+    /// FNOP, then the extended `x` at +16: the product overflows (a large
+    /// `x`) or underflows (a tiny one). Without the package's work the
+    /// 68040 and 68060 take vector 53 or 51 whether or not the FPCR
+    /// enables it, held for the FNOP, whose address the format $0 frame
+    /// stacks; FPIAR has the FMUL's.
+    fn fmul_square(exponent: u16) -> [u16; 14] {
+        [
+            0x41FA, 0x000E, // lea x(pc),a0
+            0xF210, 0x4800, // fmove.x (a0),fp0
+            0xF200, 0x0023, // fmul.x fp0,fp0
+            0xF280, 0x0000, // fnop
+            exponent, 0x0000, 0x8000, 0x0000, 0x0000, 0x0000, // x
+        ]
+    }
+
+    #[test]
+    fn overflow_and_underflow_are_reported_at_the_instruction_that_raised_them_556() {
+        for cpu_type in [CpuType::M68040, CpuType::M68060] {
+            let cpu = format!("{cpu_type:?}")[1..].to_string();
+            for (exponent, what, vec_num) in [(0x7FF0, "overflow", 53), (0x000F, "underflow", 51)] {
+                let (reason, pc) = unhandled_fpu_trap_reason(cpu_type, &fmul_square(exponent));
+                assert!(
+                    reason.starts_with(&format!(
+                        "f200 0023: floating-point {what} on {cpu} (exception vector {vec_num})"
+                    )),
+                    "got {reason:?}"
+                );
+                assert!(reason.contains("--fpsp"), "{reason:?}");
+                assert_eq!(pc, TRAP_TABLE_END + 8, "{cpu_type:?} {what}");
+            }
+        }
+    }
+
+    /// With `--fpsp` the package's work is done in the crate: a disabled
+    /// overflow or underflow completes and the program runs on.
+    #[test]
+    fn overflow_and_underflow_complete_with_fpsp_556() {
+        for cpu_type in [CpuType::M68040, CpuType::M68060] {
+            for exponent in [0x7FF0, 0x000F] {
+                let words = [
+                    0x41FA, 0x0012, // lea x(pc),a0
+                    0xF210, 0x4800, // fmove.x (a0),fp0
+                    0xF200, 0x0023, // fmul.x fp0,fp0
+                    0xF280, 0x0000, // fnop
+                    0x7000, RTS, // moveq #0,d0; rts
+                    exponent, 0x0000, 0x8000, 0x0000, 0x0000, 0x0000, // x
+                ];
+                let mut mem = FlatMemory::new(0x2_0000);
+                let entry = TRAP_TABLE_END;
+                load_words(&mut mem, entry, &words);
+                let mut cpu = M68kCpu::with_config(cpu_type, true);
+                cpu.set_emulate_unimplemented_060(true);
+                cpu.set_emulate_unimplemented_040(true);
+                let mut rt = Runtime::new(
+                    cpu,
+                    mem,
+                    StartConfig {
+                        entry,
+                        load_end: entry + 0x100,
+                        ..StartConfig::default()
+                    },
+                );
+                install_line_f_decline_stub(&mut rt, cpu_type);
+                let code = rt.run(&mut Vec::new(), None);
+                assert!(
+                    matches!(code, Ok(0)),
+                    "{cpu_type:?} {exponent:#x}: {code:?}"
+                );
+            }
         }
     }
 

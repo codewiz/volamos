@@ -676,8 +676,25 @@ volamos --cpu 68060 --fpu --fpsp a-68040-fp-binary
 volamos --cpu 68040 --fpsp a-68040-fp-binary
 ```
 
+A floating-point overflow or underflow stops the run the same way. A
+real 68040 or 68060 takes those two exceptions whether or not the program
+enabled them, so that the FPSP can store the result a 68881 would have
+(M68060 User's Manual 6.6.2, M68040 User's Manual 9.7.4.2 and 9.7.5.2).
+The report names the instruction that overflowed:
+
+```console
+$ volamos --cpu 68060 a-68060-fp-binary
+volamos: a-68060-fp-binary: unexpected CPU stop at 0x00003ee2: f22f 4820: floating-point overflow on 68060 (exception vector 53)
+hint: --fpsp adds trap handlers equivalent to 680x0.library
+```
+
+With `--fpsp` the instruction completes with the 68881's result (an
+infinity, here) and the exception is taken only if the program enabled
+it.
+
 A guest that installs its own handler at the Line-F vector (as
-`68040.library`'s FPSP does) still gets the real exception.
+`68040.library`'s FPSP does) still gets the real exception, and so does
+one that installs its own overflow or underflow handler.
 
 On real hardware, that trap is exactly what lets AmigaOS's
 `68040.library`/`68060.library` install FPSP/ISP software-emulation
