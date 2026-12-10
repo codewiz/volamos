@@ -36,9 +36,11 @@
 //! absolute**: `mem[loc] += target_hunk_addr - (this_hunk_addr + loc)`,
 //! i.e. the patched longword becomes the *displacement* from the patch site
 //! to the target, not the target's absolute address. See
-//! [`RelocKind::PcRelative`]. Both checked on AmigaOS 3.2.3 (Kickstart
-//! 47.115) with `fixtures/relreloc32`. A load file with the `uint32` list
-//! fails with [`LoadError::RelReloc32LongList`].
+//! [`RelocKind::PcRelative`]. Both checked with `fixtures/relreloc32` on
+//! Kickstart 3.0, 3.1 (exec 40.10) and 3.2, and on AmigaOS 3.2.3 (Kickstart
+//! 47.115); Kickstart 2.05 rejects the block type. Kickstart 2.05 to 3.2
+//! reject a load file with the `uint32` list, which fails here with
+//! [`LoadError::RelReloc32LongList`].
 //!
 //! `HUNK_NAME` (0x3E8), `HUNK_SYMBOL` (0x3F0) and `HUNK_DEBUG` (0x3F1)
 //! blocks are recognized wherever a hunk boundary allows one to appear --

@@ -1685,7 +1685,10 @@ longword pointing into another data hunk, which vlink writes as
 AmigaOS's `LoadSeg` reads in a load file. The program exits 0 when the
 loader made the longword the distance to its target, 10 when it subtracted
 the hunk's address instead of the longword's, and 20 otherwise. The
-committed binary exits 0 on AmigaOS 3.2.3 (Kickstart 47.115).
+committed binary exits 0 on Kickstart 3.0, 3.1 (exec 40.10) and 3.2, and
+on AmigaOS 3.2.3 (Kickstart 47.115). Kickstart 2.05 doesn't load it ("bad
+loadfile hunk"), nor do 2.05 to 3.2 with the block in `HUNK_RELOC32`'s
+32-bit layout.
 `crates/volamos/tests/hello_cli.rs` runs it.
 
 ### Regenerating

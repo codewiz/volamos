@@ -6,7 +6,7 @@
 ; storing _target's offset, 4, for the loader to relocate.
 ;
 ; Exit code: 0 if the loader read the block and made _rr the distance from
-; it to _target, as AmigaOS 3.2.3's LoadSeg does (Kickstart 47.115);
+; it to _target, as LoadSeg does on Kickstart 3.0, 3.1 and 3.2;
 ; 10 if it subtracted the hunk's address rather than the patched longword's
 ; (the longword is then 8 more); 20 for anything else.
 ;
