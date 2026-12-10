@@ -11,7 +11,8 @@ gap, not a bug in your program, and worth filing an issue for.
 `--libs-dir HOSTDIR` is an escape hatch from this: any library whose
 filename (matching the Amiga library name exactly) is found in
 `HOSTDIR` loads and runs as real 68k code instead, for the whole run.
-Useful for benchmarking a real library against this runtime's own
+It loads once: later opens of the same name open the loaded copy again,
+as on AmigaOS. Useful for benchmarking a real library against this runtime's own
 implementation, or testing a replacement library (e.g. a custom
 `graphics.library`) against real guest programs. Opt-in only; see the
 Changelog. To run a real `68040.library`/`68060.library` (their FPSP, in place
