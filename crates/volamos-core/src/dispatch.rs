@@ -247,8 +247,9 @@ pub const LVO_PUTSTR: i32 = -948;
 ///                     would on hardware; the runtime relies on guests
 ///                     leaving it alone.
 /// 0x0008 .. 0x0400   the m68k exception vector table for vectors 2-255,
-///                     the guest's, left genuinely zeroed rather than
-///                     filled with trap opcodes (the "unknown call"
+///                     the guest's. Vectors 2-63 but 24-31 hold exec's
+///                     trap entry stubs (TRAP_ENTRY_STUBS_ADDR), the rest
+///                     zero, never trap opcodes (the "unknown call"
 ///                     prefill sweep starts at TRAP_TABLE_BASE), so a
 ///                     guest program that installs its own handler here
 ///                     (a real, common idiom -- e.g. probing for an FPU
@@ -268,7 +269,10 @@ pub const LVO_PUTSTR: i32 = -948;
 ///                     handler pointers overwrote them; the rest of the
 ///                     runtime's structures sat in `0x100..0x400` until
 ///                     this layout.
-/// 0x0400 .. 0x0500   unused headroom
+/// 0x0400 .. 0x0480   TRAP_ENTRY_STUBS_ADDR: one ILLEGAL word per
+///                     exception vector, which the vectors' slots point
+///                     at, for exec's trap handling (tc_TrapCode)
+/// 0x0480 .. 0x0500   unused headroom
 /// 0x0500 .. 0x0504   CACHE_BITS_ADDR: a plain guest-memory `u32` cell
 ///                     holding the current `CACRF_*` cache-control
 ///                     bits (`crate::execmem`'s `CacheControl` handler
@@ -348,7 +352,8 @@ pub const LVO_PUTSTR: i32 = -948;
 ///                     and SetFunction's stub pool (STUB_POOL_BASE);
 ///                     see each constant's doc for its chunk
 /// 0x3E00 .. 0x3E02   EXIT_STUB_ADDR (TRAP_TABLE_END - 4)
-/// 0x3E02 .. 0x3E04   LINE_F_DECLINE_STUB_ADDR (TRAP_TABLE_END - 2)
+/// 0x3E02 .. 0x3E04   DEFAULT_TRAP_CODE_ADDR (TRAP_TABLE_END - 2):
+///                     ExecBase.TaskTrapCode
 /// ```
 ///
 /// Every real (non-fake) library base and its currently-implemented
@@ -717,6 +722,11 @@ pub(crate) const EXEC_BASE_MAXLOCMEM_OFFSET: u32 = 62;
 /// terminator.
 pub(crate) const EXEC_BASE_RESMODULES_OFFSET: u32 = 300;
 
+/// Byte offset of `ExecBase.TaskTrapCode`, the trap code a task with none
+/// of its own gets: the `APTR` after `ResModules` (NDK
+/// `exec/execbase.i`). Holds [`DEFAULT_TRAP_CODE_ADDR`].
+pub(crate) const EXEC_BASE_TASKTRAPCODE_OFFSET: u32 = EXEC_BASE_RESMODULES_OFFSET + 4;
+
 /// The empty `ResModules` array: one zero longword (see
 /// [`EXEC_BASE_RESMODULES_OFFSET`]), in the headroom after the chip
 /// `MemHeader`.
@@ -906,173 +916,154 @@ const _: () = {
     assert!(SCSI_DEVICE_BASE + 0x200 <= EXIT_STUB_ADDR);
 };
 
-/// Guest address of a single `ILLEGAL` (`0x4AFC`) opcode word, pre-seeded
-/// into vector 11's slot (`m68k::core::exceptions::vector::LINE_1111 * 4`
-/// = guest address `0x2C`), and those of vectors 55, 60 and 61, when the
-/// resolved CPU is a 68040 or 68060, and into the slots of the
-/// floating-point exception vectors 48-54 on every CPU -- see
-/// [`install_line_f_decline_stub`].
+/// Guest address of the trap entry stubs: one `ILLEGAL` (`0x4AFC`) word
+/// per exception vector, the one for vector `n` at `TRAP_ENTRY_STUBS_ADDR
+/// + 2 * n`, whose address [`install_trap_vectors`] puts in vector `n`'s
+/// slot. Vectors 0 and 1 have no stub: they hold no handler (vector 1 is
+/// `AbsExecBase`).
 ///
-/// # Why this exists (issue #167, second half; widened by #217)
+/// # Why: exec's trap handling
 ///
-/// The name says "Line-F" because the stub catches whatever the chip
-/// delivers through vector 11 on its own: the 68060's FPU-disabled
-/// exception (the original reason, below), and -- since #217 -- the
-/// unimplemented-FPU-instruction exception of a 68040/68060 whose FPU
-/// is on but has no `--fpsp`. Those chips deliver what they
-/// dropped from silicon the same way through vectors 55, 60 and 61, and
-/// -- since #556 -- the floating-point underflow and overflow they take
-/// even when disabled, for the package to supply the result, through 51
-/// and 53, so the stub sits in those slots too. Since #560 it also sits in
-/// the slots of all the arithmetic exceptions, 48-54, on every CPU: any
-/// FPU, a 68881/68882 included, takes one the program enabled in the FPCR.
-/// All of these are raised inside the `m68k` crate and jump straight
-/// through the slot, so without a stub a guest with no handler ran off
-/// through address 0 into the continuation stub. Because vector 11's slot
-/// is non-zero on a 68040 or 68060, a *plain* Line-F opcode (a non-FPU
-/// coprocessor ID, a PMMU opcode) also arrives here on those CPUs instead
-/// of being declined as `FLine`; `unimplemented_trap_report`
-/// rebuilds that report from the stacked frame so it isn't lost.
+/// Real exec points the CPU exception vectors at one trap handler of its
+/// own, which hands the exception to the running task's `tc_TrapCode`:
+/// "At entry to the task's trap handler, the system stack contains a
+/// processor-dependent trap frame as defined in the 68000/10/20/30
+/// manuals. A longword exception number is added to this frame. ... To
+/// return from trap processing, remove the exception number from the
+/// stack ... and then perform a return from exception (RTE)" (RKRM
+/// Libraries, "Exec Tasks", Trap Handlers). A task whose `tc_TrapCode`
+/// is NULL gets `ExecBase.TaskTrapCode`, whose default "generally
+/// displays a Software Error Requester or Alert" (same chapter). AROS's
+/// m68k exec does the same: `M68KExceptionInit` points vectors 2-63 (2-47
+/// on a 68000) except 24-31 at one helper, and `M68KExceptionAction`
+/// takes `tc_TrapCode`, falling back to `SysBase->TaskTrapCode`
+/// (`arch/m68k-all/kernel/m68k_exception.c`); `AddTask` fills in a NULL
+/// `tc_TrapCode` from `TaskTrapCode` (`rom/exec/newaddtask.c`).
 ///
-/// On the CPUs before the 68040, an
-/// FPU-absence trap (an F-line opcode under `fpu_present == false`)
-/// surfaces through the `m68k` crate's host-interceptable
-/// `StepResult::FlineTrap`/`CycleBatchExit::FlineTrap` escape hatch --
-/// `Cpu::take_hardware_exception` (`crate::backend`) catches it there,
-/// and declines cleanly (a reported `UnexpectedStop`, not a jump) if the
-/// guest never installed a real handler at the relevant vector slot.
+/// Here the stubs stand in for that helper. A stub's `ILLEGAL` surfaces
+/// as a trap the run loop intercepts by its address, before anything
+/// else: it pushes the vector number, as the RKRM describes, and resumes
+/// at the task's trap code. Doing it host-side rather than in guest code
+/// leaves every register untouched and needs one word per vector, which
+/// is what tells the vectors apart on a 68000, whose frames carry no
+/// vector number. The trap code returns with `ADDQ.L #4,SP; RTE`, or
+/// passes the exception on to the handler it replaced by jumping to it
+/// with the number still on the stack.
 ///
-/// The 68060's on-die-FPU-disabled exception doesn't go through that
-/// hatch at all: the `m68k` crate's own `decode.rs`/`fpu/operations.rs`
-/// call `cpu.take_fp_disabled_060(bus)` directly, entirely inside
-/// `step`/`run_batch`, bypassing `take_hardware_exception` completely.
-/// That crate-internal routine pushes a real exception frame and jumps
-/// straight to whatever 32-bit value sits at vector 11's slot (guest
-/// address `0x2C`) -- which this runtime deliberately leaves genuinely
-/// zero (see [`EXEC_LIBRARY_BASE`]'s "Reserved-region memory map" doc)
-/// so a guest that installs its *own* real handler there (a common
-/// idiom: probing for an FPU by executing a real F-line instruction and
-/// catching the resulting exception) gets genuine semantics. A
-/// `-m68020-60 -m68881`-compiled binary that never does this probe (the
-/// ordinary case -- it was told by its own compile flags to assume an
-/// FPU exists) never writes anything to `0x2C`. Its first real FPU
-/// instruction under `fpu_present = false` then sets `PC = 0` and falls
-/// through the deliberately-zeroed exception-vector-table span (reading
-/// back as a long run of harmless-looking zero words, plus
-/// `ABS_EXEC_BASE_ADDR`'s own raw bytes) until `PC` happens to reach
-/// [`CONTINUATION_STUB_ADDR`] by sheer bad luck of where the fall-through
-/// lands, and executes it directly -- not through
-/// [`ContinuationStack::trampoline`] -- producing the exact confusing
-/// "continuation stub trapped ... with no pending continuation" report
-/// issue #167 describes, rather than anything that names the real cause.
+/// Before this, the slots were zero. A program with no handler of its
+/// own, which on AmigaOS gets the alert, ran off through address 0 here
+/// into the runtime's stubs and stopped with a report about those
+/// (issue #167); a program that handled its exceptions through
+/// `tc_TrapCode`, as the RKRM shows, never saw them.
 ///
-/// This stub mitigates that: [`Runtime::new`]'s caller (via
-/// [`install_line_f_decline_stub`], called from the CLI, which
-/// -- like [`crate::backend`]'s own doc on why `attn_flags_for` lives in
-/// `main.rs` rather than here -- is where `CpuType`/`fpu_present` are
-/// already in scope, since `Runtime`/`StartConfig` otherwise don't know
-/// or care which concrete CPU model is in use) pre-seeds vector 11's slot
-/// with this address *before* the guest's own code ever runs. If the
-/// guest never installs its own handler (the expected case), the 68060's
-/// internal exception delivery lands here instead of falling through to
-/// `CONTINUATION_STUB_ADDR`, and executes a real `ILLEGAL` opcode --
-/// surfacing through the ordinary `StepResult::IllegalInstruction`/
-/// `CycleBatchExit::IllegalInstruction` path with no new plumbing, as a
-/// clean, attributable `RuntimeError::UnexpectedStop` (the vector-4
-/// `ILLEGAL_INSTRUCTION` slot `take_hardware_exception` then consults is
-/// itself inside the deliberately-zero span, so this never jumps
-/// anywhere either -- it just reports the stop). If the guest *does*
-/// install its own real handler at `0x2C` first (the FPU-probe idiom
-/// above), that ordinary guest write simply overwrites this pre-seeded
-/// value like any other guest memory write -- no special-casing needed,
-/// since the pre-seed happens once at setup time, strictly before the
-/// guest's own code executes.
+/// # What goes through them
 ///
-/// This is a volamos-side mitigation only -- it does not fix the
-/// underlying `m68k` crate design gap (68060 FPU-disabled/unimplemented
-/// exception delivery bypassing the host's interception hook, unlike
-/// every other modeled FPU-absence path), which may be worth reporting
-/// upstream separately.
+/// The exceptions the `m68k` crate takes itself jump straight through the
+/// slot: integer divide by zero, `CHK`, `TRAPV`, address and bus errors,
+/// the FPU's arithmetic exceptions (vectors 48-54) when the FPCR enables
+/// them, and on a 68040 or 68060 what the chip leaves to its support
+/// package (11, 55, 60, 61; overflow and underflow, 51 and 53, even when
+/// disabled, #556) unless `--fpsp` executes it. The ones it surfaces to
+/// the host instead -- `ILLEGAL` and undecodable opcodes, `TRAP #n`,
+/// `BKPT`, Line-F, and the FPU-absence trap before the 68040 -- reach the
+/// same slot through `Cpu::take_hardware_exception`. A-line opcodes are
+/// library calls and never go through vector 10; its stub is there for a
+/// program that jumps through the slot itself.
+///
+/// The interrupt autovectors 24-31 get no stub: exec's interrupt code
+/// owns them, not the task, and nothing here raises an interrupt.
+///
+/// A program that writes its own handler into a slot replaces the stub
+/// for that vector, as it would replace exec's.
+pub const TRAP_ENTRY_STUBS_ADDR: u32 = TRAP_TABLE_BASE;
+
+/// One past the last trap entry stub: vectors 0-63, 2 bytes each.
+const TRAP_ENTRY_STUBS_END: u32 = TRAP_ENTRY_STUBS_ADDR + 64 * 2;
+
+/// What [`Runtime::trap_code_report`] makes of an exception that reached
+/// the default trap code.
+struct TrapReport {
+    /// The stop's report.
+    reason: String,
+    /// The instruction that raised the exception, or the next one where
+    /// the frame has only that (the report says so).
+    pc: u32,
+    /// How many bytes the exception number and frame take on the stack.
+    stacked: u32,
+    /// The SR the instruction ran with, from the frame.
+    sr: u16,
+}
+
+/// Whether vector `vec_num` has a trap entry stub: 2-63 but the
+/// interrupt autovectors 24-31.
+fn has_trap_entry_stub(vec_num: u32) -> bool {
+    (2..64).contains(&vec_num) && !(24..=31).contains(&vec_num)
+}
+
+/// The vector whose trap entry stub is at `pc`, if it is one.
+fn trap_entry_vector(pc: u32) -> Option<u32> {
+    (TRAP_ENTRY_STUBS_ADDR..TRAP_ENTRY_STUBS_END)
+        .contains(&pc)
+        .then(|| (pc - TRAP_ENTRY_STUBS_ADDR) / 2)
+        .filter(|&vec_num| pc & 1 == 0 && has_trap_entry_stub(vec_num))
+}
+
+/// The size in bytes of a 68010-or-later exception frame of `format`, as
+/// the `m68k` crate's frame builders stack it, or `None` for one it does
+/// not stack.
+fn exception_frame_size(format: u16) -> Option<u32> {
+    match format {
+        0x0 | 0x1 => Some(8),
+        0x2 | 0x3 => Some(12),
+        0x4 => Some(16),
+        0x7 => Some(60),
+        0x8 => Some(58),
+        0x9 => Some(20),
+        0xA => Some(32),
+        0xB => Some(92),
+        _ => None,
+    }
+}
+
+/// Guest address of exec's default trap code, `ExecBase.TaskTrapCode`,
+/// which every task's `tc_TrapCode` starts as: a single `ILLEGAL`
+/// (`0x4AFC`) word. Where real exec puts up an alert, reaching it stops
+/// the run with a report naming the exception, read from the exception
+/// number and frame on the stack (`Runtime::trap_code_report`). A
+/// program's trap code that passes an exception it does not handle on to
+/// the handler it replaced ends up here too, as on AmigaOS.
 ///
 /// Placed in the space [`crate::backend::TRAP_TABLE_SIZE`] was grown to
 /// fit (4 bytes -- this opcode word plus one padding word, so
 /// [`crate::backend::TRAP_TABLE_END`] stays 4-byte aligned -- at the very
 /// end of the reserved region, immediately after [`EXIT_STUB_ADDR`]'s
 /// own 4-byte slot) -- see `TRAP_TABLE_SIZE`'s doc for the full growth
-/// history.
-pub const LINE_F_DECLINE_STUB_ADDR: u32 = TRAP_TABLE_END - 2;
+/// history. Before the trap entry stubs, the word was the "Line-F
+/// decline stub", put straight into the FPU exception vectors' slots for
+/// the same purpose (#167, #217, #556, #560).
+pub const DEFAULT_TRAP_CODE_ADDR: u32 = TRAP_TABLE_END - 2;
 
-/// Pre-seeds [`LINE_F_DECLINE_STUB_ADDR`]'s opcode and installs its
-/// address into the slots of the floating-point exception vectors 48-54 on
-/// every CPU, and of vectors 11, 55, 60 and 61 on a 68040 or 68060 -- see
-/// that constant's doc for the full "why". Before the 68040, vector 11's
-/// slot stays genuinely zero, matching [`EXEC_LIBRARY_BASE`]'s documented
-/// "guest can install its own real FPU-probe handler there" behavior,
-/// completely unaffected. Vectors 48-54 have no such idiom: they are only
-/// taken by an FPU, and a guest that wants one installs its own handler
-/// over the stub.
-///
-/// Called from the CLI (`main.rs`) at every point a guest `Cpu`/memory
-/// pair is constructed -- the top-level run and a nested `System()`/
-/// `Execute()` run alike, since each builds its own independent
-/// `CpuCore`/`FlatMemory` -- right after [`Runtime::new`] rather than
-/// from inside it: `Runtime::new`'s own "unknown call" sentinel prefill
-/// sweep (see its doc) covers this whole region, including this stub's
-/// 2 bytes, and would clobber a write made *before* construction, so
-/// this has to run after. `Runtime`/`StartConfig` still don't know or
-/// care which concrete `CpuType`/FPU configuration is in use -- matching
-/// the same reasoning [`crate::backend`]'s `attn_flags_for` doc gives
-/// for why the CLI computes `AttnFlags` itself -- this just has to be
-/// sequenced after construction instead of threaded through it.
-pub fn install_line_f_decline_stub<C: Cpu>(
-    runtime: &mut Runtime<C>,
-    cpu_type: crate::backend::CpuType,
-) {
-    use crate::backend::CpuType;
-    use m68k::core::exceptions::vector;
+/// `ILLEGAL` (m68k opcode `0x4AFC`) -- the simplest opcode that surfaces
+/// cleanly through the existing `StepResult::IllegalInstruction`/
+/// `CycleBatchExit::IllegalInstruction` path with no new plumbing.
+const ILLEGAL_OPCODE: u16 = 0x4AFC;
 
-    // The 68040 and 68060 take the same internal jump, with an FPU too,
-    // for what they dropped from silicon unless --fpsp executes
-    // it: FPU instructions, data types and addressing forms (vectors 11,
-    // 55, 60) and on the 68060 integer instructions (61). They also take
-    // floating-point underflow and overflow (51, 53) whether or not the
-    // FPCR enables them, for the package to supply the result: "All
-    // exceptions except the OVFL and UNFL are maskable" (M68060UM 6.6.2;
-    // M68040UM 9.7.4.2 and 9.7.5.2 for the 68040). Issue #556.
-    //
-    // Every FPU, the 68881/68882 included, takes the other arithmetic
-    // exceptions (vectors 48-54) when the program enables them in the
-    // FPCR. Without a handler of the program's own, AmigaOS's default
-    // trap handler puts up an alert; here the stub stops the run with a
-    // report naming the exception (issue #560).
-    let unimplemented = matches!(
-        cpu_type,
-        CpuType::M68040 | CpuType::M68EC040 | CpuType::M68LC040 | CpuType::M68060
+/// Writes the trap entry stubs and the default trap code, points
+/// vectors 2-63 except 24-31 at the stubs, and sets
+/// `ExecBase.TaskTrapCode` -- see [`TRAP_ENTRY_STUBS_ADDR`]. Called from
+/// [`Runtime::new`] after its sentinel prefill, which covers the stubs'
+/// addresses.
+fn install_trap_vectors<M: AddressSpace>(mem: &mut M) {
+    for vec_num in (2..64).filter(|&vec_num| has_trap_entry_stub(vec_num)) {
+        let stub = TRAP_ENTRY_STUBS_ADDR + 2 * vec_num;
+        mem.write_u16(stub, ILLEGAL_OPCODE);
+        mem.write_u32(vec_num * 4, stub);
+    }
+    mem.write_u16(DEFAULT_TRAP_CODE_ADDR, ILLEGAL_OPCODE);
+    mem.write_u32(
+        EXEC_LIBRARY_BASE + EXEC_BASE_TASKTRAPCODE_OFFSET,
+        DEFAULT_TRAP_CODE_ADDR,
     );
-
-    /// `ILLEGAL` (`exec/`-documented m68k opcode `0x4AFC`) -- the
-    /// simplest opcode that surfaces cleanly through the existing
-    /// `StepResult::IllegalInstruction`/`CycleBatchExit::
-    /// IllegalInstruction` path with no new plumbing. See
-    /// [`LINE_F_DECLINE_STUB_ADDR`]'s doc.
-    const ILLEGAL_OPCODE: u16 = 0x4AFC;
-
-    runtime
-        .mem
-        .write_u16(LINE_F_DECLINE_STUB_ADDR, ILLEGAL_OPCODE);
-    for vec_num in vector::FP_BSUN..=vector::FP_SNAN {
-        runtime.mem.write_u32(vec_num * 4, LINE_F_DECLINE_STUB_ADDR);
-    }
-    if unimplemented {
-        for vec_num in [
-            vector::LINE_1111,
-            vector::FP_UNSUPP_DATA_TYPE,
-            vector::FP_UNIMPLEMENTED_EA,
-            vector::UNIMPLEMENTED_INTEGER,
-        ] {
-            runtime.mem.write_u32(vec_num * 4, LINE_F_DECLINE_STUB_ADDR);
-        }
-    }
 }
 
 /// Byte length of each library's `ln_Name` string, including its `NUL`
@@ -2710,8 +2701,8 @@ pub struct DebugLimits<'a> {
 pub fn is_runtime_stub(pc: u32) -> bool {
     matches!(
         pc,
-        EXIT_STUB_ADDR | CONTINUATION_STUB_ADDR | TASK_EXIT_STUB_ADDR | LINE_F_DECLINE_STUB_ADDR
-    )
+        EXIT_STUB_ADDR | CONTINUATION_STUB_ADDR | TASK_EXIT_STUB_ADDR | DEFAULT_TRAP_CODE_ADDR
+    ) || trap_entry_vector(pc).is_some()
 }
 
 /// Why [`Runtime::run_debug`] returned.
@@ -3716,6 +3707,9 @@ impl<C: Cpu + 'static> Runtime<C> {
             EXEC_LIBRARY_BASE + EXEC_BASE_RESMODULES_OFFSET,
             RESMODULES_ARRAY_ADDR,
         );
+        // Exec's trap handling: the vectors, their entry stubs and
+        // ExecBase.TaskTrapCode.
+        install_trap_vectors(&mut mem);
 
         // The entry stack frame, in real AmigaOS's `RunCommand`
         // layout (issues #178 and #279) -- ascending addresses:
@@ -5436,29 +5430,121 @@ impl<C: Cpu + 'static> Runtime<C> {
         );
     }
 
-    /// The report for a stop at [`LINE_F_DECLINE_STUB_ADDR`], and the
-    /// address of the instruction that trapped, from the frame its
-    /// exception left on the stack: the frame's PC, except in format $2
-    /// frames and those of vectors 49-55, where that is the next
-    /// instruction (for 49-54 the floating-point instruction that took the
-    /// exception the previous one left pending) and FPIAR has the one that
-    /// trapped. `None` when the stack holds no
-    /// frame of a vector the stub is installed for (a guest jumped to it).
-    fn unimplemented_trap_report(&self) -> Option<(String, u32)> {
+    /// Exec's trap handler, for an exception that reached the entry stub
+    /// of vector `vec_num` (see [`TRAP_ENTRY_STUBS_ADDR`]): pushes the
+    /// vector number onto the frame the CPU left, and resumes at the
+    /// running task's `tc_TrapCode`, or at `ExecBase.TaskTrapCode` if it
+    /// is NULL, as AROS's `M68KExceptionAction` falls back.
+    fn enter_trap_code(&mut self, vec_num: u32) {
+        let sp = self
+            .cpu
+            .address_register(AddressRegister(7))
+            .wrapping_sub(4);
+        self.cpu.set_address_register(AddressRegister(7), sp);
+        // Published before the write, as a guest push is.
+        if let Some(shadow) = self.mem.shadow_mut() {
+            shadow.update_stack_pointer(sp);
+        }
+        self.mem.write_u32(sp, vec_num);
+        let trap_code = match self.mem.read_u32(self.task + exectask::TC_TRAPCODE) {
+            0 => self
+                .mem
+                .read_u32(EXEC_LIBRARY_BASE + EXEC_BASE_TASKTRAPCODE_OFFSET),
+            trap_code => trap_code,
+        };
+        // A program that cleared TaskTrapCode as well would crash real
+        // exec; here it gets the default's report rather than a run
+        // through address 0.
+        self.cpu.set_pc(match trap_code {
+            0 => DEFAULT_TRAP_CODE_ADDR,
+            trap_code => trap_code,
+        });
+    }
+
+    /// The report for a stop at [`DEFAULT_TRAP_CODE_ADDR`], exec's default
+    /// trap code, and the address of the instruction that trapped, from
+    /// the exception number on top of the stack and the frame under it.
+    /// That address is the frame's PC except: in a format $2 frame, whose
+    /// PC is the next instruction and whose added longword is the one that
+    /// trapped (`CHK`, `TRAPV`, divide by zero and trace on the 68020 on), or the
+    /// faulting address for an address error on a 68040 or 68060; for
+    /// `TRAP #n`, the one-word instruction before the frame's PC; in a
+    /// 68000 address or bus error frame, where the PC is at offset 10 and
+    /// past the instruction, whose opcode the frame keeps instead; and
+    /// for vectors 49-55, whose instruction FPIAR holds (for 49-54 the
+    /// floating-point instruction that took the exception the previous one
+    /// left pending). On a 68000 or 68010 the frame of `CHK`, `TRAPV` and
+    /// divide by zero has only the next instruction, and the report says
+    /// so, as it is the address returned. `None`
+    /// when the stack holds no exception number with a frame of its vector
+    /// (a guest jumped to it).
+    fn trap_code_report(&self) -> Option<TrapReport> {
         use crate::backend::CpuType;
         use m68k::core::exceptions::vector;
 
         let sp = self.cpu.address_register(AddressRegister(7));
-        let format_vector = self.mem.read_u16(sp.wrapping_add(6));
-        let format = format_vector >> 12;
-        let vec_num = u32::from(format_vector & 0x0FFF) >> 2;
+        let vec_num = self.mem.read_u32(sp);
+        if !(2..64).contains(&vec_num) {
+            return None;
+        }
+        let frame = sp.wrapping_add(4);
+        let cpu_type = self.cpu.cpu_type();
+        let m68000 = cpu_type == CpuType::M68000;
+        // The format nibble of a 68010-on frame; a 68000's has none.
+        let format = if m68000 {
+            None
+        } else {
+            Some(self.mem.read_u16(frame.wrapping_add(6)) >> 12)
+        };
+        let fault = matches!(vec_num, vector::BUS_ERROR | vector::ADDRESS_ERROR);
+        // On a 68010 or later the frame names its own vector: anything
+        // else on the stack is not an exception the stubs delivered.
+        let frame_size = match format {
+            None => {
+                if fault {
+                    14
+                } else {
+                    6
+                }
+            }
+            Some(format) => {
+                let vector_offset = self.mem.read_u16(frame.wrapping_add(6)) & 0x0FFF;
+                if u32::from(vector_offset) != vec_num * 4 {
+                    return None;
+                }
+                exception_frame_size(format)?
+            }
+        };
+        // The SR the instruction ran with: a 68000 group 0 frame has it at
+        // offset 8, after the access details.
+        let sr = self
+            .mem
+            .read_u16(frame.wrapping_add(if m68000 && fault { 8 } else { 0 }));
+
         // The name, and for an arithmetic exception its FPCR enable bits:
         // the enable byte is FPCR bits 15-8, BSUN, SNAN, OPERR, OVFL, UNFL,
         // DZ, INEX2, INEX1, the last two sharing vector 49 (MC68881/
         // MC68882UM 6.1; the `m68k` crate's `fpu_enabled_exception` takes
-        // them in that order).
+        // them in that order). Names of 2-15 and 56-58 after M68000PRM
+        // table B-1.
+        let trap_name;
         let (what, enable_mask) = match vec_num {
+            vector::BUS_ERROR => ("bus error", 0),
+            vector::ADDRESS_ERROR => ("address error", 0),
+            vector::ILLEGAL_INSTRUCTION => ("illegal instruction", 0),
+            vector::ZERO_DIVIDE => ("integer divide by zero", 0),
+            vector::CHK => ("CHK out of bounds", 0),
+            vector::TRAPV => ("TRAPV overflow", 0),
+            vector::PRIVILEGE_VIOLATION => ("privilege violation", 0),
+            vector::TRACE => ("trace", 0),
+            vector::LINE_1010 => ("line 1010 emulator", 0),
             vector::LINE_1111 => ("unimplemented FPU instruction", 0),
+            vector::FORMAT_ERROR => ("format error", 0),
+            vector::UNINITIALIZED_INTERRUPT => ("uninitialized interrupt", 0),
+            vector::TRAP_BASE..=47 => {
+                trap_name = format!("TRAP #{}", vec_num - vector::TRAP_BASE);
+                (trap_name.as_str(), 0)
+            }
             vector::FP_BSUN => ("floating-point branch or set on unordered", 0x8000),
             vector::FP_INEX => ("floating-point inexact result", 0x0300),
             vector::FP_DZ => ("floating-point divide by zero", 0x0400),
@@ -5467,14 +5553,13 @@ impl<C: Cpu + 'static> Runtime<C> {
             vector::FP_OVFL => ("floating-point overflow", 0x1000),
             vector::FP_SNAN => ("floating-point signaling NaN", 0x4000),
             vector::FP_UNSUPP_DATA_TYPE => ("unimplemented FPU operand data type", 0),
+            vector::MMU_CONFIGURATION_ERROR => ("MMU configuration error", 0),
+            vector::MMU_ILLEGAL_OPERATION_ERROR => ("MMU illegal operation", 0),
+            vector::MMU_ACCESS_LEVEL_VIOLATION_ERROR => ("MMU access level violation", 0),
             vector::FP_UNIMPLEMENTED_EA => ("unimplemented FPU addressing mode", 0),
             vector::UNIMPLEMENTED_INTEGER => ("unimplemented integer instruction", 0),
-            _ => return None,
+            _ => ("reserved exception", 0),
         };
-        // the formats the 68040/68060 stack for these vectors
-        if !matches!(format, 0 | 2 | 3 | 4) {
-            return None;
-        }
         let arithmetic = (vector::FP_BSUN..=vector::FP_SNAN).contains(&vec_num);
         // An arithmetic exception other than BSUN is taken by the next
         // floating-point instruction, so FPIAR has the one that raised it.
@@ -5483,20 +5568,59 @@ impl<C: Cpu + 'static> Runtime<C> {
         // (MC68881/MC68882UM 6.1.1).
         let fpiar_names_it =
             (arithmetic && vec_num != vector::FP_BSUN) || vec_num == vector::FP_UNSUPP_DATA_TYPE;
-        let pc = if format == 2 || fpiar_names_it {
+        // The vectors whose frame PC is the next instruction. `TRAP #n`'s
+        // frame is format $0 on every CPU, but the instruction is one word.
+        let trap = (vector::TRAP_BASE..=47).contains(&vec_num);
+        let after = matches!(
+            vec_num,
+            vector::ZERO_DIVIDE | vector::CHK | vector::TRAPV | vector::TRACE
+        );
+        let frame_pc = self
+            .mem
+            .read_u32(frame.wrapping_add(if m68000 && fault { 10 } else { 2 }));
+        let mut next_only = false;
+        let fpu_vector = matches!(
+            vec_num,
+            vector::LINE_1111 | vector::FP_BSUN
+                ..=vector::FP_UNSUPP_DATA_TYPE | vector::FP_UNIMPLEMENTED_EA
+        );
+        let pc = if fpiar_names_it || (format == Some(2) && fpu_vector) {
             self.cpu.fpiar()
+        } else if format == Some(2) && after {
+            self.mem.read_u32(frame.wrapping_add(8))
+        } else if trap {
+            frame_pc.wrapping_sub(2)
         } else {
-            self.mem.read_u32(sp.wrapping_add(2))
+            next_only = after;
+            frame_pc
         };
+        // The address a bus or address error faulted on, where the frame
+        // has it (the `m68k` crate's frame builders; M68000PRM 6.3).
+        let fault_address = match (fault, m68000, format) {
+            (false, ..) => None,
+            (true, true, _) => Some(2),
+            (true, false, Some(0x2 | 0x4)) => Some(8),
+            (true, false, Some(0x7)) => Some(20),
+            (true, false, Some(0x8)) => Some(10),
+            (true, false, Some(0xA | 0xB)) => Some(16),
+            _ => None,
+        }
+        .map(|offset| self.mem.read_u32(frame.wrapping_add(offset)));
+
         // the second word too: it tells FPU instructions apart
         let (op0, op1) = (self.mem.read_u16(pc), self.mem.read_u16(pc.wrapping_add(2)));
 
         // a Line-F opcode for another coprocessor than the FPU (ID 1)
         if vec_num == vector::LINE_1111 && op0 & 0x0E00 != 0x0200 {
-            return Some((format!("FLine {{ opcode: {op0} }}"), pc));
+            return Some(TrapReport {
+                reason: format!("FLine {{ opcode: {op0} }}"),
+                pc,
+                stacked: 4 + frame_size,
+                sr,
+            });
         }
 
-        let cpu = format!("{:?}", self.cpu.cpu_type())
+        let cpu = format!("{cpu_type:?}")
             .trim_start_matches('M')
             .to_ascii_lowercase();
         // without an FPU, every FPU instruction takes vector 11
@@ -5505,9 +5629,26 @@ impl<C: Cpu + 'static> Runtime<C> {
             format!(
                 "{op0:04x} {op1:04x}: FPU instruction on {cpu} with no FPU (exception vector {vec_num})"
             )
+        } else if next_only {
+            format!(
+                "{what} on {cpu} (exception vector {vec_num}), raised by the instruction before \
+                 {pc:#010x}"
+            )
+        } else if m68000 && fault {
+            // The group 0 frame keeps the opcode word, while its PC is 2
+            // to 10 bytes past the instruction, depending on how far the
+            // 68000 had got (the `m68k` crate's `group0_stacked_pc_68000`).
+            let ir = self.mem.read_u16(frame.wrapping_add(6));
+            format!(
+                "{ir:04x}: {what} on {cpu} (exception vector {vec_num}), by the instruction 2 \
+                 to 10 bytes before {pc:#010x}"
+            )
         } else {
             format!("{op0:04x} {op1:04x}: {what} on {cpu} (exception vector {vec_num})")
         };
+        if let Some(address) = fault_address {
+            reason.push_str(&format!(", accessing {address:#010x}"));
+        }
         // An arithmetic exception whose FPCR enable bit is set is the
         // program's own. One whose bit is clear is an overflow or underflow
         // a 68040 or 68060 takes for the package, or one the program
@@ -5515,18 +5656,32 @@ impl<C: Cpu + 'static> Runtime<C> {
         // instruction): the FPCR is read now, not when it was raised.
         let fpcr = self.cpu.fpu_state().map_or(0, |state| state.fpcr);
         let package = matches!(
-            self.cpu.cpu_type(),
+            cpu_type,
             CpuType::M68040 | CpuType::M68EC040 | CpuType::M68LC040 | CpuType::M68060
+        );
+        let unimplemented = matches!(
+            vec_num,
+            vector::LINE_1111
+                | vector::FP_UNFL
+                | vector::FP_OVFL
+                | vector::FP_UNSUPP_DATA_TYPE
+                | vector::FP_UNIMPLEMENTED_EA
+                | vector::UNIMPLEMENTED_INTEGER
         );
         if arithmetic && fpcr & enable_mask != 0 {
             reason.push_str(&format!(
                 "\nhint: the program enabled this exception in the FPCR (${fpcr:04x}) \
-                 and has no handler for it at vector {vec_num}"
+                 and has no trap handler for it"
             ));
-        } else if !no_fpu && package && !self.cpu.fpsp_emulate() {
+        } else if unimplemented && !no_fpu && package && !self.cpu.fpsp_emulate() {
             reason.push_str("\nhint: --fpsp adds trap handlers equivalent to 680x0.library");
         }
-        Some((reason, pc))
+        Some(TrapReport {
+            reason,
+            pc,
+            stacked: 4 + frame_size,
+            sr,
+        })
     }
 
     /// Runs the guest program to completion, writing anything it prints
@@ -5900,10 +6055,17 @@ impl<C: Cpu + 'static> Runtime<C> {
                         // `Cpu::take_hardware_exception`'s doc comment.
                         // Only report a hard failure if the guest never
                         // installed a handler for it.
-                        // The stub's own ILLEGAL ends an exception the
-                        // guest has no handler for: it is not the guest's
-                        // illegal instruction, whatever its vector 4 holds.
-                        if info.pc != LINE_F_DECLINE_STUB_ADDR
+                        // An exception reached exec's trap entry stub
+                        // for its vector: on to the task's trap code.
+                        if let Some(vec_num) = trap_entry_vector(info.pc) {
+                            self.enter_trap_code(vec_num);
+                            queued_before_trap = None;
+                            continue;
+                        }
+                        // The stubs' own ILLEGALs are not the guest's
+                        // illegal instructions, whatever its vector 4
+                        // holds.
+                        if info.pc != DEFAULT_TRAP_CODE_ADDR
                             && self.cpu.take_hardware_exception(&mut self.mem, info.kind)
                         {
                             // The guest's own exception: a violation its
@@ -5911,10 +6073,29 @@ impl<C: Cpu + 'static> Runtime<C> {
                             queued_before_trap = None;
                             continue;
                         }
-                        let (reason, pc) = (info.pc == LINE_F_DECLINE_STUB_ADDR)
-                            .then(|| self.unimplemented_trap_report())
-                            .flatten()
-                            .unwrap_or_else(|| (format!("{:?}", info.kind), info.pc));
+                        let report = (info.pc == DEFAULT_TRAP_CODE_ADDR)
+                            .then(|| self.trap_code_report())
+                            .flatten();
+                        let (reason, pc) = match report {
+                            Some(TrapReport {
+                                reason,
+                                pc,
+                                stacked,
+                                sr,
+                            }) => {
+                                // Unwound, so a debugger shown the
+                                // instruction sees the stack and SR it ran
+                                // with, not exec's frame.
+                                let sp = self.cpu.address_register(AddressRegister(7));
+                                self.cpu.set_sr(sr);
+                                self.cpu.set_address_register(
+                                    AddressRegister(7),
+                                    sp.wrapping_add(stacked),
+                                );
+                                (reason, pc)
+                            }
+                            None => (format!("{:?}", info.kind), info.pc),
+                        };
                         return Err(RuntimeError::UnexpectedStop { reason, pc });
                     };
 
@@ -6898,7 +7079,7 @@ mod tests {
         //
         // After the fix, this asserts the intended clean outcome
         // instead: an attributable `RuntimeError::UnexpectedStop` for an
-        // illegal instruction, from LINE_F_DECLINE_STUB_ADDR.
+        // illegal instruction, from DEFAULT_TRAP_CODE_ADDR.
         let mut mem = FlatMemory::new(0x2_0000);
         let entry = TRAP_TABLE_END;
         // A generic coprocessor-ID-1 F-line opcode -- same encoding
@@ -6917,7 +7098,6 @@ mod tests {
         );
         // The fix under test: pre-seed vector 11's slot, exactly as
         // main.rs now does at every real Runtime construction site.
-        install_line_f_decline_stub(&mut rt, CpuType::M68060);
 
         let mut out = Vec::new();
         let result = rt.run(&mut out, None);
@@ -6953,7 +7133,7 @@ mod tests {
 
     /// Guest address of vector 11's slot -- `m68k::core::exceptions::
     /// vector::LINE_1111 * 4`, computed the same way
-    /// [`install_line_f_decline_stub`]/`Cpu::
+    /// `install_trap_vectors`/`Cpu::
     /// take_hardware_exception` do, rather than hardcoded independently.
     fn vector_11_slot_addr() -> u32 {
         use m68k::core::exceptions::vector;
@@ -6961,38 +7141,36 @@ mod tests {
     }
 
     #[test]
-    fn before_the_68040_only_the_fpu_exception_vectors_get_the_stub() {
-        // issue #167 (second half): vector 11's slot must stay genuinely
-        // zero before the 68040 -- otherwise a guest program that
-        // installs its own real handler there (a real, common idiom --
-        // e.g. probing for an FPU) would stop seeing genuine 68000
-        // exception semantics. See EXEC_LIBRARY_BASE's "Reserved-region
-        // memory map" doc.
-        for cpu_type in [CpuType::M68000, CpuType::M68020, CpuType::M68030] {
-            let mut rt = runtime_with_program(&[0x4E71]); // NOP, never run
-            install_line_f_decline_stub(&mut rt, cpu_type);
-            assert_eq!(
-                rt.mem.read_u32(vector_11_slot_addr()),
-                0,
-                "vector 11's slot should stay zero for cpu_type={cpu_type:?}"
-            );
-            // The arithmetic exception vectors, which only an FPU takes,
-            // stop the run by name (#560); the 68040/68060 ones stay empty.
-            for vec_num in 48..=54 {
+    fn exec_points_the_exception_vectors_at_its_trap_entry_stubs() {
+        // Vectors 2-63 but the interrupt autovectors 24-31, as AROS's
+        // M68KExceptionInit_10 sets them; the interrupts and the user
+        // vectors stay zero. A guest that installs its own handler (the
+        // FPU-probe idiom) overwrites the stub, as it would exec's.
+        let rt = runtime_with_program(&[0x4E71]); // NOP, never run
+        for vec_num in 2..64 {
+            let slot = rt.mem.read_u32(vec_num * 4);
+            if (24..=31).contains(&vec_num) {
+                assert_eq!(slot, 0, "vector {vec_num}");
+            } else {
                 assert_eq!(
-                    rt.mem.read_u32(vec_num * 4),
-                    LINE_F_DECLINE_STUB_ADDR,
-                    "vector {vec_num}, {cpu_type:?}"
+                    slot,
+                    TRAP_ENTRY_STUBS_ADDR + 2 * vec_num,
+                    "vector {vec_num}"
                 );
-            }
-            for vec_num in [55, 60, 61] {
-                assert_eq!(
-                    rt.mem.read_u32(vec_num * 4),
-                    0,
-                    "vector {vec_num}, {cpu_type:?}"
-                );
+                assert_eq!(rt.mem.read_u16(slot), 0x4AFC, "vector {vec_num}'s stub");
+                assert_eq!(trap_entry_vector(slot), Some(vec_num));
             }
         }
+        assert_eq!(rt.mem.read_u32(64 * 4), 0);
+        assert_eq!(
+            rt.mem
+                .read_u32(EXEC_LIBRARY_BASE + EXEC_BASE_TASKTRAPCODE_OFFSET),
+            DEFAULT_TRAP_CODE_ADDR
+        );
+        assert_eq!(
+            rt.mem.read_u32(rt.current_task() + exectask::TC_TRAPCODE),
+            DEFAULT_TRAP_CODE_ADDR
+        );
     }
 
     /// Runs `words` as a guest on `cpu_type` with an FPU and no
@@ -7014,7 +7192,6 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        install_line_f_decline_stub(&mut rt, cpu_type);
         match rt.run(&mut Vec::new(), None) {
             Err(RuntimeError::UnexpectedStop { reason, pc }) => (reason, pc),
             other => panic!("expected an UnexpectedStop, got {other:?}"),
@@ -7079,7 +7256,6 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        install_line_f_decline_stub(&mut rt, CpuType::M68040);
         rt.mem.write_u32(vector_11_slot_addr(), handler_addr);
         match rt.run(&mut Vec::new(), None) {
             Err(RuntimeError::UnexpectedStop { pc, .. }) => assert_eq!(pc, handler_addr + 2),
@@ -7121,11 +7297,13 @@ mod tests {
                     ..StartConfig::default()
                 },
             );
-            install_line_f_decline_stub(&mut rt, cpu_type);
             match rt.run(&mut Vec::new(), None) {
                 Err(RuntimeError::UnexpectedStop { reason, pc }) => {
                     assert_eq!(pc, entry + 4, "{cpu_type:?}: {reason}");
-                    assert!(reason.contains("Illegal"), "{cpu_type:?}: {reason}");
+                    assert!(
+                        reason.contains("illegal instruction"),
+                        "{cpu_type:?}: {reason}"
+                    );
                 }
                 other => panic!("{cpu_type:?}: expected the ILLEGAL's stop, got {other:?}"),
             }
@@ -7135,7 +7313,7 @@ mod tests {
     #[test]
     fn jump_to_the_stub_without_a_frame_keeps_the_illegal_report() {
         // JMP to the stub: no exception frame to describe
-        let stub = LINE_F_DECLINE_STUB_ADDR;
+        let stub = DEFAULT_TRAP_CODE_ADDR;
         let (reason, pc) =
             unhandled_fpu_trap_reason(CpuType::M68040, &[0x4EF9, (stub >> 16) as u16, stub as u16]);
         assert!(reason.contains("Illegal"), "{reason}");
@@ -7227,7 +7405,6 @@ mod tests {
                         ..StartConfig::default()
                     },
                 );
-                install_line_f_decline_stub(&mut rt, cpu_type);
                 let code = rt.run(&mut Vec::new(), None);
                 assert!(
                     matches!(code, Ok(0)),
@@ -7256,7 +7433,6 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        install_line_f_decline_stub(&mut rt, cpu_type);
         match rt.run(&mut Vec::new(), None) {
             Err(RuntimeError::UnexpectedStop { reason, pc }) => (reason, pc),
             other => panic!("{cpu_type:?}: expected an UnexpectedStop, got {other:?}"),
@@ -7354,6 +7530,288 @@ mod tests {
                 assert_eq!(pc, TRAP_TABLE_END + 10 + at, "{cpu_type:?} {what}");
             }
         }
+    }
+
+    /// Runs `words` on `cpu_type` (with an FPU, which a 68000 ignores).
+    fn run_on(cpu_type: CpuType, words: &[u16]) -> Result<i32, RuntimeError> {
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load_words(&mut mem, entry, words);
+        let mut rt = Runtime::new(
+            M68kCpu::with_config(cpu_type, true),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x100,
+                ..StartConfig::default()
+            },
+        );
+        rt.run(&mut Vec::new(), None)
+    }
+
+    /// `FindTask(NULL)->tc_TrapCode = handler`, the handler at byte offset
+    /// `handler` of the program (16 bytes).
+    fn set_trap_code(handler: u16) -> [u16; 8] {
+        [
+            0x2C78,
+            0x0004, // movea.l 4.w,a6
+            0x93C9, // suba.l a1,a1
+            0x4EAE,
+            0xFEDA, // jsr FindTask(a6)
+            0x2040, // movea.l d0,a0
+            0x43FA,
+            handler - 14, // lea handler(pc),a1
+        ]
+    }
+
+    /// The RKRM's trap handler example ("Exec Tasks", Trap Handlers): a
+    /// task's `tc_TrapCode` gets the exception with its number on top of
+    /// the frame, and returns with `ADDQ.L #4,SP; RTE`. Here it keeps the
+    /// number in D3 for the exit code. Every CPU, as the frame differs.
+    #[test]
+    fn a_tasks_trap_code_gets_the_exception_number_and_returns() {
+        let mut words = set_trap_code(32).to_vec();
+        words.extend_from_slice(&[
+            0x2149, 0x0032, // move.l a1,50(a0)  tc_TrapCode
+            0x7207, // moveq #7,d1
+            0x7400, // moveq #0,d2
+            0x82C2, // divu.w d2,d1
+            0x2003, // move.l d3,d0
+            0x4E75, // rts
+            0x4E71, // nop
+            0x2617, // handler: move.l (sp),d3
+            0x588F, // addq.l #4,sp
+            0x4E73, // rte
+        ]);
+        assert_eq!(words.len() * 2 - 6, 32);
+        for cpu_type in [
+            CpuType::M68000,
+            CpuType::M68010,
+            CpuType::M68020,
+            CpuType::M68030,
+            CpuType::M68040,
+            CpuType::M68060,
+        ] {
+            let code = run_on(cpu_type, &words).unwrap_or_else(|e| panic!("{cpu_type:?}: {e:?}"));
+            assert_eq!(code, 5, "{cpu_type:?}: the divide-by-zero vector");
+        }
+    }
+
+    /// A trap code that does not handle an exception passes it on to the
+    /// one it replaced with the number still on the stack (the RKRM
+    /// example's `notdiv0`), here `ExecBase.TaskTrapCode`, which stops the
+    /// run at the `TRAP` itself: the frame has only the next instruction.
+    #[test]
+    fn a_trap_code_passing_an_exception_on_reaches_the_default() {
+        let mut words = set_trap_code(24).to_vec();
+        words.extend_from_slice(&[
+            0x2149, 0x0032, // move.l a1,50(a0)  tc_TrapCode
+            0x4E43, // trap #3, at +20
+            0x4E75, // rts
+            0x2078, 0x0004, // handler: movea.l 4.w,a0
+            0x2F28, 0x0130, // move.l 304(a0),-(sp)  TaskTrapCode
+            0x4E75, // rts
+        ]);
+        for cpu_type in [CpuType::M68000, CpuType::M68030] {
+            match run_on(cpu_type, &words) {
+                Err(RuntimeError::UnexpectedStop { reason, pc }) => {
+                    assert_eq!(pc, TRAP_TABLE_END + 20, "{cpu_type:?}");
+                    assert!(
+                        reason.starts_with("4e43 4e75: TRAP #3 on ")
+                            && reason.contains("(exception vector 35)"),
+                        "{cpu_type:?}: {reason}"
+                    );
+                }
+                other => panic!("{cpu_type:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// A program that sets its `tc_TrapCode` to NULL gets
+    /// `ExecBase.TaskTrapCode`, as AROS's `M68KExceptionAction` falls
+    /// back. Divide by zero on a 68000 stacks only the next instruction,
+    /// which the report says; a 68020's format $2 frame has the DIVU.
+    #[test]
+    fn a_null_trap_code_falls_back_to_the_systems() {
+        let words = [
+            0x2C78, 0x0004, // movea.l 4.w,a6
+            0x93C9, // suba.l a1,a1
+            0x4EAE, 0xFEDA, // jsr FindTask(a6)
+            0x2040, // movea.l d0,a0
+            0x42A8, 0x0032, // clr.l 50(a0)  tc_TrapCode
+            0x7207, // moveq #7,d1
+            0x7400, // moveq #0,d2
+            0x82C2, // divu.w d2,d1, at +20
+            0x4E75, // rts
+        ];
+        let entry = TRAP_TABLE_END;
+        let (reason, pc) = match run_on(CpuType::M68000, &words) {
+            Err(RuntimeError::UnexpectedStop { reason, pc }) => (reason, pc),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(pc, entry + 22);
+        assert_eq!(
+            reason,
+            format!(
+                "integer divide by zero on 68000 (exception vector 5), raised by the \
+                 instruction before {:#010x}",
+                entry + 22
+            )
+        );
+        let (reason, pc) = match run_on(CpuType::M68020, &words) {
+            Err(RuntimeError::UnexpectedStop { reason, pc }) => (reason, pc),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(pc, entry + 20);
+        assert_eq!(
+            reason,
+            "82c2 4e75: integer divide by zero on 68020 (exception vector 5)"
+        );
+    }
+
+    /// The stop unwinds exec's frame and the exception number, so a
+    /// debugger shown the failing instruction sees the stack pointer and
+    /// SR it ran with.
+    #[test]
+    fn a_stop_at_the_default_trap_code_unwinds_the_exception_frame() {
+        let words = [
+            0x44FC, 0x0005, // move #5,ccr  (Z and C)
+            0x4AFC, // illegal, at +4
+        ];
+        for cpu_type in [CpuType::M68000, CpuType::M68030, CpuType::M68060] {
+            let mut mem = FlatMemory::new(0x2_0000);
+            let entry = TRAP_TABLE_END;
+            load_words(&mut mem, entry, &words);
+            let mut rt = Runtime::new(
+                M68kCpu::with_config(cpu_type, true),
+                mem,
+                StartConfig {
+                    entry,
+                    load_end: entry + 0x100,
+                    ..StartConfig::default()
+                },
+            );
+            let sp = rt.cpu.address_register(AddressRegister(7));
+            let sr = rt.cpu.sr();
+            match rt.run(&mut Vec::new(), None) {
+                Err(RuntimeError::UnexpectedStop { reason, pc }) => {
+                    assert_eq!(pc, entry + 4, "{cpu_type:?}: {reason}");
+                    assert!(
+                        reason.contains("illegal instruction"),
+                        "{cpu_type:?}: {reason}"
+                    );
+                }
+                other => panic!("{cpu_type:?}: {other:?}"),
+            }
+            assert_eq!(
+                rt.cpu.address_register(AddressRegister(7)),
+                sp,
+                "{cpu_type:?}"
+            );
+            assert_eq!(rt.cpu.sr(), (sr & !0x1F) | 0x05, "{cpu_type:?}");
+        }
+    }
+
+    /// A small number on the stack is not an exception number unless the
+    /// frame under it is of that vector (68010 on): a guest that pushes 5
+    /// and jumps to `TaskTrapCode` gets the plain stop at the stub, not
+    /// a divide-by-zero report built from unrelated stack words.
+    #[test]
+    fn a_jump_to_the_default_trap_code_with_a_number_pushed_is_not_a_report() {
+        let stub = DEFAULT_TRAP_CODE_ADDR;
+        let words = [
+            0x4878,
+            0x0005, // pea 5.w
+            0x4EF9,
+            (stub >> 16) as u16,
+            stub as u16, // jmp stub
+        ];
+        match run_on(CpuType::M68030, &words) {
+            Err(RuntimeError::UnexpectedStop { reason, pc }) => {
+                assert!(reason.starts_with("Illegal"), "{reason}");
+                assert_eq!(pc, stub);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// With `tc_TrapCode` and `ExecBase.TaskTrapCode` both cleared, real
+    /// exec would jump to address 0; here the default's report names the
+    /// exception instead.
+    #[test]
+    fn cleared_trap_codes_still_name_the_exception() {
+        let words = [
+            0x2C78, 0x0004, // movea.l 4.w,a6
+            0x42AE, 0x0130, // clr.l 304(a6)  TaskTrapCode
+            0x93C9, // suba.l a1,a1
+            0x4EAE, 0xFEDA, // jsr FindTask(a6)
+            0x2040, // movea.l d0,a0
+            0x42A8, 0x0032, // clr.l 50(a0)  tc_TrapCode
+            0x4E43, // trap #3, at +20
+            0x4E75, // rts
+        ];
+        match run_on(CpuType::M68020, &words) {
+            Err(RuntimeError::UnexpectedStop { reason, pc }) => {
+                assert_eq!(pc, TRAP_TABLE_END + 20, "{reason}");
+                assert!(reason.contains("TRAP #3"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An odd longword read is an address error on a 68000; the report
+    /// names the instruction and the address from the group 0 frame.
+    #[test]
+    fn a_68000_address_error_names_the_opcode_and_address() {
+        let words = [
+            0x2039, 0x0001, 0x0001, // move.l $10001,d0
+            0x4E75, // rts
+        ];
+        match run_on(CpuType::M68000, &words) {
+            Err(RuntimeError::UnexpectedStop { reason, pc }) => {
+                let after = TRAP_TABLE_END + 6;
+                assert_eq!(
+                    reason,
+                    format!(
+                        "2039: address error on 68000 (exception vector 3), by the instruction \
+                         2 to 10 bytes before {after:#010x}, accessing 0x00010001"
+                    )
+                );
+                assert_eq!(pc, after);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The 68000's group 0 frame keeps SR at offset 8: the unwind takes it
+    /// from there and drops all 14 bytes.
+    #[test]
+    fn a_68000_address_error_unwinds_its_group_0_frame() {
+        let words = [
+            0x44FC, 0x0004, // move #4,ccr  (Z)
+            0x2039, 0x0001, 0x0001, // move.l $10001,d0
+            0x4E75, // rts
+        ];
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load_words(&mut mem, entry, &words);
+        let mut rt = Runtime::new(
+            M68kCpu::with_config(CpuType::M68000, false),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x100,
+                ..StartConfig::default()
+            },
+        );
+        let sp = rt.cpu.address_register(AddressRegister(7));
+        let sr = rt.cpu.sr();
+        assert!(matches!(
+            rt.run(&mut Vec::new(), None),
+            Err(RuntimeError::UnexpectedStop { .. })
+        ));
+        assert_eq!(rt.cpu.address_register(AddressRegister(7)), sp);
+        assert_eq!(rt.cpu.sr(), (sr & !0x1F) | 0x04);
     }
 
     /// The stub's `ILLEGAL` is not the program's: a program with its own
@@ -7568,12 +8026,12 @@ mod tests {
     }
 
     #[test]
-    fn guest_installed_fpu_handler_runs_instead_of_the_decline_stub() {
+    fn guest_installed_fpu_handler_runs_instead_of_the_trap_entry_stub() {
         // issue #167 (second half): a guest program that installs its
         // own real handler at vector 11's slot *before* triggering the
         // 68060 FPU-disabled exception (the real "probe for an FPU"
         // idiom) must have that handler run, not this runtime's own
-        // pre-seeded decline stub -- the pre-seed happens once at setup
+        // pre-seeded trap entry stub -- the pre-seed happens once at setup
         // time, strictly before the guest's own code runs, so an
         // ordinary later guest write simply overwrites it like any
         // other guest memory write.
@@ -7583,9 +8041,9 @@ mod tests {
         let words = [0xF200, 0x0000];
         // A tiny "handler", placed well clear of the entry program: a
         // distinctive moveq #0x42,d0 then an ILLEGAL opcode of its own
-        // (at an address distinct from LINE_F_DECLINE_STUB_ADDR),
+        // (at an address distinct from DEFAULT_TRAP_CODE_ADDR),
         // so a successful run is observable both by D0's value and by
-        // the trap's own pc differing from the decline stub's address.
+        // the trap's own pc differing from the default trap code's address.
         let handler_addr = entry + 0x20;
 
         let mut mem = FlatMemory::new(0x2_0000);
@@ -7604,7 +8062,6 @@ mod tests {
         );
         // First, the pre-seed this issue's fix installs (what every real
         // Runtime construction site does)...
-        install_line_f_decline_stub(&mut rt, CpuType::M68060);
         // ...then the guest's own real handler overwrites it, exactly as
         // an ordinary guest write would during startup/FPU-probing.
         rt.mem.write_u32(vector_11_slot_addr(), handler_addr);
@@ -7617,12 +8074,12 @@ mod tests {
                 assert_eq!(
                     pc,
                     handler_addr + 2,
-                    "expected the trap to come from the guest's own handler, not the decline stub"
+                    "expected the trap to come from the guest's own handler, not the default trap code"
                 );
-                assert_ne!(pc, LINE_F_DECLINE_STUB_ADDR);
+                assert_ne!(pc, DEFAULT_TRAP_CODE_ADDR);
                 assert!(
-                    reason.contains("Illegal"),
-                    "expected an Illegal-instruction trap, got {reason:?}"
+                    reason.contains("illegal instruction"),
+                    "expected an illegal-instruction trap, got {reason:?}"
                 );
             }
             other => panic!("expected the guest handler's own Illegal trap, got {other:?}"),
@@ -7861,7 +8318,6 @@ mod tests {
         let mut mem = FlatMemory::new(0x2_0000);
         load_words(&mut mem, entry, &words);
         load_words(&mut mem, handler_addr, &handler_words);
-        mem.write_u32(11 * 4, handler_addr); // vector 11 = LINE_1111 (F-line)
 
         let mut rt = Runtime::new(
             M68kCpu::new(),
@@ -7873,6 +8329,9 @@ mod tests {
                 ..StartConfig::default()
             },
         );
+        // vector 11 = LINE_1111 (F-line), over exec's entry stub, as a
+        // guest's own write at startup would be
+        rt.mem.write_u32(11 * 4, handler_addr);
 
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
@@ -7884,8 +8343,8 @@ mod tests {
 
     #[test]
     fn fline_trap_with_no_handler_installed_reports_unexpected_stop() {
-        // Same F-line opcode, but no handler installed at vector 11
-        // (left 0) -- must fail cleanly rather than jumping to address 0.
+        // Same F-line opcode, but no handler of the guest's own at vector
+        // 11: exec's default trap code stops the run, naming it.
         let words = [0xF200u16, 0x4E75];
         let mut rt = runtime_with_program(&words);
 
@@ -7893,7 +8352,10 @@ mod tests {
         let err = rt.run(&mut out, None).unwrap_err();
         match err {
             RuntimeError::UnexpectedStop { reason, .. } => {
-                assert!(reason.contains("FLine"), "unexpected reason: {reason}");
+                assert_eq!(
+                    reason,
+                    "f200 4e75: FPU instruction on 68000 with no FPU (exception vector 11)"
+                );
             }
             other => panic!("expected UnexpectedStop, got {other:?}"),
         }
@@ -9070,11 +9532,21 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        // Before the guest writes anything, all of vectors 2-255 are
+        // Before the guest writes anything, vectors 2-63 but the
+        // interrupts hold exec's trap entry stubs, and the rest are
         // genuinely zero (not the "unknown call" sentinel), up to the
         // address the runtime's own cells start at.
         for vector in 2..256u32 {
-            assert_eq!(rt.memory().read_u32(vector * 4), 0, "vector {vector}");
+            let expected = if vector < 64 && !(24..=31).contains(&vector) {
+                TRAP_ENTRY_STUBS_ADDR + 2 * vector
+            } else {
+                0
+            };
+            assert_eq!(
+                rt.memory().read_u32(vector * 4),
+                expected,
+                "vector {vector}"
+            );
         }
         assert_eq!(TRAP_TABLE_BASE, 256 * 4);
         let mut out = Vec::new();

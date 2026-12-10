@@ -104,7 +104,7 @@ use std::process::ExitCode;
 use clap::{ArgAction, Parser, ValueHint};
 
 use volamos_core::backend::{CpuType, M68kCpu, TRAP_TABLE_END, address_mask, addressable_bytes};
-use volamos_core::dispatch::{Runtime, StartConfig, TraceEvent, install_line_f_decline_stub};
+use volamos_core::dispatch::{Runtime, StartConfig, TraceEvent};
 use volamos_core::exectask::install_host_break_handler;
 use volamos_core::loader::Location;
 use volamos_core::memory::{DcacheGeometry, FlatMemory, MemWaitCosts};
@@ -3408,7 +3408,7 @@ fn check_ram_addressable(ram_size: u32, cpu_type: CpuType) -> Result<(), String>
 ///   a harmless no-op, and an explicit `--cpu 68060 --no-fpu` keeps
 ///   `fpu_present = false` -- the FPU-less 68LC060/68EC060, which the
 ///   `m68k` crate models directly through this flag (unlike the 68040)
-///   and which issue #167's vector-11 decline stub makes fail cleanly
+///   and which exec's default trap code (ExecBase.TaskTrapCode) makes fail cleanly
 ///   rather than crash.
 /// - Every other model: `fpu` defaults to `false`, exactly as before.
 fn resolve_cpu_and_fpu(cpu_type: Option<CpuType>, fpu: Option<bool>) -> (CpuType, bool, bool) {
@@ -3641,13 +3641,6 @@ fn build_nested_runtime(
     cpu.set_emulate_unimplemented_060(fpsp_emulate);
     cpu.set_emulate_unimplemented_040(fpsp_emulate);
     let mut runtime = Runtime::new(cpu, mem, config);
-    // issue #167 (second half): a nested System()/Execute() run builds
-    // its own independent CpuCore/FlatMemory, so it needs this pre-seed
-    // exactly as much as the top-level run does -- see
-    // install_line_f_decline_stub's doc for why this has to
-    // run after Runtime::new (its own sentinel prefill would otherwise
-    // clobber a write made beforehand).
-    install_line_f_decline_stub(&mut runtime, cpu_type);
     // A nested System()/Execute() run is still the real CLI process --
     // see Runtime::enable_host_break_folding's doc (issue #210).
     runtime.enable_host_break_folding();
@@ -3892,12 +3885,6 @@ fn build_runtime_with_vfs(
     vfs_config: Option<VfsConfig>,
 ) -> Result<Runtime<M68kCpu>, String> {
     let mut runtime = Runtime::new(cpu, mem, config);
-    // issue #167 (second half): both of run()'s loading strategies reach
-    // Runtime::new through here, so one call covers them both -- see
-    // install_line_f_decline_stub's doc for why this has to
-    // run after Runtime::new (its own sentinel prefill would otherwise
-    // clobber a write made beforehand).
-    install_line_f_decline_stub(&mut runtime, opts.cpu_type);
     // Only the real CLI opts into folding a host SIGINT/SIGTERM into the
     // guest's SIGBREAKF_CTRL_C (issue #210) -- see
     // Runtime::enable_host_break_folding's doc for why this is opt-in
@@ -5922,7 +5909,7 @@ mod tests {
         // 68LC060/68EC060 (the m68k crate models it directly through
         // fpu_present, unlike the 68040) -- fpu resolves false, no
         // substitution (there's no separate CpuType to substitute to),
-        // and issue #167's vector-11 decline stub keeps it failing
+        // and exec's default trap code keeps it failing
         // cleanly.
         let opts = parse_args(args(&["--cpu", "68060", "--no-fpu", "prog"])).unwrap();
         assert_eq!(opts.cpu_type, CpuType::M68060);
@@ -7105,9 +7092,8 @@ mod tests {
     /// `i32` return collapses every construction failure *and* every
     /// runtime error to `-1`, which would make this fix unobservable at
     /// that boundary. [`build_nested_runtime`] factors out exactly the
-    /// steps `run_nested_program` performs (including the
-    /// `install_line_f_decline_stub` call this test is about),
-    /// so this exercises the real nested-run construction path, not a
+    /// steps `run_nested_program` performs (including `Runtime::new`'s
+    /// trap vectors, which this test is about), so this exercises the real nested-run construction path, not a
     /// re-implementation of it.
     #[test]
     fn nested_runtime_68060_no_fpu_gets_a_clean_trap_not_the_continuation_stub() {
@@ -7144,7 +7130,7 @@ mod tests {
         match result {
             Err(volamos_core::dispatch::RuntimeError::UnexpectedStop { reason, pc }) => {
                 // the opcode words in the reason are read at pc
-                assert_ne!(pc, volamos_core::dispatch::LINE_F_DECLINE_STUB_ADDR);
+                assert_ne!(pc, volamos_core::dispatch::DEFAULT_TRAP_CODE_ADDR);
                 assert_eq!(
                     reason,
                     "f200 0000: FPU instruction on 68060 with no FPU (exception vector 11)"

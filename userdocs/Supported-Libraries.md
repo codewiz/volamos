@@ -341,8 +341,26 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   hanging), so tasks started with `CreateNewProc` can pass messages.
 - Traps: `AllocTrap`/`FreeTrap` keep the task's `tc_TrapAlloc`, where
   `TRAP #15` is reserved from the start (`ExecBase.TaskTrapAlloc`), and
-  `AllocTrap(-1)` hands out the highest free trap, as on AmigaOS. A
-  `TRAP` instruction is not delivered to `tc_TrapCode`.
+  `AllocTrap(-1)` hands out the highest free trap, as on AmigaOS. A CPU
+  exception the program has no handler for in the vector table goes to
+  the task's trap code, `tc_TrapCode`, as on exec: integer divide by
+  zero, `CHK`, `TRAPV`, `TRAP #n`, illegal and Line-F instructions,
+  address and bus errors, and FPU exceptions. The trap code finds the
+  exception number on top of the stack, above the CPU's exception
+  frame, and returns with `ADDQ.L #4,SP` and `RTE`, or passes the
+  exception on to the trap code it replaced. Every task starts with
+  `ExecBase.TaskTrapCode`, and `AddTask` gives a task with a NULL
+  `tc_TrapCode` that one too. Where AmigaOS's default trap code puts up
+  a Software Failure alert, volamos's stops the run and names the
+  exception and the instruction that raised it:
+
+  ```console
+  $ volamos --cpu 68020 div0
+  volamos: div0: unexpected CPU stop at 0x00003eee: 4c57 0800: integer divide by zero on 68020 (exception vector 5)
+  ```
+
+  The interrupt vectors (24-31) are not routed: volamos raises no
+  interrupts.
 - Tasks and signals: `FindTask`/`SetSignal`/`SetExcept`/`Wait`/
   `Signal`/`AllocSignal`/`FreeSignal`/`Forbid`/`Permit`/`SetTaskPri`,
   including host `SIGINT`/`SIGTERM` delivered to the guest as

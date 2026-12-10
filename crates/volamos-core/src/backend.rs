@@ -96,16 +96,15 @@ pub const TRAP_TABLE_BASE: u32 = 0x0400;
 /// padding word, rounded up to keep [`TRAP_TABLE_END`] 4-byte aligned,
 /// which the heap-start rounding in `crate::dispatch::Runtime::new`'s
 /// own doc relies on -- no library involved at all) from `0x2C00` for
-/// [`crate::dispatch::LINE_F_DECLINE_STUB_ADDR`] (issue #167's
-/// second half): the fixed-address stub pre-seeded into the slots of
-/// vectors 48-54 on every CPU (#560) and 11, 55, 60 and 61 on a
-/// 68040/68060, so the `m68k` crate's
-/// internal FPU-disabled, unimplemented-instruction and nonmaskable
-/// overflow/underflow exception delivery (which bypasses
-/// [`Cpu::take_hardware_exception`] entirely -- see that constant's doc
-/// for the full mechanism) lands on a clean trap instead of falling
-/// through the deliberately-zeroed exception-vector-table span into
-/// [`crate::dispatch::CONTINUATION_STUB_ADDR`] by accident -- and
+/// [`crate::dispatch::DEFAULT_TRAP_CODE_ADDR`] (issue #167's
+/// second half): first a stub put straight into FPU exception vectors'
+/// slots, so the `m68k` crate's internal exception delivery (which
+/// bypasses [`Cpu::take_hardware_exception`] entirely) landed on a clean
+/// trap instead of falling through the then-zeroed exception-vector-table
+/// span into [`crate::dispatch::CONTINUATION_STUB_ADDR`] by accident, and
+/// now exec's default trap code, `ExecBase.TaskTrapCode`, which every
+/// vector's trap entry stub leads to (see
+/// `crate::dispatch::TRAP_ENTRY_STUBS_ADDR`) -- and
 /// finally once more from `0x2C04` for `battclock.resource`'s real base
 /// (see `crate::dispatch::BATTCLOCK_RESOURCE_BASE`), a `0x200` chunk
 /// like the library bases before it, which pushes those two

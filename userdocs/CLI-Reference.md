@@ -604,9 +604,10 @@ if the guest never installed its own FPU handler (the ordinary case
 for `-m68020-60 -m68881`-compiled code, which assumes the FPU just
 exists), it used to land on whatever garbage happened to be at the
 real vector-11 slot, surfacing as a baffling "continuation stub
-trapped ... with no pending continuation." That slot is now pre-seeded
-with a dedicated stub, so this reports a clean stop that names the
-instruction:
+trapped ... with no pending continuation." The exception now goes
+through exec's trap handling, to the task's trap code (see
+[exec.library's traps](Supported-Libraries.md#execlibrary)), whose
+default reports a clean stop that names the instruction:
 
 ```console
 $ volamos --cpu 68060 --no-fpu a-68060-fpu-binary
@@ -616,25 +617,24 @@ volamos: a-68060-fpu-binary: unexpected CPU stop at 0x00002c02: f200 0000: FPU i
 A guest that installs its own real FPU-probe handler before executing
 any FPU instruction (the common "catch the exception, fall back to
 software float" idiom) is unaffected — that write simply overwrites
-the pre-seeded stub like any other guest memory write.
+exec's entry in the vector table like any other guest memory write.
 
 A program can also ask the FPU to trap on a floating-point exception,
 by setting its enable bit in the FPCR: divide by zero, operand error,
 overflow, underflow, inexact result, signaling NaN, or branch on
-unordered. Any FPU takes it, a 68881/68882 too. On AmigaOS the
-exception goes to the task's trap handler (`tc_TrapCode`), whose default
-puts up an alert. volamos does not deliver CPU exceptions to
-`tc_TrapCode`, so the run stops instead and names the exception and the
-instruction that raised it:
+unordered. Any FPU takes it, a 68881/68882 too. As on AmigaOS, the
+exception goes to the task's trap code (`tc_TrapCode`). Where AmigaOS's
+default puts up an alert, volamos's stops the run and names the
+exception and the instruction that raised it:
 
 ```console
 $ volamos --cpu 68030 --fpu a-program-that-enables-dz
 volamos: a-program-that-enables-dz: unexpected CPU stop at 0x00003ee2: f22f 5420: floating-point divide by zero on 68030 (exception vector 50)
-hint: the program enabled this exception in the FPCR ($0400) and has no handler for it at vector 50
+hint: the program enabled this exception in the FPCR ($0400) and has no trap handler for it
 ```
 
-A program that writes its own handler into the exception vector
-itself gets the exception. An overflow or underflow on a 68040 or 68060
+A program with its own trap code, or its own handler in the exception
+vector, gets the exception. An overflow or underflow on a 68040 or 68060
 without `--fpsp` stops whether enabled or not; see
 [`--fpsp`](#-fpsp).
 

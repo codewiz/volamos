@@ -55,13 +55,15 @@
 //!                                       CheckSignal/host-break folding)
 //!     ULONG  tc_SigExcept;        +30  MAINTAINED (SetExcept; never
 //!                                       actually delivered -- see below)
-//!     UWORD  tc_TrapAlloc;        +34  MAINTAINED (AllocTrap/FreeTrap; a
-//!                                       TRAP is not delivered to tc_TrapCode)
+//!     UWORD  tc_TrapAlloc;        +34  MAINTAINED (AllocTrap/FreeTrap)
 //!     UWORD  tc_TrapAble;         +36  (never written; stays 0)
 //!     APTR   tc_ExceptData;       +38  (never written; stays 0)
 //!     APTR   tc_ExceptCode;       +42  (never written; stays 0)
 //!     APTR   tc_TrapData;         +46  (never written; stays 0)
-//!     APTR   tc_TrapCode;         +50  (never written; stays 0)
+//!     APTR   tc_TrapCode;         +50  ExecBase.TaskTrapCode at creation
+//!                                       (AddTask: if NULL); READ when a
+//!                                       CPU exception reaches exec's trap
+//!                                       entry stubs
 //!     APTR   tc_SPReg;            +54  READ by AddTask (where the new
 //!                                       task's initial stack starts);
 //!                                       never written -- suspended
@@ -308,9 +310,14 @@ pub const TC_SIGRECVD: u32 = 26;
 /// [`set_except_handler`]; never actually delivered -- see module docs.
 pub const TC_SIGEXCEPT: u32 = 30;
 /// `tc_TrapAlloc`: `UWORD`, offset 34, bit N for `TRAP #N`. Maintained by
-/// [`alloc_trap_handler`]/[`free_trap_handler`]; a `TRAP` instruction is
-/// not delivered to `tc_TrapCode`.
+/// [`alloc_trap_handler`]/[`free_trap_handler`]. As on AmigaOS it does not
+/// filter anything: a `TRAP #n` reaches `tc_TrapCode` either way.
 pub const TC_TRAPALLOC: u32 = 34;
+/// `tc_TrapCode`: `APTR`, offset 50 -- the task's trap code, which every
+/// CPU exception with no handler of its own in the vector table reaches
+/// (see `crate::dispatch::TRAP_ENTRY_STUBS_ADDR`). A task starts with
+/// `ExecBase.TaskTrapCode`; `AddTask` fills a NULL one in from there.
+pub const TC_TRAPCODE: u32 = 50;
 /// `tc_SPReg`: `APTR`, offset 54 -- the task's saved stack pointer. Only
 /// read by this module, by [`add_task_handler`]: `AddTask` builds the new
 /// task's initial stack "starting at the SPREG location specified in the
@@ -1007,6 +1014,11 @@ pub fn create_current_task<M: AddressSpace>(
     // #15 in tc_TrapAlloc.
     mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
     mem.write_u16(task + TC_TRAPALLOC, TRAP_SYSTEM_RESERVED);
+    // exec's TaskTrapCode, which a program may have replaced
+    let trap_code = mem.read_u32(
+        crate::dispatch::EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_TASKTRAPCODE_OFFSET,
+    );
+    mem.write_u32(task + TC_TRAPCODE, trap_code);
 
     // tc_SPLower/tc_SPUpper: this run's actual stack region bounds (see
     // this function's doc).
@@ -1179,6 +1191,11 @@ fn create_task<M: AddressSpace>(
 
     mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
     mem.write_u16(task + TC_TRAPALLOC, TRAP_SYSTEM_RESERVED);
+    // exec's TaskTrapCode, which a program may have replaced
+    let trap_code = mem.read_u32(
+        crate::dispatch::EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_TASKTRAPCODE_OFFSET,
+    );
+    mem.write_u32(task + TC_TRAPCODE, trap_code);
     mem.write_u32(task + TC_SPLOWER, sp_lower);
     mem.write_u32(task + TC_SPUPPER, sp_upper);
     init_msg_port_fields(mem, task + PR_MSGPORT_OFFSET, task);
@@ -2331,6 +2348,14 @@ fn add_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         == 0
     {
         crate::execlist::init_list_header(ctx.mem, task + TC_MEMENTRY);
+    }
+    // A NULL tc_TrapCode gets the system's (AROS rom/exec/newaddtask.c:
+    // `task->tc_TrapCode = SysBase->TaskTrapCode`).
+    if ctx.mem.read_u32(task + TC_TRAPCODE) == 0 {
+        let default = ctx.mem.read_u32(
+            crate::dispatch::EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_TASKTRAPCODE_OFFSET,
+        );
+        ctx.mem.write_u32(task + TC_TRAPCODE, default);
     }
 
     // The outermost return address, at tc_SPReg: finalPC, or exec's
@@ -4196,6 +4221,11 @@ mod tests {
             mem.read_u32(layout.tcb + TC_MEMENTRY + crate::execlist::LH_HEAD),
             layout.tcb + TC_MEMENTRY + crate::execlist::LH_TAIL,
             "a zeroed tc_MemEntry is NewList'ed by AddTask"
+        );
+        assert_eq!(
+            mem.read_u32(layout.tcb + TC_TRAPCODE),
+            crate::dispatch::DEFAULT_TRAP_CODE_ADDR,
+            "a NULL tc_TrapCode gets ExecBase.TaskTrapCode"
         );
         assert_eq!(
             mem.read_u32(layout.stack_upper - 4),
