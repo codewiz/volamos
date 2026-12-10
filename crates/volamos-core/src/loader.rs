@@ -37,7 +37,8 @@
 //! i.e. the patched longword becomes the *displacement* from the patch site
 //! to the target, not the target's absolute address. See
 //! [`RelocKind::PcRelative`]. Both checked on AmigaOS 3.2.3 (Kickstart
-//! 47.115) with `fixtures/relreloc32`.
+//! 47.115) with `fixtures/relreloc32`. A load file with the `uint32` list
+//! fails with [`LoadError::RelReloc32LongList`].
 //!
 //! `HUNK_NAME` (0x3E8), `HUNK_SYMBOL` (0x3F0) and `HUNK_DEBUG` (0x3F1)
 //! blocks are recognized wherever a hunk boundary allows one to appear --
@@ -295,6 +296,13 @@ pub enum LoadError {
     /// A `HUNK_RELOC32` entry's offset falls outside the referencing
     /// hunk's own bounds.
     RelocOffsetOutOfRange { hunk_index: usize, offset: u32 },
+    /// A `HUNK_RELRELOC32` list with 32-bit entries, as AROS' elf2hunk
+    /// wrote from November 2019 to January 2020. `LoadSeg` reads 16-bit
+    /// entries in a load file, so it can't load such a file. Told apart
+    /// by the first longword: in 1..=0xFFFF it is a 32-bit count, while a
+    /// 16-bit list never starts with a zero count followed by a non-zero
+    /// word.
+    RelReloc32LongList { hunk_index: usize },
     /// The file declares zero hunks.
     NoHunks,
     /// The hunks' declared sizes together don't fit in the address space
@@ -346,6 +354,12 @@ impl std::fmt::Display for LoadError {
             LoadError::RelocOffsetOutOfRange { hunk_index, offset } => write!(
                 f,
                 "hunk {hunk_index}: HUNK_RELOC32 offset {offset:#x} is outside the hunk"
+            ),
+            LoadError::RelReloc32LongList { hunk_index } => write!(
+                f,
+                "hunk {hunk_index}: HUNK_RELRELOC32 has 32-bit entries, which AmigaOS can't \
+                 load: a load file needs 16-bit ones (the elf2hunk of Nov 2019 to Jan 2020 \
+                 wrote 32-bit ones)"
             ),
             LoadError::NoHunks => write!(f, "hunk file declares zero hunks"),
             LoadError::OutOfMemory { needed } => write!(
@@ -1405,6 +1419,11 @@ fn parse_node(r: &mut Reader<'_>) -> Result<(HeaderInfo, Vec<Hunk>), LoadError> 
                 // `HUNK_RELRELOC32` section.
                 HUNK_DREL32 | HUNK_RELOC32SHORT | HUNK_RELRELOC32 => {
                     let kind = if block_type == HUNK_RELRELOC32 {
+                        let first = r.read_u32()?;
+                        if (1..=0xFFFF).contains(&first) {
+                            return Err(LoadError::RelReloc32LongList { hunk_index });
+                        }
+                        r.unread_u32();
                         RelocKind::PcRelative
                     } else {
                         RelocKind::Absolute
@@ -2106,6 +2125,41 @@ mod tests {
             "PC-relative displacement, not absolute address"
         );
         assert_eq!(mem.read_u32(0x108), 0xDEAD_BEEF);
+    }
+
+    /// A `HUNK_RELRELOC32` list with `HUNK_RELOC32`'s 32-bit entries is
+    /// rejected with an error that says so, rather than read as an empty
+    /// 16-bit list followed by a target hunk number taken for a block type.
+    #[test]
+    fn relreloc32_with_32_bit_entries_is_rejected() {
+        let mut buf = Vec::new();
+        push_u32(&mut buf, HUNK_HEADER);
+        push_u32(&mut buf, 0);
+        push_u32(&mut buf, 2);
+        push_u32(&mut buf, 0);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 1); // hunk 0 size: 1 longword
+        push_u32(&mut buf, 1); // hunk 1 size: 1 longword
+
+        push_u32(&mut buf, HUNK_CODE);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 0);
+        push_u32(&mut buf, HUNK_RELRELOC32);
+        push_u32(&mut buf, 1); // one offset
+        push_u32(&mut buf, 1); // target hunk 1
+        push_u32(&mut buf, 0); // offset 0
+        push_u32(&mut buf, 0); // end of groups
+        push_u32(&mut buf, HUNK_END);
+
+        push_u32(&mut buf, HUNK_DATA);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 0xDEAD_BEEF);
+        push_u32(&mut buf, HUNK_END);
+
+        assert_eq!(
+            parse(&buf).unwrap_err(),
+            LoadError::RelReloc32LongList { hunk_index: 0 }
+        );
     }
 
     #[test]
