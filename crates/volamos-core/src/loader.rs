@@ -301,9 +301,11 @@ pub enum LoadError {
     /// A `HUNK_RELRELOC32` list with 32-bit entries, as AROS' elf2hunk
     /// wrote from November 2019 to January 2020. `LoadSeg` reads 16-bit
     /// entries in a load file, so it can't load such a file. Told apart
-    /// by the first longword: in 1..=0xFFFF it is a 32-bit count, while a
-    /// 16-bit list never starts with a zero count followed by a non-zero
-    /// word.
+    /// by the first longword when the list's first group has fewer than
+    /// 65536 entries: in 1..=0xFFFF it is a 32-bit count, while a 16-bit
+    /// list never starts with a zero count followed by a non-zero word. A
+    /// larger first group looks like the start of a 16-bit list, the count
+    /// in its high word, and is read as one.
     RelReloc32LongList { hunk_index: usize },
     /// The file declares zero hunks.
     NoHunks,
@@ -1102,12 +1104,18 @@ impl<'a> Reader<'a> {
     }
 
     fn read_u32(&mut self) -> Result<u32, LoadError> {
+        let value = self.peek_u32()?;
+        self.pos += 4;
+        Ok(value)
+    }
+
+    /// Reads the next big-endian longword without moving past it.
+    fn peek_u32(&self) -> Result<u32, LoadError> {
         let end = self.pos.checked_add(4).ok_or(LoadError::UnexpectedEof)?;
         let slice = self
             .bytes
             .get(self.pos..end)
             .ok_or(LoadError::UnexpectedEof)?;
-        self.pos = end;
         Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
     }
 
@@ -1421,11 +1429,9 @@ fn parse_node(r: &mut Reader<'_>) -> Result<(HeaderInfo, Vec<Hunk>), LoadError> 
                 // `HUNK_RELRELOC32` section.
                 HUNK_DREL32 | HUNK_RELOC32SHORT | HUNK_RELRELOC32 => {
                     let kind = if block_type == HUNK_RELRELOC32 {
-                        let first = r.read_u32()?;
-                        if (1..=0xFFFF).contains(&first) {
+                        if (1..=0xFFFF).contains(&r.peek_u32()?) {
                             return Err(LoadError::RelReloc32LongList { hunk_index });
                         }
-                        r.unread_u32();
                         RelocKind::PcRelative
                     } else {
                         RelocKind::Absolute
