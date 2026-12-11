@@ -2273,9 +2273,16 @@ fn attn_flags_for(cpu_type: CpuType, fpu: bool, cpu_library: bool) -> u16 {
             // being the only outcome.
             //
             // With `--cpu-library` the run starts before SetPatch
-            // instead: `AFF_FPU40` alone, as Kickstart leaves it, and the
-            // library sets the other two once its handlers are in. AROS's
-            // 680x0.library installs none if they are set already.
+            // instead, with `AFF_FPU40` alone, and the library sets the
+            // other two once its handlers are in. AROS's 680x0.library
+            // (`arch/m68k-all/m680x0/init.c`) installs no handlers when
+            // `AFF_68882` is set already, and none without `AFF_FPU40`.
+            // On a 68040 this is what Kickstart 3.1 (40.68) leaves,
+            // checked in Copperline. On a 68060, Kickstart 3.1 sets no
+            // FPU bit and no `AFF_68060`; this follows a Kickstart that
+            // knows the 68060 instead, as AROS's does
+            // (`arch/m68k-amiga/boot/start.c`), so that the AROS library
+            // works there.
             CpuType::M68040 | CpuType::M68060 if cpu_library => {
                 flags |= AFF_FPU40;
             }
