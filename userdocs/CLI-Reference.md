@@ -579,6 +579,8 @@ well as `AFF_FPU40`, matching a real 68040/68060 system booted with
 SetPatch (`68040.library`/`68060.library` loaded) — programs commonly
 test `AFF_68881` alone to mean "an FPU is present"
 ([issue #175](https://github.com/sidick/volamos/issues/175)).
+With [`--cpu-library`](#-cpu-library-file) the run starts before
+SetPatch instead, with `AFF_FPU40` alone, and the library sets the pair.
 `--no-fpu` combined with `--cpu 68040` is substituted to
 `--cpu 68ec040` instead of silently having no effect, which is what it
 did before this was fixed — `AttnFlags` told the guest there was no
@@ -786,7 +788,9 @@ What it does, and needs:
   68060 FPU is `AFF_FPU40` alone, and the library sets `AFF_68881` and
   `AFF_68882` once its handlers are in. AROS's `680x0.library` installs
   none when they are set already. Without `--cpu-library` the three are
-  set from the start, as after `SetPatch`.
+  set from the start, as after `SetPatch`. A library that opens but
+  leaves the two clear gets a `volamos:` warning after the run: programs
+  that test `AFF_68881` saw no FPU.
 - The libraries from MMULib need `mmu.library` too, found the ordinary
   way through `LIBS:` (`-V LIBS:DIR`, `-a LIBS:...`, or
   [`--libs-dir`](Supported-Libraries.md)). A machine without an MMU is

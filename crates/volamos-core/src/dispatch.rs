@@ -4701,6 +4701,23 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.cpu_library_cell != 0 && self.mem.read_u32(self.cpu_library_cell) == 0
     }
 
+    /// After a [`Self::prepare_cpu_library`] run whose open succeeded:
+    /// whether `ExecBase.AttnFlags` still has `AFF_FPU40` without
+    /// `AFF_68881`. A 68040/68060 library sets `AFF_68881 | AFF_68882` once
+    /// its handlers are in; one that does not leaves programs that test
+    /// `AFF_68881` for an FPU (ixemul.library's init, for one) seeing none.
+    pub fn cpu_library_left_fpu_flags_clear(&self) -> bool {
+        const AFF_68881: u16 = 1 << 4;
+        const AFF_FPU40: u16 = 1 << 6;
+        if self.cpu_library_cell == 0 || self.cpu_library_open_failed() {
+            return false;
+        }
+        let flags = self
+            .mem
+            .read_u16(EXEC_LIBRARY_BASE + EXEC_BASE_ATTNFLAGS_OFFSET);
+        flags & AFF_FPU40 != 0 && flags & AFF_68881 == 0
+    }
+
     /// For a [`Self::start_as_shell`] run: the return code the Shell
     /// replied its startup packet with (`dp_Res1`: the last command's
     /// return code, as the AmigaDOS Manual's Shell protocol has it), or

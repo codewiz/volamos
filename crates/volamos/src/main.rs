@@ -2266,8 +2266,9 @@ fn attn_flags_for(cpu_type: CpuType, fpu: bool, cpu_library: bool) -> u16 {
             // SetPatch (`68040.library`/`68060.library` loaded) sets
             // all three for compatibility, and programs commonly test
             // `AFF_68881` alone to mean "an FPU is present" --
-            // ixemul.library's own init is one of them. This runtime
-            // matches the post-SetPatch state, consistent with the FPU
+            // ixemul.library's own init is one of them. Without
+            // `--cpu-library`, this runtime starts in the post-SetPatch
+            // state, consistent with the FPU
             // transcendentals those libraries would trap-and-emulate
             // being available via `--fpsp` rather than a trap
             // being the only outcome.
@@ -2282,7 +2283,8 @@ fn attn_flags_for(cpu_type: CpuType, fpu: bool, cpu_library: bool) -> u16 {
             // FPU bit and no `AFF_68060`; this follows a Kickstart that
             // knows the 68060 instead, as AROS's does
             // (`arch/m68k-amiga/boot/start.c`), so that the AROS library
-            // works there.
+            // works there. A library that leaves the two clear gets a
+            // warning after the run (`cpu_library_left_fpu_flags_clear`).
             CpuType::M68040 | CpuType::M68060 if cpu_library => {
                 flags |= AFF_FPU40;
             }
@@ -4457,6 +4459,16 @@ fn run(opts: &Options) -> Result<i32, String> {
                 .as_deref()
                 .map_or_else(String::new, |p| p.display().to_string()),
         ));
+    }
+    if runtime.cpu_library_left_fpu_flags_clear() {
+        eprintln!(
+            "volamos: --cpu-library {}: the library left AFF_68881 and AFF_68882 clear in \
+             AttnFlags, so programs that test AFF_68881 saw no FPU (a 68040/68060 library \
+             sets them once its handlers are in)",
+            opts.cpu_library
+                .as_deref()
+                .map_or_else(String::new, |p| p.display().to_string()),
+        );
     }
     let guest_exit = result.as_ref().ok().copied();
     match result {

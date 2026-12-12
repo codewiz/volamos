@@ -103,6 +103,41 @@ fn a_library_that_will_not_open_ends_the_run_before_the_program() {
     );
 }
 
+/// `testlib` opens but, unlike a real 68040/68060 library, never sets
+/// `AFF_68881 | AFF_68882`: on a 68040 the run warns that programs saw no
+/// FPU. On the default 68000 there is no `AFF_FPU40`, and nothing to warn
+/// about.
+#[test]
+fn a_library_that_leaves_the_fpu_flags_clear_is_warned_about() {
+    let on_68040 = volamos()
+        .args([
+            "--cpu",
+            "68040",
+            "--cpu-library",
+            &fixture("testlib"),
+            &fixture("hello"),
+        ])
+        .output()
+        .expect("failed to run volamos");
+    assert!(
+        on_68040.status.success(),
+        "a warning, not a failure: {}",
+        String::from_utf8_lossy(&on_68040.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&on_68040.stderr);
+    assert!(
+        stderr.contains("left AFF_68881 and AFF_68882 clear"),
+        "stderr: {stderr}"
+    );
+
+    let on_68000 = volamos()
+        .args(["--cpu-library", &fixture("testlib"), &fixture("hello")])
+        .output()
+        .expect("failed to run volamos");
+    let stderr = String::from_utf8_lossy(&on_68000.stderr);
+    assert!(!stderr.contains("AFF_68881"), "stderr: {stderr}");
+}
+
 #[test]
 fn a_missing_library_file_is_one_clear_error() {
     let output = volamos()
