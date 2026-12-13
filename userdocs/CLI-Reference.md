@@ -745,6 +745,30 @@ run without needing any real library file at all — or, to run the
 *real* library's handlers instead of volamos's built-in ones, see
 [`--cpu-library`](#-cpu-library-file).
 
+### `--fpsp=data`
+
+`--fpsp`, also spelled `--fpsp=full`, emulates everything the software
+package does. `--fpsp=data` emulates only its work that depends on the
+operands:
+
+- a denormalized or unnormalized operand (vector 55);
+- an overflow or underflow the program didn't enable (vectors 53 and 51).
+
+The instructions the CPU lacks, `FMOVECR` and packed decimal still stop
+the run. This is the mode for a compiler's test suite: a compiler can't
+keep a program's values from needing the package, but must never emit an
+instruction the CPU lacks for `-m68040` or `-m68060`. With `--fpsp=data`,
+correct code runs, and code with such an instruction stops:
+
+```console
+$ volamos --cpu 68060 --fpsp=data a-68881-binary
+volamos: a-68881-binary: unexpected CPU stop at 0x000041e6: f200 000e: unimplemented FPU instruction on 68060 (exception vector 11)
+hint: the CPU lacks this instruction, which --fpsp=data leaves trapping; --fpsp emulates it
+```
+
+The value comes after `=`: `--fpsp data` would take `data` as the program
+name.
+
 ### Built-in emulation or the real libraries?
 
 For most programs the built-in emulation is the better choice, and it is

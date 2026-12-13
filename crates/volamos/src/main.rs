@@ -316,6 +316,32 @@ impl Net {
     }
 }
 
+/// What `--fpsp` emulates of the 68040/68060 software package -- see
+/// [`Options::fpsp`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Fpsp {
+    /// No `--fpsp`: whatever the package would do traps, as on a bare CPU.
+    #[default]
+    #[value(skip)]
+    Off,
+    /// `--fpsp=data`: only the work that depends on the operands --
+    /// see [`volamos_core::backend::M68kCpu::set_emulate_data_traps`].
+    Data,
+    /// `--fpsp`, `--fpsp=full`: all of it.
+    Full,
+}
+
+impl Fpsp {
+    /// Sets `cpu`'s emulation flags for this mode. The 040 ones need a
+    /// call whatever the mode -- see
+    /// [`volamos_core::backend::M68kCpu::set_emulate_unimplemented_040`].
+    fn apply(self, cpu: &mut M68kCpu) {
+        cpu.set_emulate_unimplemented_060(self == Self::Full);
+        cpu.set_emulate_unimplemented_040(self == Self::Full);
+        cpu.set_emulate_data_traps(self == Self::Data);
+    }
+}
+
 #[derive(Debug)]
 struct Options {
     verbose: bool,
@@ -449,7 +475,7 @@ struct Options {
     /// fetch being treated as a free hit -- see
     /// [`volamos_core::memory::FlatMemory::enable_icache`] for the
     /// model itself. `false` (the pre-#148 behavior) by default;
-    /// CLI-only, like `clock_mhz`/`fpsp_emulate`/`net` above -- kept
+    /// CLI-only, like `clock_mhz`/`fpsp`/`net` above -- kept
     /// out of `config::Overrides` for the same reason: this changes
     /// what a `--clock-mhz` benchmark number *means*, which a stale
     /// `~/.volamos`/`.volamos` shouldn't be able to silently flip on.
@@ -475,21 +501,23 @@ struct Options {
     /// unconditional call regardless of this flag's value. Only
     /// meaningful with `--cpu 68060`/`68040`; a no-op for every other
     /// `--cpu` model, since the `m68k` crate's own trap gates are each
-    /// keyed on their own exact `CpuType`.
+    /// keyed on their own exact `CpuType`. `--fpsp=data` emulates only
+    /// the package's work that depends on the operands, and leaves the
+    /// rest trapping -- see [`Fpsp`].
     ///
-    /// `false` (real-hardware-faithful trapping, matching every other
+    /// [`Fpsp::Off`] (real-hardware-faithful trapping, matching every other
     /// `--cpu` model's default behavior) by default; CLI-only, like
     /// `sanitize`/`net`/`clock_mhz` above -- kept out of
     /// `config::Overrides` deliberately, since silently swapping real
     /// hardware behavior (a trap) for software emulation is exactly the
     /// kind of thing a stale `~/.volamos`/`.volamos` shouldn't be able
     /// to turn on for every future run in that directory.
-    fpsp_emulate: bool,
+    fpsp: Fpsp,
     /// `--stack-report`: track and print each distinct stack region's
     /// high-water-mark usage at exit -- see
     /// [`volamos_core::dispatch::Runtime::enable_stack_report`]'s doc for
     /// the mechanism. `false` by default; CLI-only, like
-    /// `sanitize`/`clock_mhz`/`cache`/`fpsp_emulate` above, for the same
+    /// `sanitize`/`clock_mhz`/`cache`/`fpsp` above, for the same
     /// reason: diagnostic instrumentation, not something a stale
     /// `~/.volamos`/`.volamos` should be able to silently turn on.
     stack_report: bool,
@@ -1006,7 +1034,7 @@ struct Cli {
     #[arg(
         long = "cpu-library",
         value_name = "FILE",
-        conflicts_with_all = ["fpsp_emulate", "fpsp_emulate_old_spelling"],
+        conflicts_with_all = ["fpsp", "fpsp_emulate_old_spelling"],
         help_heading = "Machine",
         long_help = "Open the real 68040.library or 68060.library FILE (68k code, from your \
                      own Amiga system or an archive such as MMULib) before the program \
@@ -1151,10 +1179,14 @@ struct Cli {
     )]
     no_fpu: bool,
 
-    /// Software-emulate 68040/68060-unimplemented instructions instead of trapping (off by default)
+    /// Software-emulate what a 68040/68060 leaves to its software package instead of trapping (off by default)
     #[arg(
         long = "fpsp",
-        action = ArgAction::SetTrue,
+        value_name = "WHAT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "full",
+        value_enum,
         help_heading = "Machine",
         long_help = "Software-emulate the instructions a real 68040/68060 removed from silicon \
                       -- on the 68060, most FPU transcendentals (FSIN/FCOS/FATAN/FETOX/FLOGN/\
@@ -1170,9 +1202,16 @@ struct Cli {
                       Only meaningful with --cpu 68040/68060; a no-op for every other --cpu \
                       model. Off by default -- matching real hardware fidelity -- so a \
                       68040-FP-targeted binary traps under --cpu 68040/68060 unless this is \
-                      given."
+                      given.\n\n\
+                      --fpsp and --fpsp=full emulate all of it. --fpsp=data emulates only the \
+                      package's work that depends on the operands: a denormalized or \
+                      unnormalized operand, and the overflow and underflow these FPUs trap on \
+                      even when disabled in the FPCR. The instructions the CPU lacks, FMOVECR \
+                      and packed decimal still trap, so a run catches a compiler that emits \
+                      them for -m68040/-m68060 without failing on correct code whose values \
+                      need the package."
     )]
-    fpsp_emulate: bool,
+    fpsp: Option<Fpsp>,
 
     /// `--fpsp-emulate`, `--fpsp`'s original name (issue #129): still
     /// accepted, out of `--help`, and noted on stderr by `main`. A flag
@@ -1654,8 +1693,8 @@ struct Cli {
 /// of the `-V` value must not end the scan). Positionals have no flag
 /// spelling and zero-arity flags (`SetTrue`, `Help`, `Version`) take no
 /// value, so neither appears here; nor does a flag whose value only comes
-/// after `=` (`--net[=MODE]`), since the next token is never its value.
-/// Computed once per process.
+/// after `=` (`--net[=MODE]`, `--fpsp[=WHAT]`), since the next token is
+/// never its value. Computed once per process.
 fn value_flag_spellings() -> &'static [String] {
     use clap::CommandFactory;
     static SPELLINGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -1901,7 +1940,12 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
         cli.clock_mhz,
         cli.cache,
         cli.mem_wait,
-        cli.fpsp_emulate || cli.fpsp_emulate_old_spelling,
+        // an explicit --fpsp= wins over the old spelling, which means full
+        cli.fpsp.unwrap_or(if cli.fpsp_emulate_old_spelling {
+            Fpsp::Full
+        } else {
+            Fpsp::default()
+        }),
         cli.stack_report,
         LibraryFlags {
             libs_dir: cli.libs_dir,
@@ -2714,9 +2758,9 @@ fn cpu_library_open_name(file: &Path) -> Result<String, String> {
 /// each element means; `Option<f64>` is `--clock-mhz`'s CLI-only value
 /// (issue #102), threaded alongside `InstrumentationOptions` for the
 /// same reason (see `Options::clock_mhz`'s doc). The first `bool` is
-/// `--cache` (issue #148, see `Options::cache`'s doc); the second is
-/// `--fpsp` (issue #129, see `Options::fpsp_emulate`'s doc); the
-/// third is `--stack-report` (see `Options::stack_report`'s doc) --
+/// `--cache` (issue #148, see `Options::cache`'s doc); the `Fpsp` is
+/// `--fpsp` (issue #129, see `Options::fpsp`'s doc); the
+/// second `bool` is `--stack-report` (see `Options::stack_report`'s doc) --
 /// all CLI-only for the same reason.
 type RawParsedArgs = (
     config::Overrides,
@@ -2724,7 +2768,7 @@ type RawParsedArgs = (
     Option<f64>,
     bool,
     Option<MemWaitSpec>,
-    bool,
+    Fpsp,
     bool,
     LibraryFlags,
     String,
@@ -2815,7 +2859,7 @@ fn resolve(
     clock_mhz: Option<f64>,
     cache: bool,
     mem_wait: Option<MemWaitSpec>,
-    fpsp_emulate: bool,
+    fpsp: Fpsp,
     stack_report: bool,
     libraries: LibraryFlags,
     cli_jit: Option<bool>,
@@ -2883,7 +2927,7 @@ fn resolve(
         clock_mhz,
         cache,
         mem_wait: mem_wait.as_ref().map(|spec| spec.in_clocks(clock_mhz)),
-        fpsp_emulate,
+        fpsp,
         stack_report,
         net: overrides.net.unwrap_or_default(),
         term_escapes: overrides.term_escapes.unwrap_or_default(),
@@ -2914,7 +2958,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
         clock_mhz,
         cache,
         mem_wait,
-        fpsp_emulate,
+        fpsp,
         stack_report,
         libraries,
         program,
@@ -2927,7 +2971,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
         clock_mhz,
         cache,
         mem_wait,
-        fpsp_emulate,
+        fpsp,
         stack_report,
         libraries,
         cli_jit,
@@ -4003,7 +4047,7 @@ fn build_nested_runtime(
     clock_mhz: Option<f64>,
     cache: bool,
     mem_wait: Option<MemWaitModel>,
-    fpsp_emulate: bool,
+    fpsp: Fpsp,
     stack_report: bool,
     net: Net,
     libs_dir_override: bool,
@@ -4077,11 +4121,8 @@ fn build_nested_runtime(
     cpu.set_clock_mhz(clock_mhz);
     // --fpsp (issue #129, extended to --cpu 68040 by issue #217):
     // a nested System()/Execute() run shares the parent's --fpsp
-    // setting, same as it shares --cpu/--fpu. Both calls are needed --
-    // see M68kCpu::set_emulate_unimplemented_040's doc for why the 040
-    // one can't be skipped just because fpsp_emulate is false here.
-    cpu.set_emulate_unimplemented_060(fpsp_emulate);
-    cpu.set_emulate_unimplemented_040(fpsp_emulate);
+    // setting, same as it shares --cpu/--fpu.
+    fpsp.apply(&mut cpu);
     let mut runtime = Runtime::new(cpu, mem, config);
     // A nested System()/Execute() run is still the real CLI process --
     // see Runtime::enable_host_break_folding's doc (issue #210).
@@ -4180,7 +4221,7 @@ fn run_nested_program(
     clock_mhz: Option<f64>,
     cache: bool,
     mem_wait: Option<MemWaitModel>,
-    fpsp_emulate: bool,
+    fpsp: Fpsp,
     stack_report: bool,
     net: Net,
     libs_dir_override: bool,
@@ -4213,7 +4254,7 @@ fn run_nested_program(
         clock_mhz,
         cache,
         mem_wait,
-        fpsp_emulate,
+        fpsp,
         stack_report,
         net,
         libs_dir_override,
@@ -4252,7 +4293,7 @@ fn run_nested_program(
                 clock_mhz,
                 cache,
                 mem_wait,
-                fpsp_emulate,
+                fpsp,
                 stack_report,
                 net,
                 libs_dir_override,
@@ -4483,14 +4524,10 @@ fn run(opts: &Options) -> Result<i32, String> {
     // weren't.
     cpu.set_clock_mhz(opts.clock_mhz);
     // --fpsp (issue #129, extended to --cpu 68040 by issue #217):
-    // each call is only meaningful for its own `CpuType` (`M68060`/
+    // each flag is only meaningful for its own `CpuType` (`M68060`/
     // `M68040` respectively), but harmless to set unconditionally for
-    // any other model. Both calls are needed regardless of
-    // `opts.fpsp_emulate`'s value -- see
-    // M68kCpu::set_emulate_unimplemented_040's doc for why the 040 one
-    // can't be skipped just because it's false.
-    cpu.set_emulate_unimplemented_060(opts.fpsp_emulate);
-    cpu.set_emulate_unimplemented_040(opts.fpsp_emulate);
+    // any other model.
+    opts.fpsp.apply(&mut cpu);
     let program_name = program_name_from_path(std::path::Path::new(&opts.program));
     let vfs_config = vfs_config_from_opts(opts);
 
@@ -4627,7 +4664,7 @@ fn run(opts: &Options) -> Result<i32, String> {
     let nested_clock_mhz = opts.clock_mhz;
     let nested_cache = opts.cache;
     let nested_mem_wait = opts.mem_wait;
-    let nested_fpsp_emulate = opts.fpsp_emulate;
+    let nested_fpsp = opts.fpsp;
     let nested_stack_report = opts.stack_report;
 
     let nested_net = opts.net;
@@ -4664,7 +4701,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             nested_clock_mhz,
             nested_cache,
             nested_mem_wait,
-            nested_fpsp_emulate,
+            nested_fpsp,
             nested_stack_report,
             nested_net,
             nested_libs_dir_override,
@@ -5453,7 +5490,7 @@ fn main() -> ExitCode {
         clock_mhz,
         cache,
         mem_wait,
-        fpsp_emulate,
+        fpsp,
         stack_report,
         libraries,
         program,
@@ -5498,7 +5535,7 @@ fn main() -> ExitCode {
         clock_mhz,
         cache,
         mem_wait,
-        fpsp_emulate,
+        fpsp,
         stack_report,
         libraries,
         cli_jit,
@@ -7482,25 +7519,48 @@ mod tests {
     // --- --fpsp (issue #129) ---
 
     #[test]
-    fn default_fpsp_emulate_is_off() {
+    fn default_fpsp_is_off() {
         // Real-hardware-faithful trapping is the default -- see
         // `volamos_core::backend::M68kCpu::set_emulate_unimplemented_060`'s
         // doc for why this must never silently flip on.
         let opts = parse_args(args(&["prog"])).unwrap();
-        assert!(!opts.fpsp_emulate);
+        assert_eq!(opts.fpsp, Fpsp::Off);
     }
 
     #[test]
-    fn fpsp_emulate_flag_turns_it_on() {
+    fn fpsp_flag_turns_it_all_on() {
         let opts = parse_args(args(&["--fpsp", "prog"])).unwrap();
-        assert!(opts.fpsp_emulate);
+        assert_eq!(opts.fpsp, Fpsp::Full);
+        assert_eq!(opts.program, "prog", "--fpsp took the program as its value");
+        // The program's own arguments, flags included, stay its own.
+        let opts = parse_args(args(&["--fpsp", "prog", "--stack", "x"])).unwrap();
+        assert_eq!(opts.program, "prog");
+        assert_eq!(opts.guest_args, ["--stack", "x"]);
+    }
+
+    #[test]
+    fn fpsp_takes_full_or_data_after_an_equals_sign() {
+        let opts = parse_args(args(&["--fpsp=full", "prog"])).unwrap();
+        assert_eq!(opts.fpsp, Fpsp::Full);
+        let opts = parse_args(args(&["--fpsp=data", "prog"])).unwrap();
+        assert_eq!(opts.fpsp, Fpsp::Data);
+        assert_eq!(opts.program, "prog");
+        assert!(parse_args(args(&["--fpsp=off", "prog"])).is_err());
     }
 
     #[test]
     fn fpsp_emulate_old_spelling_still_works() {
         let opts = parse_args(args(&["--fpsp-emulate", "prog"])).unwrap();
-        assert!(opts.fpsp_emulate);
+        assert_eq!(opts.fpsp, Fpsp::Full);
         assert_eq!(opts.program, "prog");
+    }
+
+    #[test]
+    fn fpsp_data_wins_over_the_old_spelling() {
+        let opts = parse_args(args(&["--fpsp=data", "--fpsp-emulate", "prog"])).unwrap();
+        assert_eq!(opts.fpsp, Fpsp::Data);
+        let opts = parse_args(args(&["--fpsp-emulate", "--fpsp=data", "prog"])).unwrap();
+        assert_eq!(opts.fpsp, Fpsp::Data);
     }
 
     #[test]
@@ -7524,17 +7584,17 @@ mod tests {
     }
 
     #[test]
-    fn fpsp_emulate_is_cli_only_not_a_config_override() {
+    fn fpsp_is_cli_only_not_a_config_override() {
         // Like --sanitize/--net/--clock-mhz, this must never be settable
-        // via ~/.volamos/.volamos -- see `Options::fpsp_emulate`'s doc.
+        // via ~/.volamos/.volamos -- see `Options::fpsp`'s doc.
         // `cli_to_raw`'s `config::Overrides` literal has no field for
         // it at all, so this is really just documenting the invariant:
-        // the flag's value flows out of `cli_to_raw` as a plain `bool`
+        // the flag's value flows out of `cli_to_raw` as a plain `Fpsp`
         // alongside (not inside) `overrides`.
-        let (overrides, _, _, _, _, fpsp_emulate, _, _, _, _) =
+        let (overrides, _, _, _, _, fpsp, _, _, _, _) =
             parse_args_raw(args(&["--fpsp", "prog"])).unwrap();
-        assert!(fpsp_emulate);
-        // `Overrides` has no `fpsp_emulate` field to assert on by name;
+        assert_eq!(fpsp, Fpsp::Full);
+        // `Overrides` has no `fpsp` field to assert on by name;
         // the absence of one is exactly the point -- a stray
         // `FPSP_EMULATE=` key in a config file has no field to land in.
         let _ = overrides;
@@ -7918,7 +7978,7 @@ mod tests {
             None,
             false,                                            // cache
             None,                                             // mem_wait
-            false,                                            // fpsp_emulate
+            Fpsp::Off,                                        // fpsp
             false,                                            // stack_report
             Net::Off,                                         // net
             false,                                            // libs_dir_override

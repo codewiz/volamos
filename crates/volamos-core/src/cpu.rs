@@ -315,6 +315,10 @@ pub trait Cpu {
     /// (`--fpsp`) instead of trapping.
     fn fpsp_emulate(&self) -> bool;
 
+    /// Whether the CPU does only the 68040/68060 package's work on
+    /// operands (`--fpsp=data`), and traps the instructions it lacks.
+    fn fpsp_data(&self) -> bool;
+
     /// Reads the program counter.
     fn pc(&self) -> u32;
 
