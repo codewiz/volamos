@@ -1717,3 +1717,28 @@ loadfile hunk"), nor do 2.05 to 3.2 with the block in `HUNK_RELOC32`'s
 vasmm68k_mot -quiet -Fhunk -o relreloc32.o fixtures/relreloc32.s
 vlink -bamigahunk -s -o fixtures/relreloc32 relreloc32.o
 ```
+
+## Geiger's test programs: `geiger/`
+
+`geigerchain`, `geigerchain-nofp` and `geigerspin`, built from the test
+programs of [tinic/geiger](https://github.com/tinic/geiger), a sampling
+profiler for real Amigas, at commit
+`5132e330f85c1636708065983a35051749ea6257` (MIT, `geiger/LICENSE`;
+`geigerspin.c` differs only in including `compat.h` from its own directory;
+their comments still name Geiger's Makefile and its `geiger-report` checks,
+which are not here).
+They were written to prove a profiler on a program that is not part of it, so
+they are an oracle for `--profile` that nothing in this repository wrote:
+
+- `geigerchain N=1000` runs `main -> chain_outer_a -> chain_mid -> chain_leaf`
+  and `main -> chain_outer_b -> chain_leaf`, 20 rounds each, doing the same
+  work in the leaf; `-nofp` is the same without frame pointers.
+- `geigerspin SCALE=1` runs three assembly kernels with no calls in them, a
+  two, a three and a five instruction loop, for 2 700 000, 900 000 and 220 000
+  turns, then 120 000 `Forbid()`/`Permit()`. (Its `RANGES=` option writes
+  where the kernels are, for Geiger's checker; `--profile` needs no such file.)
+
+Used by `crates/volamos/tests/geiger_oracles_e2e.rs`, which checks the call
+graph, the instruction counts and, on a 68000, the cycles against the MC68000
+User's Manual's timings. Rebuild with `fixtures/geiger/build.sh` (needs
+m68k-amigaos-gcc, which `CC` names if it is not on the `PATH`).
