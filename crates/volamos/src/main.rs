@@ -1231,9 +1231,11 @@ struct Cli {
                       whose working set doesn't fit -- or data in slower memory -- costs what \
                       it costs on real hardware instead of being free (issue #148). SPEC is \
                       either a preset measured on a real A4000 with a 25 MHz A3640 by \
-                      Copperline's accelprobe -- a3640 (motherboard RAM: 32.6 clocks per read \
-                      line fill, 9.2 per write), zorro3 (53.3/13.1) or chip (85.4/21.4) -- or \
-                      your own clocks as READ or READ,WRITE (e.g. 32.6,9.2). The data cache models \
+                      Copperline's accelprobe -- a3640 (motherboard RAM: 1304 ns per read \
+                      line fill, 368 ns per write), zorro3 (2132/524) or chip (3416/856) -- or \
+                      your own clocks as READ or READ,WRITE (e.g. 32.6,9.2). A preset is a \
+                      time, so it is converted to clocks at --clock-mhz (at 25 MHz: 32.6 and \
+                      9.2 clocks for a3640); your own numbers are clocks and are used as given. The data cache models \
                       each part's real organization: 256 bytes direct-mapped and write-through \
                       on the 68030, 4 KiB 4-way copyback on the 68040, 8 KiB 4-way copyback on \
                       the 68060, and none at all on the 68000/68010/68020, where every data \
@@ -1253,7 +1255,7 @@ struct Cli {
                       default so existing --clock-mhz numbers stay comparable, and an error \
                       without --clock-mhz, which is the only path that keeps a cycle count."
     )]
-    mem_wait: Option<(f64, f64)>,
+    mem_wait: Option<MemWaitSpec>,
 
     /// Enable shadow-memory checking of guest accesses (off by default)
     #[arg(
@@ -1953,8 +1955,8 @@ fn cpu_model_name(cpu_type: CpuType) -> &'static str {
     }
 }
 
-/// One `--mem-wait` preset: a machine's measured memory costs, in CPU
-/// clocks, for one read line fill and one write.
+/// One `--mem-wait` preset: a machine's measured memory costs, in
+/// nanoseconds, for one read line fill and one write.
 ///
 /// Every number here comes from Copperline's `timing-test/
 /// accelprobe.asm` run on a real A4000 with a 25 MHz A3640 (cited in
@@ -1962,46 +1964,89 @@ fn cpu_model_name(cpu_type: CpuType) -> &'static str {
 /// full line fill -- which is why they are billed per line, not per
 /// access (see `FlatMemory::enable_mem_timing`). They describe *that*
 /// machine; `R[,W]` is there for any other.
+///
+/// They are times, not clocks (issue #579): motherboard, Zorro III and
+/// chip RAM are bus-bound, so a line costs the same time whatever the
+/// CPU's clock is, and the clocks the model charges are worked out at
+/// `--clock-mhz`. At the board's 25 MHz that gives the figures the
+/// probe's clock counts were taken from. RAM on the CPU card itself is
+/// synchronous with the CPU, so a preset for it would be in clocks
+/// instead.
 struct MemWaitPreset {
     name: &'static str,
-    read_line_clocks: f64,
-    write_clocks: f64,
+    read_line_ns: f64,
+    write_ns: f64,
     what: &'static str,
 }
 
+/// The clock the `a3640` presets were measured at, which is what turns
+/// their clock counts into the nanoseconds below.
+const MEM_WAIT_PRESET_MHZ: f64 = 25.0;
+
 /// The named `--mem-wait` presets, in the order `--help` lists them.
+/// 1304 ns is 32.6 clocks at 25 MHz, and so on down the table.
 const MEM_WAIT_PRESETS: &[MemWaitPreset] = &[
     MemWaitPreset {
         name: "a3640",
-        read_line_clocks: 32.6,
-        write_clocks: 9.2,
+        read_line_ns: 1304.0,
+        write_ns: 368.0,
         what: "A4000 motherboard RAM through a 25 MHz A3640",
     },
     MemWaitPreset {
         name: "zorro3",
-        read_line_clocks: 53.3,
-        write_clocks: 13.1,
+        read_line_ns: 2132.0,
+        write_ns: 524.0,
         what: "Zorro III RAM on the same machine",
     },
     MemWaitPreset {
         name: "chip",
-        read_line_clocks: 85.4,
-        write_clocks: 21.4,
+        read_line_ns: 3416.0,
+        write_ns: 856.0,
         what: "chip RAM through the same card",
     },
 ];
 
-/// Parses `--mem-wait`: a preset name from [`MEM_WAIT_PRESETS`], or
-/// explicit clocks as `READ` (writes cost the same) or `READ,WRITE`.
+/// What `--mem-wait` was given: costs in CPU clocks (the numeric form,
+/// used as typed) or in nanoseconds (a preset), which become clocks once
+/// `--clock-mhz` is known.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MemWaitSpec {
+    Clocks { read: f64, write: f64 },
+    Nanos { read: f64, write: f64 },
+}
+
+impl MemWaitSpec {
+    /// `(read line fill, write)` in CPU clocks at `clock_mhz`.
+    ///
+    /// Without a clock a time can't be converted, but that run is an
+    /// error anyway (`check_mem_wait_clock_mhz`), so the preset's own
+    /// clock stands in rather than every caller carrying an `Option`.
+    fn in_clocks(self, clock_mhz: Option<f64>) -> (f64, f64) {
+        match self {
+            MemWaitSpec::Clocks { read, write } => (read, write),
+            MemWaitSpec::Nanos { read, write } => {
+                let mhz = clock_mhz.unwrap_or(MEM_WAIT_PRESET_MHZ);
+                (read * mhz / 1000.0, write * mhz / 1000.0)
+            }
+        }
+    }
+}
+
+/// Parses `--mem-wait`: a preset name from [`MEM_WAIT_PRESETS`] (a time,
+/// converted at `--clock-mhz` by [`MemWaitSpec::in_clocks`]), or explicit
+/// clocks as `READ` (writes cost the same) or `READ,WRITE`.
 ///
 /// Rejects negatives and non-finite values -- a negative charge would
 /// run the cycle counter backwards -- and accepts `0` so
 /// `--mem-wait 0` can express "model the data cache but charge nothing
 /// for a miss", which isolates the cache's hit-rate reporting from its
 /// timing effect.
-fn parse_mem_wait(raw: &str) -> Result<(f64, f64), String> {
+fn parse_mem_wait(raw: &str) -> Result<MemWaitSpec, String> {
     if let Some(preset) = MEM_WAIT_PRESETS.iter().find(|p| p.name == raw) {
-        return Ok((preset.read_line_clocks, preset.write_clocks));
+        return Ok(MemWaitSpec::Nanos {
+            read: preset.read_line_ns,
+            write: preset.write_ns,
+        });
     }
     let (read_raw, write_raw) = match raw.split_once(',') {
         Some((read, write)) => (read, write),
@@ -2016,15 +2061,16 @@ fn parse_mem_wait(raw: &str) -> Result<(f64, f64), String> {
                 .iter()
                 .map(|p| {
                     format!(
-                        "{} ({}, {} read / {} write clocks)",
-                        p.name, p.what, p.read_line_clocks, p.write_clocks
+                        "{} ({}, {} ns read / {} ns write)",
+                        p.name, p.what, p.read_line_ns, p.write_ns
                     )
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
             format!(
                 "invalid --mem-wait value '{raw}': expected clocks as READ or READ,WRITE \
-                 (e.g. 32.6,9.2), or one of these presets: {presets}"
+                 (e.g. 32.6,9.2), or one of these presets, which are times converted to \
+                 clocks at --clock-mhz, not numbers to type: {presets}"
             )
         })?;
         if !value.is_finite() || value < 0.0 {
@@ -2035,10 +2081,10 @@ fn parse_mem_wait(raw: &str) -> Result<(f64, f64), String> {
         }
         Ok(value)
     };
-    Ok((
-        parse_one("read cost", read_raw)?,
-        parse_one("write cost", write_raw)?,
-    ))
+    Ok(MemWaitSpec::Clocks {
+        read: parse_one("read cost", read_raw)?,
+        write: parse_one("write cost", write_raw)?,
+    })
 }
 
 /// `--mem-wait`'s modeled data-cache organization for `cpu_type`:
@@ -2338,7 +2384,7 @@ type RawParsedArgs = (
     InstrumentationOptions,
     Option<f64>,
     bool,
-    Option<(f64, f64)>,
+    Option<MemWaitSpec>,
     bool,
     bool,
     LibraryFlags,
@@ -2429,7 +2475,7 @@ fn resolve(
     sanitize: InstrumentationOptions,
     clock_mhz: Option<f64>,
     cache: bool,
-    mem_wait: Option<(f64, f64)>,
+    mem_wait: Option<MemWaitSpec>,
     fpsp_emulate: bool,
     stack_report: bool,
     libraries: LibraryFlags,
@@ -2495,7 +2541,7 @@ fn resolve(
         sanitize,
         clock_mhz,
         cache,
-        mem_wait,
+        mem_wait: mem_wait.map(|spec| spec.in_clocks(clock_mhz)),
         fpsp_emulate,
         stack_report,
         net: overrides.net.unwrap_or(false),
@@ -6015,23 +6061,60 @@ mod tests {
         // Copperline's accelprobe on a real A4000 + 25 MHz A3640, cited
         // in issue #148. If they're ever recalibrated, this test is the
         // place that records what they were.
-        assert_eq!(parse_mem_wait("a3640"), Ok((32.6, 9.2)));
-        assert_eq!(parse_mem_wait("zorro3"), Ok((53.3, 13.1)));
-        assert_eq!(parse_mem_wait("chip"), Ok((85.4, 21.4)));
+        // Times, converted at the clock they were measured at: 25 MHz.
+        let at_25 = |name| parse_mem_wait(name).map(|spec| spec.in_clocks(Some(25.0)));
+        assert_eq!(at_25("a3640"), Ok((32.6, 9.2)));
+        assert_eq!(at_25("zorro3"), Ok((53.3, 13.1)));
+        assert_eq!(at_25("chip"), Ok((85.4, 21.4)));
+    }
+
+    #[test]
+    fn mem_wait_presets_are_times_so_they_follow_clock_mhz_579() {
+        // Bus-bound memory costs the same time at any CPU clock, so the
+        // same line is twice the clocks at twice the speed (and half at
+        // half).
+        let a3640 = parse_mem_wait("a3640").expect("preset");
+        assert_eq!(a3640.in_clocks(Some(25.0)), (32.6, 9.2));
+        assert_eq!(a3640.in_clocks(Some(50.0)), (65.2, 18.4));
+        assert_eq!(a3640.in_clocks(Some(12.5)), (16.3, 4.6));
+        // What you type is clocks, and stays clocks.
+        let own = parse_mem_wait("32.6,9.2").expect("numbers");
+        assert_eq!(own.in_clocks(Some(50.0)), (32.6, 9.2));
+        assert_eq!(own.in_clocks(None), (32.6, 9.2));
+    }
+
+    #[test]
+    fn mem_wait_preset_reaches_the_options_in_clocks_at_the_given_clock_579() {
+        let opts = |mhz: &str| {
+            parse_args(
+                ["--clock-mhz", mhz, "--mem-wait", "chip", "prog"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            )
+            .expect("parses")
+            .mem_wait
+        };
+        assert_eq!(opts("25"), Some((85.4, 21.4)));
+        assert_eq!(opts("50"), Some((170.8, 42.8)));
     }
 
     #[test]
     fn mem_wait_accepts_explicit_clocks() {
-        assert_eq!(parse_mem_wait("32.6,9.2"), Ok((32.6, 9.2)));
-        assert_eq!(parse_mem_wait("8"), Ok((8.0, 8.0)), "one value covers both");
+        let clocks = |read, write| Ok(MemWaitSpec::Clocks { read, write });
+        assert_eq!(parse_mem_wait("32.6,9.2"), clocks(32.6, 9.2));
+        assert_eq!(
+            parse_mem_wait("8"),
+            clocks(8.0, 8.0),
+            "one value covers both"
+        );
         assert_eq!(
             parse_mem_wait(" 12 , 4 "),
-            Ok((12.0, 4.0)),
+            clocks(12.0, 4.0),
             "spaces ignored"
         );
         assert_eq!(
             parse_mem_wait("0"),
-            Ok((0.0, 0.0)),
+            clocks(0.0, 0.0),
             "zero models the cache without charging, for hit-rate-only runs"
         );
     }
@@ -6054,6 +6137,10 @@ mod tests {
         let err = parse_mem_wait("a4000").expect_err("not a preset");
         assert!(err.contains("a3640"), "{err}");
         assert!(err.contains("READ,WRITE"), "{err}");
+        assert!(
+            err.contains("converted to clocks at --clock-mhz") && err.contains("1304 ns"),
+            "{err}"
+        );
     }
 
     #[test]

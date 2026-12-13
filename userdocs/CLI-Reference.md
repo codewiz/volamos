@@ -1166,7 +1166,7 @@ nothing unless the host charges it
 added the hook for that). With both flags, volamos models the real
 68040 instruction cache — 4 KiB, four-way set-associative, 16-byte
 lines — and bills each line fill at `--mem-wait`'s read-line figure
-(32.6 clocks with `a3640`). A loop that fits the cache pays its cold
+(32.6 clocks with `a3640` at 25 MHz). A loop that fits the cache pays its cold
 fills once; one that doesn't pays on every pass. Without `--mem-wait`
 there is no fill cost to charge, so `--cache` on a 68040 changes
 nothing besides `CacheClearU`/`CacheClearE` bookkeeping.
@@ -1191,18 +1191,22 @@ rather than silently modeling nothing.
 
 `SPEC` is either a preset or your own numbers:
 
-| `SPEC` | Read line fill | Write | What it measures |
-| --- | ---: | ---: | --- |
-| `a3640` | 32.6 | 9.2 | A4000 motherboard RAM through a 25 MHz A3640 |
-| `zorro3` | 53.3 | 13.1 | Zorro III RAM on the same machine |
-| `chip` | 85.4 | 21.4 | Chip RAM through the same card |
-| `READ` | `READ` | `READ` | Both costs the same |
-| `READ,WRITE` | `READ` | `WRITE` | e.g. `32.6,9.2` |
+| `SPEC` | Read line fill | Write | At 25 MHz (clocks) | What it measures |
+| --- | ---: | ---: | ---: | --- |
+| `a3640` | 1304 ns | 368 ns | 32.6 / 9.2 | A4000 motherboard RAM through a 25 MHz A3640 |
+| `zorro3` | 2132 ns | 524 ns | 53.3 / 13.1 | Zorro III RAM on the same machine |
+| `chip` | 3416 ns | 856 ns | 85.4 / 21.4 | Chip RAM through the same card |
+| `READ` | `READ` | `READ` | | Both costs the same, in clocks |
+| `READ,WRITE` | `READ` | `WRITE` | | e.g. `32.6,9.2`, in clocks |
 
-Costs are in CPU clocks. Every preset is a deterministic capture from a
-real A4000 with a 25 MHz A3640, measured by Copperline's
-`timing-test/accelprobe.asm`; they describe *that* machine, and the
-numeric form is there for any other.
+A preset is a time, and volamos turns it into CPU clocks at
+[`--clock-mhz`](#-clock-mhz-n): motherboard, Zorro III and chip RAM are
+bus-bound, so a line costs the same time whatever the CPU's clock is,
+and the same preset is twice the clocks at 50 MHz as at 25 MHz. The
+numeric form is your own figure in clocks, and is used as given. Every
+preset is a deterministic capture from a real A4000 with a 25 MHz
+A3640, measured by Copperline's `timing-test/accelprobe.asm`; they
+describe *that* machine, and the numeric form is there for any other.
 
 ```sh
 volamos --cpu 68040 --clock-mhz 25 --mem-wait a3640 ./bench
