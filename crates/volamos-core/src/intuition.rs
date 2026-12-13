@@ -158,15 +158,24 @@ const NW_SCREEN: u32 = 30;
 /// `BOOL` `TRUE`, per `<exec/types.h>`.
 const DTRUE: u32 = 1;
 
-/// Host-side state: the lazily allocated default screen address.
+/// Host-side state: the lazily allocated default screen address, whether the
+/// Workbench is open, and how many windows are open on the screen.
 pub struct IntuitionState {
     default_screen: Option<u32>,
+    /// What `OpenWorkBench`/`CloseWorkBench` toggle. A booted system has its
+    /// Workbench open, so this starts `true`.
+    workbench_open: bool,
+    /// The windows `OpenWindow` has made and `CloseWindow` has not closed,
+    /// which keep `CloseWorkBench` from closing the screen.
+    open_windows: std::collections::HashSet<u32>,
 }
 
 impl IntuitionState {
     pub fn new() -> Self {
         Self {
             default_screen: None,
+            workbench_open: true,
+            open_windows: std::collections::HashSet::new(),
         }
     }
 }
@@ -426,6 +435,11 @@ fn open_window_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         return Ok(());
     };
 
+    // A window on the Workbench screen opens it if it was closed (measured
+    // on Kickstart 3.1 and 3.2: after `CloseWorkBench`, `OpenWindow` and
+    // `CloseWindow`, `CloseWorkBench` was `TRUE` again).
+    ctx.intuition.open_windows.insert(window);
+    ctx.intuition.workbench_open = true;
     ctx.mem.write_u32(rport + RP_LAYER, 0);
     ctx.mem.write_u32(rport + RP_BITMAP, wscreen + SCR_BITMAP);
     init_msg_port_fields(ctx.mem, user_port, ctx.current_task);
@@ -495,6 +509,8 @@ fn close_window_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     }
     let rport = ctx.mem.read_u32(window + WIN_RPORT);
     let user_port = ctx.mem.read_u32(window + WIN_USERPORT);
+    // Not open any more, whether or not the frees below go through.
+    ctx.intuition.open_windows.remove(&window);
     let fail =
         |what: &str, addr: u32, e: crate::guestmem::GuestHeapError| DispatchError::HandlerFailed {
             library: "intuition.library".to_string(),
@@ -511,6 +527,83 @@ fn close_window_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     ctx.heap
         .free(window)
         .map_err(|e| fail("Window", window, e))?;
+    Ok(())
+}
+
+/// `sizeof(struct Preferences)` in the NDK 3.2 headers.
+const PREFS_SIZE: u32 = 232;
+
+/// The `struct Preferences` a real Kickstart 3.1 (40.68) and 3.2 give from
+/// `GetPrefs` right after a boot from ROM, with no `Preferences` saved on
+/// the boot volume: the same 232 bytes on both, read back in Copperline.
+#[rustfmt::skip]
+const DEFAULT_PREFS: [u8; PREFS_SIZE as usize] = [
+    0x09, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC3, 0x50, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x09, 0x27, 0xC0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x07, 0xA1, 0x20, 0x00, 0x00, 0x00, 0x00,
+    0xC0, 0x00, 0x40, 0x00, 0x70, 0x00, 0xB0, 0x00, 0x3C, 0x00, 0x4C, 0x00, 0x3F, 0x00, 0x43, 0x00,
+    0x1F, 0xC0, 0x20, 0xC0, 0x1F, 0xC0, 0x20, 0x00, 0x0F, 0x00, 0x11, 0x00, 0x0D, 0x80, 0x12, 0x80,
+    0x04, 0xC0, 0x09, 0x40, 0x04, 0x60, 0x08, 0xA0, 0x00, 0x20, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x0E, 0x44, 0x00, 0x00, 0x0E, 0xEC, 0x00, 0x01, 0x0A, 0xAA,
+    0x00, 0x00, 0x0F, 0xFF, 0x06, 0x8B, 0x00, 0x00, 0x00, 0x81, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x07,
+    0x67, 0x65, 0x6E, 0x65, 0x72, 0x69, 0x63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x4B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02,
+    0x00, 0x20, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// `GetPrefs` (`A0` = buffer, `D0` = size): copies the system `Preferences`
+/// into the buffer, `min(size, 232)` bytes, and returns the buffer.
+///
+/// (A size above `$FFFF` is read as its low word, so `$00010000` copies
+/// nothing. On Kickstart 3.1 it would copy 232 and on 3.2 nothing; no
+/// program passes such a size on purpose, and the low word is the one that
+/// can't write past a buffer sized by a `move.w`.)
+///
+/// This runtime has one, the defaults a freshly booted Kickstart has
+/// ([`DEFAULT_PREFS`]); nothing sets `Preferences` here. The size is taken
+/// from the low word of `D0`, as `GetScreenData`'s is: a real Kickstart 3.2
+/// does the same (with a garbage high word, `$00010014` copied 20 bytes),
+/// where 3.1 takes all of `D0` (and copied 232), which a program that sets
+/// the size with `move.w` should not rely on either way.
+fn get_prefs_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let buffer = ctx.cpu.address_register(AddressRegister(0));
+    let size = ctx.cpu.data_register(DataRegister(0)) & 0xFFFF;
+    for (off, byte) in DEFAULT_PREFS.iter().take(size as usize).enumerate() {
+        ctx.mem.write_u8(buffer + off as u32, *byte);
+    }
+    ctx.cpu.set_data_register(DataRegister(0), buffer);
+    Ok(())
+}
+
+/// `CloseWorkBench` (no arguments): `TRUE` if the Workbench screen was open
+/// and is now closed, `FALSE` if it was already closed or has a window open
+/// on it. Measured on Kickstart 3.1 (40.68) and 3.2 in Copperline:
+/// `FALSE` when already closed (as in a boot from ROM), `FALSE` with a
+/// window open, `TRUE` once it is closed. Nothing is drawn here: the one
+/// default screen stays, and `LockPubScreen`/`GetScreenData` go on working
+/// as they do on a real one with the Workbench closed.
+fn close_workbench_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let state = &mut *ctx.intuition;
+    let closed = state.workbench_open && state.open_windows.is_empty();
+    if closed {
+        state.workbench_open = false;
+    }
+    ctx.cpu
+        .set_data_register(DataRegister(0), if closed { DTRUE } else { 0 });
+    Ok(())
+}
+
+/// `OpenWorkBench` (no arguments): opens the Workbench screen if it is closed
+/// and returns it, the same address every time and as `LockPubScreen(NULL)`
+/// gives (measured on Kickstart 3.1 and 3.2).
+fn open_workbench_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let screen = ensure_default_screen(ctx.intuition, ctx.heap, ctx.mem);
+    ctx.intuition.workbench_open = true;
+    ctx.cpu.set_data_register(DataRegister(0), screen);
     Ok(())
 }
 
@@ -554,6 +647,9 @@ pub fn register_intuition_handlers<C: Cpu + 'static>(
     reg!("AutoRequest", auto_request_handler::<C>);
     reg!("EasyRequestArgs", easy_request_args_handler::<C>);
     reg!("GetScreenData", get_screen_data_handler::<C>);
+    reg!("GetPrefs", get_prefs_handler::<C>);
+    reg!("CloseWorkBench", close_workbench_handler::<C>);
+    reg!("OpenWorkBench", open_workbench_handler::<C>);
     reg!("CurrentTime", current_time_handler::<C>);
     reg!("LockPubScreen", lock_pub_screen_handler::<C>);
     reg!("UnlockPubScreen", unlock_pub_screen_handler::<C>);
@@ -744,6 +840,166 @@ mod tests {
             [326, 330, 331, 332, 334, 338, 342]
         );
         assert_eq!(SCR_USERDATA + 4, SCREEN_SIZE);
+    }
+
+    // --- GetPrefs, CloseWorkBench, OpenWorkBench ---
+
+    /// A program that calls `GetPrefs` with a buffer at 0x1_8000 filled with
+    /// `fill` and `d0` as the size: the bytes after it, and what it returned.
+    fn get_prefs_with_d0(d0: u32, fill: u8) -> (Vec<u8>, u32) {
+        let buf_addr: u32 = 0x1_8000;
+        let mut words = vec![
+            move_imm_to_a(0),
+            (buf_addr >> 16) as u16,
+            buf_addr as u16,
+            move_imm_to_d(0),
+            (d0 >> 16) as u16,
+            d0 as u16,
+        ];
+        words.extend_from_slice(&jsr_disp16_a6(-132)); // GetPrefs
+        words.push(RTS);
+        let mut rt = intuition_program(&words);
+        for i in 0..300 {
+            rt.memory_mut().write_u8(buf_addr + i, fill);
+        }
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        let bytes = (0..300)
+            .map(|i| rt.memory().read_u8(buf_addr + i))
+            .collect();
+        (bytes, code as u32)
+    }
+
+    /// How many bytes `GetPrefs` wrote, under two fills.
+    fn get_prefs_len(d0: u32) -> usize {
+        [0xAA, 0x55]
+            .into_iter()
+            .map(|fill| {
+                get_prefs_with_d0(d0, fill)
+                    .0
+                    .iter()
+                    .rposition(|&b| b != fill)
+                    .map_or(0, |i| i + 1)
+            })
+            .max()
+            .unwrap()
+    }
+
+    #[test]
+    fn get_prefs_copies_the_size_given_up_to_232_bytes_and_returns_the_buffer() {
+        // Kickstart 3.1 (40.68) and 3.2 in Copperline: 20 for 20, 232 for
+        // 512, 0 for a size of 0 in the low word, and D0 is the buffer.
+        assert_eq!(get_prefs_len(20), 20);
+        assert_eq!(get_prefs_len(232), 232);
+        assert_eq!(get_prefs_len(512), 232);
+        assert_eq!(get_prefs_len(0), 0);
+        assert_eq!(get_prefs_with_d0(20, 0xAA).1, 0x1_8000);
+        // The size is the low word (as Kickstart 3.2's is; 3.1 copied 232
+        // for $00010014, which would overflow a buffer of the size meant).
+        assert_eq!(get_prefs_len(0x0001_0014), 20);
+        assert_eq!(get_prefs_len(0xFFFF_0000), 0);
+    }
+
+    #[test]
+    fn get_prefs_gives_the_defaults_of_a_freshly_booted_kickstart() {
+        let (bytes, _) = get_prefs_with_d0(232, 0xAA);
+        // The first fields, and the printer's name, as read on 3.1 and 3.2.
+        assert_eq!(bytes[..8], [0x09, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(&bytes[128..135], b"generic");
+        assert_eq!(bytes[..232], DEFAULT_PREFS[..]);
+        assert_eq!(bytes[232], 0xAA, "nothing past the struct is written");
+    }
+
+    /// `move.l d0,addr.l`.
+    fn store_d0(addr: u32) -> [u16; 3] {
+        [0x23C0, (addr >> 16) as u16, addr as u16]
+    }
+
+    /// Runs `calls` (an LVO each, or the marker `OPEN_WINDOW`/`CLOSE_WINDOW`)
+    /// and returns D0 after each, read back from 0x1_9000 on.
+    const OPEN_WINDOW: i32 = -204;
+    const CLOSE_WINDOW: i32 = -72;
+    fn workbench_calls(calls: &[i32]) -> Vec<u32> {
+        let nw_addr: u32 = 0x1_8000;
+        let mut full = movea_intuition_base_to_a6().to_vec();
+        for (i, &lvo) in calls.iter().enumerate() {
+            if lvo == OPEN_WINDOW {
+                full.extend_from_slice(&[move_imm_to_a(0), (nw_addr >> 16) as u16, nw_addr as u16]);
+                full.extend_from_slice(&jsr_disp16_a6(lvo as i16 as i32));
+                full.push(0x2440); // MOVEA.L D0,A2: the window, kept for CloseWindow
+            } else if lvo == CLOSE_WINDOW {
+                full.push(0x204A); // MOVEA.L A2,A0
+                full.extend_from_slice(&jsr_disp16_a6(lvo));
+            } else {
+                full.extend_from_slice(&jsr_disp16_a6(lvo));
+            }
+            full.extend_from_slice(&store_d0(0x1_9000 + 4 * i as u32));
+        }
+        full.push(RTS);
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load_words(&mut mem, entry, &full);
+        mem.write_u16(nw_addr + NW_WIDTH, 100);
+        mem.write_u16(nw_addr + NW_HEIGHT, 50);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x400,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed");
+        (0..calls.len() as u32)
+            .map(|i| rt.memory().read_u32(0x1_9000 + 4 * i))
+            .collect()
+    }
+
+    const CLOSE_WORKBENCH: i32 = -78;
+    const OPEN_WORKBENCH: i32 = -210;
+
+    #[test]
+    fn close_and_open_workbench_toggle_it_as_on_real_kickstart() {
+        // Kickstart 3.1 and 3.2: CloseWorkBench is TRUE when it closes the
+        // screen and FALSE when it is already closed; OpenWorkBench returns
+        // the screen, the same one each time, and CloseWorkBench closes it
+        // again. (A boot from ROM starts with it closed; a booted system has
+        // it open, so a program's first CloseWorkBench is TRUE here.)
+        let got = workbench_calls(&[
+            CLOSE_WORKBENCH,
+            CLOSE_WORKBENCH,
+            OPEN_WORKBENCH,
+            OPEN_WORKBENCH,
+            CLOSE_WORKBENCH,
+            CLOSE_WORKBENCH,
+        ]);
+        assert_eq!(got[..2], [1, 0], "closes, then already closed");
+        assert_ne!(got[2], 0, "OpenWorkBench returns the screen");
+        assert_eq!(got[2], got[3], "the same screen each time");
+        assert_eq!(got[4..], [1, 0]);
+    }
+
+    #[test]
+    fn a_window_opened_on_a_closed_workbench_opens_it_again() {
+        // Kickstart 3.1 and 3.2: after CloseWorkBench, an OpenWindow and its
+        // CloseWindow, CloseWorkBench is TRUE again: the window reopened it.
+        let got = workbench_calls(&[CLOSE_WORKBENCH, OPEN_WINDOW, CLOSE_WINDOW, CLOSE_WORKBENCH]);
+        assert_eq!(got[0], 1, "closed it");
+        assert_ne!(got[1], 0, "the window opened");
+        assert_eq!(got[3], 1, "and it had reopened the Workbench");
+    }
+
+    #[test]
+    fn a_window_open_on_the_workbench_keeps_it_from_closing() {
+        // Kickstart 3.1 and 3.2: FALSE with a window open, TRUE once it is
+        // closed.
+        let got = workbench_calls(&[OPEN_WINDOW, CLOSE_WORKBENCH, CLOSE_WINDOW, CLOSE_WORKBENCH]);
+        assert_ne!(got[0], 0, "the window opened");
+        assert_eq!(got[1], 0, "FALSE with a window open");
+        assert_eq!(got[3], 1, "TRUE after it is closed");
     }
 
     #[test]
