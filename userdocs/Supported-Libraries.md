@@ -347,6 +347,13 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   base it is given, which may be a per-opener base that its Open returned
   (`libnix4.library` returns one from each Open). Any other base is
   ignored, including a per-opener base that has already been closed.
+  A library file is looked for as `LIBS:name`, then as `name` relative to
+  the current directory (`OpenLibrary("Libs/x.library")` from the game's
+  own directory, or a bare `x.library` that is in it), then under the root
+  of `SYS:`, as a real Kickstart 3.1 and 3.2 do; a name with a volume in it
+  is used as given. (A real one also treats a name that goes to a parent as
+  relative to the current directory only; here a `/` at the root of a
+  volume stays at the root.)
 - `TaggedOpenLibrary` (V39, a private convenience of the ROM's own
   modules; the Kickstart 3.1 Shell opens `dos.library` with it): opens a
   standard library by number, as `OpenLibrary(name, 0)` -- 1 graphics, 2

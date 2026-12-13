@@ -142,3 +142,149 @@ fn missing_library_prints_open_failed_and_exits_ten() {
     );
     assert_eq!(stdout_of(&output), "open failed\n");
 }
+
+/// A temp dir with `Deep/test.library` only: no `LIBS:` has it.
+fn setup_deep_dir(tag: &str) -> TempDir {
+    let tmp = TempDir::new(tag);
+    fs::create_dir(tmp.path().join("Deep")).expect("create Deep");
+    fs::copy(TESTLIB_PATH, tmp.path().join("Deep").join("test.library"))
+        .expect("copy testlib fixture");
+    tmp
+}
+
+fn open_from(tmp: &TempDir, cwd: &str, name: &str) -> std::process::Output {
+    volamos()
+        .arg("-V")
+        .arg(format!("SYS:{}", tmp.path().display()))
+        .arg("--cwd")
+        .arg(cwd)
+        .arg(LIBCALL_PATH)
+        .arg(name)
+        .output()
+        .expect("failed to run volamos")
+}
+
+/// A real Kickstart 3.1 (40.68) and 3.2 open a library given as a path
+/// relative to the current directory, and a bare name that is in it
+/// (Copperline, with the library only in `TEST:Deep`): `Deep/x` from
+/// `TEST:`, and `x` from `TEST:Deep`. A door game that keeps its libraries
+/// in `Libs/` next to itself (Grotte, `OpenLibrary("Libs/topazterm.library")`)
+/// depends on it.
+#[test]
+fn opens_a_library_by_a_path_relative_to_the_current_directory() {
+    let tmp = setup_deep_dir("cwd-path");
+    let output = open_from(&tmp, "SYS:", "Deep/test.library");
+    assert_eq!(
+        stdout_of(&output),
+        EXPECTED_STDOUT,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn opens_a_bare_library_name_that_is_in_the_current_directory() {
+    let tmp = setup_deep_dir("cwd-bare");
+    let output = open_from(&tmp, "SYS:Deep", "test.library");
+    assert_eq!(
+        stdout_of(&output),
+        EXPECTED_STDOUT,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// And where the library isn't, it still fails, as on Kickstart: the bare
+/// name from `TEST:` (the library is in `TEST:Deep`) is `NULL` there.
+#[test]
+fn a_library_that_is_not_in_the_current_directory_or_libs_still_fails() {
+    let tmp = setup_deep_dir("cwd-miss");
+    let output = open_from(&tmp, "SYS:", "test.library");
+    assert_eq!(stdout_of(&output), "open failed\n");
+}
+
+/// And a relative path is looked for under `SYS:` too: on Kickstart 3.1 and
+/// 3.2 `Deep/x` opens from `RAM:`, which has no `Deep`, when it is in the
+/// boot volume's.
+#[test]
+fn opens_a_library_by_a_path_relative_to_the_root_of_sys_from_another_volume() {
+    let tmp = setup_deep_dir("sys-root");
+    let other = TempDir::new("sys-root-other");
+    let output = volamos()
+        .arg("-V")
+        .arg(format!("SYS:{}", tmp.path().display()))
+        .arg("-V")
+        .arg(format!("OTHER:{}", other.path().display()))
+        .arg("--cwd")
+        .arg("OTHER:")
+        .arg(LIBCALL_PATH)
+        .arg("Deep/test.library")
+        .output()
+        .expect("failed to run volamos");
+    assert_eq!(
+        stdout_of(&output),
+        EXPECTED_STDOUT,
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A name that goes to the current directory's parent: `/Deep/x` opens from
+/// `TEST:Deep` on Kickstart 3.1 and 3.2 (its parent has `Deep`). (From the
+/// root of a volume it fails there, where this runtime's file system takes
+/// the parent of a root to be the root: a difference of the file system's,
+/// not of library lookup, and not covered here.)
+#[test]
+fn a_parent_relative_library_name_opens_from_the_current_directorys_parent() {
+    let tmp = setup_deep_dir("parent");
+    let from_deep = open_from(&tmp, "SYS:Deep", "/Deep/test.library");
+    assert_eq!(stdout_of(&from_deep), EXPECTED_STDOUT);
+}
+
+/// What is looked at first: `LIBS:`, then the current directory, then the
+/// root of `SYS:`. A file that is not a library in a place that comes later
+/// would make the open fail if it were taken, so success shows it wasn't.
+#[test]
+fn libs_comes_before_the_current_directory_and_the_current_directory_before_sys() {
+    // `LIBS:` over the current directory: a good one in `libs/`, rubbish in
+    // the directory the program is in.
+    let tmp = setup_libs_dir("precedence-libs");
+    fs::create_dir(tmp.path().join("Deep")).expect("create Deep");
+    fs::write(
+        tmp.path().join("Deep").join("test.library"),
+        b"not a library",
+    )
+    .expect("write rubbish");
+    let output = volamos()
+        .arg("-V")
+        .arg(format!("SYS:{}", tmp.path().display()))
+        .arg("-a")
+        .arg("LIBS:SYS:libs")
+        .arg("--cwd")
+        .arg("SYS:Deep")
+        .arg(LIBCALL_PATH)
+        .arg("test.library")
+        .output()
+        .expect("failed to run volamos");
+    assert_eq!(stdout_of(&output), EXPECTED_STDOUT, "LIBS: first");
+
+    // The current directory over `SYS:`: the good one is `SYS:Deep/`, and
+    // there is rubbish at `SYS:Deep/Deep/`.
+    let tmp = setup_deep_dir("precedence-cwd");
+    fs::create_dir_all(tmp.path().join("Deep").join("Deep")).expect("create Deep/Deep");
+    fs::write(
+        tmp.path().join("Deep").join("Deep").join("test.library"),
+        b"not a library",
+    )
+    .expect("write rubbish");
+    // From `SYS:Deep`, `Deep/test.library` is the rubbish in the current
+    // directory, and the good one is under `SYS:`: taking the current
+    // directory's first, the open fails, as it does on a real Kickstart's
+    // (which finds a library there only if it is one).
+    let from_deep = open_from(&tmp, "SYS:Deep", "Deep/test.library");
+    assert_ne!(
+        stdout_of(&from_deep),
+        EXPECTED_STDOUT,
+        "the current directory comes before SYS:"
+    );
+}
