@@ -7,8 +7,8 @@
 //! host clock.
 //!
 //! Struct offsets follow NDK 3.2 headers and m68k word alignment.
-//! `Layer_Info` is reserved as an opaque zeroed region, and the private
-//! `Window` tail after `MoreFlags` is omitted.
+//! `Layer_Info` is a zeroed region of its real size (102 bytes), and the
+//! private `Window` tail after `MoreFlags` is omitted.
 
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{DispatchError, HandlerContext, LibraryTable};
@@ -20,9 +20,9 @@ use crate::memory::AddressSpace;
 
 // ---- struct Screen (intuition/screens.h) -----------------------------
 
-/// `sizeof(struct Screen)` for this runtime's purposes -- see the module
-/// docs' "Struct layouts" paragraph for the `Layer_Info` approximation.
-const SCREEN_SIZE: u32 = 332;
+/// `sizeof(struct Screen)`: 346, as in the NDK 3.2 headers and as a real
+/// Kickstart 3.1 and 3.2 copy for `GetScreenData` (see [`SCR_LAYERINFO_SIZE`]).
+const SCREEN_SIZE: u32 = 346;
 const SCR_NEXTSCREEN: u32 = 0;
 const SCR_FIRSTWINDOW: u32 = 4;
 const SCR_LEFTEDGE: u32 = 8;
@@ -47,14 +47,17 @@ const SCR_RASTPORT: u32 = 84;
 const SCR_BITMAP: u32 = 184;
 /// Byte offset of the reserved, zeroed `struct Layer_Info` region.
 const SCR_LAYERINFO: u32 = 224;
-const SCR_LAYERINFO_SIZE: u32 = 88;
-const SCR_FIRSTGADGET: u32 = 312;
-const SCR_DETAILPEN: u32 = 316;
-const SCR_BLOCKPEN: u32 = 317;
-const SCR_SAVECOLOR0: u32 = 318;
-const SCR_BARLAYER: u32 = 320;
-const SCR_EXTDATA: u32 = 324;
-const SCR_USERDATA: u32 = 328;
+/// `sizeof(struct Layer_Info)`, 102 in the NDK 3.2 headers: the tail of
+/// `struct Screen` follows it, so 346 is what `GetScreenData` copies on a
+/// real Kickstart 3.1 (40.68) and 3.2 (measured, with a buffer of 512).
+const SCR_LAYERINFO_SIZE: u32 = 102;
+const SCR_FIRSTGADGET: u32 = 326;
+const SCR_DETAILPEN: u32 = 330;
+const SCR_BLOCKPEN: u32 = 331;
+const SCR_SAVECOLOR0: u32 = 332;
+const SCR_BARLAYER: u32 = 334;
+const SCR_EXTDATA: u32 = 338;
+const SCR_USERDATA: u32 = 342;
 
 /// `WBENCHSCREEN` (`0x0001`), per `intuition/screens.h` -- this
 /// runtime's one default screen is always this type.
@@ -235,10 +238,9 @@ fn ensure_default_screen<M: AddressSpace>(
     mem.write_u8(bm + BM_FLAGS, 0);
     mem.write_u8(bm + BM_DEPTH, 1);
 
-    mem.write_u32(screen + SCR_LAYERINFO, 0);
-    // Zero the rest of the reserved Layer_Info blob.
-    for off in (4..SCR_LAYERINFO_SIZE).step_by(4) {
-        mem.write_u32(screen + SCR_LAYERINFO + off, 0);
+    // Zero the reserved Layer_Info blob (102 bytes, not a multiple of 4).
+    for off in (0..SCR_LAYERINFO_SIZE).step_by(2) {
+        mem.write_u16(screen + SCR_LAYERINFO + off, 0);
     }
     mem.write_u32(screen + SCR_FIRSTGADGET, 0);
     mem.write_u8(screen + SCR_DETAILPEN, 0);
@@ -313,9 +315,17 @@ fn easy_request_args_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
 /// one default screen regardless of requested type). Copies
 /// `min(size, sizeof(struct Screen))` bytes of the default screen into
 /// the buffer; `D0` = `TRUE`.
+///
+/// **`size` is the low word of `D0`.** A real Kickstart 3.1 (40.68) and 3.2
+/// ignore the high word: measured in Copperline with `D0` = `$FFFF0014` and
+/// a 512-byte buffer, 20 bytes were written, not 346, and `$FFFF0000` wrote
+/// none. Programs that set the size with `move.w #n,d0` leave whatever the
+/// last call returned above it (Shogun's door passes 190 that way, over a
+/// 192-byte stack frame, and a copy of the whole struct overwrote its return
+/// address). A size over `sizeof(struct Screen)` (346) copies 346.
 fn get_screen_data_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let buffer = ctx.cpu.address_register(AddressRegister(0));
-    let size = ctx.cpu.data_register(DataRegister(0));
+    let size = ctx.cpu.data_register(DataRegister(0)) & 0xFFFF;
     let screen = ensure_default_screen(ctx.intuition, ctx.heap, ctx.mem);
     let copy_len = size.min(SCREEN_SIZE);
     for off in 0..copy_len {
@@ -652,6 +662,88 @@ mod tests {
         let height = rt.memory().read_u16(buf_addr + SCR_HEIGHT);
         assert_eq!(width, 640);
         assert_eq!(height, 200);
+    }
+
+    /// A program that calls `GetScreenData` with `size` in `D0`, and a buffer
+    /// at 0x1_8000 pre-filled with `fill`: the bytes it left.
+    fn get_screen_data_filled(d0: u32, fill: u8) -> Vec<u8> {
+        let buf_addr: u32 = 0x1_8000;
+        let mut words = vec![
+            move_imm_to_a(0),
+            (buf_addr >> 16) as u16,
+            buf_addr as u16,
+            move_imm_to_d(0),
+            (d0 >> 16) as u16,
+            d0 as u16,
+        ];
+        words.extend_from_slice(&jsr_disp16_a6(-426));
+        words.push(RTS);
+        let mut rt = intuition_program(&words);
+        for i in 0..400 {
+            rt.memory_mut().write_u8(buf_addr + i, fill);
+        }
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed");
+        (0..400)
+            .map(|i| rt.memory().read_u8(buf_addr + i))
+            .collect()
+    }
+
+    /// How many bytes `GetScreenData` wrote: the last that differs from the
+    /// fill, under two fills so that a byte the screen has as the fill value
+    /// still shows.
+    fn get_screen_data_with_d0(d0: u32) -> usize {
+        [0xAA, 0x55]
+            .into_iter()
+            .map(|fill| {
+                get_screen_data_filled(d0, fill)
+                    .iter()
+                    .rposition(|&b| b != fill)
+                    .map_or(0, |i| i + 1)
+            })
+            .max()
+            .unwrap()
+    }
+
+    #[test]
+    fn get_screen_data_size_is_the_low_word_of_d0_as_on_real_kickstart() {
+        // Real Kickstart 3.1 (40.68) and 3.2, from Copperline: the high word
+        // is garbage a `move.w #n,d0` left behind, and is ignored.
+        assert_eq!(get_screen_data_with_d0(20), 20);
+        assert_eq!(get_screen_data_with_d0(0x0001_0014), 20);
+        assert_eq!(get_screen_data_with_d0(0xFFFF_0014), 20);
+        assert_eq!(get_screen_data_with_d0(0x00BE_00BE), 190);
+        assert_eq!(get_screen_data_with_d0(0xFFFF_0000), 0);
+    }
+
+    #[test]
+    fn get_screen_data_copies_at_most_a_346_byte_struct_screen() {
+        // sizeof(struct Screen) in the NDK 3.2 headers, and what a real
+        // Kickstart 3.1 and 3.2 copy for a size of 512.
+        assert_eq!(SCREEN_SIZE, 346);
+        assert_eq!(get_screen_data_with_d0(512), 346);
+        assert_eq!(get_screen_data_with_d0(346), 346);
+        assert_eq!(get_screen_data_with_d0(345), 345);
+    }
+
+    #[test]
+    fn the_tail_of_struct_screen_is_at_the_ndk_offsets() {
+        // From `offsetof` in the NDK 3.2 headers (m68k-amigaos-gcc 16.2):
+        // Layer_Info is 102 bytes, so the fields after it start at 326.
+        assert_eq!(SCR_LAYERINFO + SCR_LAYERINFO_SIZE, 326);
+        assert_eq!(
+            [
+                SCR_FIRSTGADGET,
+                SCR_DETAILPEN,
+                SCR_BLOCKPEN,
+                SCR_SAVECOLOR0,
+                SCR_BARLAYER,
+                SCR_EXTDATA,
+                SCR_USERDATA
+            ],
+            [326, 330, 331, 332, 334, 338, 342]
+        );
+        assert_eq!(SCR_USERDATA + 4, SCREEN_SIZE);
     }
 
     #[test]

@@ -620,6 +620,10 @@ but no actual rendering or user input. `OpenWindow`/`CloseWindow`
 attach a window to a single, lazily-created default public screen
 (always `WBENCHSCREEN`-typed); `LockPubScreen`/`UnlockPubScreen`/
 `GetScreenData` work against it; custom screens aren't supported.
+`GetScreenData` takes its size from the low word of `D0` and copies at
+most 346 bytes (`sizeof(struct Screen)`), as a real Kickstart 3.1 and 3.2
+do: a program that sets the size with `move.w` and leaves garbage above it
+gets the bytes it asked for, not the whole struct on top of its stack.
 `DisplayAlert` follows real `exec.library` alert semantics, and
 `CurrentTime` reads the host clock. `AutoRequest`/`EasyRequestArgs`
 (which report which button a real user pressed) return a fixed
