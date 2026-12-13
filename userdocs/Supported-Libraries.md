@@ -653,6 +653,23 @@ default screen. The Workbench starts open, as on a booted system (a boot from
 ROM alone starts with it closed), and nothing is drawn: closing it changes
 only what these calls answer.
 
+## graphics.library
+
+Headless, like `intuition.library` above: the calls a text-mode program makes,
+with nothing drawn. `OpenFont`/`CloseFont`/`SetFont` know the one font
+`topaz.font` at 8 (a real `TextFont` with its real metrics, and no glyph
+data); `SetAPen`, `SetBPen`, `SetDrMd`, `Move`, `Draw`, `Text`, `TextLength`,
+`RectFill` and `SetRast` keep a `RastPort`'s state and draw nothing; `WaitTOF`
+and `WaitBlit` return at once. The default screen has a `ColorMap` of the 32
+colours the Workbench's has on Kickstart 3.1 and 3.2, which `LoadRGB4` sets
+entries of (the one case measured on a real Kickstart is a count within the
+map, which volamos does as it does; a count past the map's end stops at it
+here, and a `NULL` `ViewPort` or a missing map is ignored) and `GetRGB4`
+reads (`-1` past the end, as on a real one). `VBeamPos` gives a scan line, 0 to 312,
+where the beam would be: from the emulated time under `--clock-mhz`, so a run
+is repeatable, and from the host's clock without; door games seed their
+random numbers with it. Every other `graphics.library` call is unhandled.
+
 ## Math libraries
 
 `mathffp`, `mathtrans`, `mathieeedoubbas`, `mathieeedoubtrans` — real

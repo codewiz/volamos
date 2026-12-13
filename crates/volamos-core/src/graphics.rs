@@ -1,5 +1,9 @@
-//! `graphics.library`: `OpenFont`/`CloseFont`/`SetFont` only, and only
-//! for the one font this runtime can honestly claim to know everything
+//! `graphics.library`, headless: fonts, a `RastPort`'s drawing state, the
+//! palette (`LoadRGB4`, `GetRGB4`, over the `ColorMap` the default screen
+//! gets from [`alloc_default_colormap`], called from `crate::intuition`
+//! where the screen is made) and the beam (`VBeamPos`). The fonts:
+//! `OpenFont`/`CloseFont`/`SetFont` handle only
+//! the one font this runtime can honestly claim to know everything
 //! about -- the built-in ROM font `"topaz.font"` at 8pt ("topaz 8").
 //! (`SetFont` itself is font-agnostic -- a pure RastPort field update,
 //! see [`set_font_handler`] -- but the only font `OpenFont` will ever
@@ -40,7 +44,7 @@
 //! long) struct alignment -- same provenance discipline as
 //! `crate::intuition`'s `SCR_*`/`WIN_*` consts.
 
-use crate::cpu::{AddressRegister, Cpu};
+use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{DispatchError, HandlerContext, LibraryTable};
 use crate::execlist::{LN_NAME, LN_PRED, LN_PRI, LN_SUCC, LN_TYPE};
 use crate::guestmem::{GuestHeap, read_c_string};
@@ -367,6 +371,133 @@ fn set_rast_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     Ok(())
 }
 
+// ---- struct ColorMap (graphics/view.h), what a ViewPort's colours are in ----
+
+/// Byte offsets of `struct ColorMap`'s `Flags` (UBYTE), `Type` (UBYTE),
+/// `Count` (UWORD) and `ColorTable` (UWORD pointer): `m68k-amigaos-gcc`'s
+/// `offsetof` on the NDK 3.2 headers gives 0, 1, 2 and 4, and a size of 52.
+pub(crate) const CM_TYPE: u32 = 1;
+pub(crate) const CM_COUNT: u32 = 2;
+pub(crate) const CM_COLORTABLE: u32 = 4;
+pub(crate) const COLORMAP_SIZE: u32 = 52;
+/// `COLORMAP_TYPE_V39`, the `Type` of the default screen's map.
+pub(crate) const COLORMAP_TYPE_V39: u8 = 2;
+
+/// The colours a real Kickstart 3.1 (40.68) and 3.2 give the Workbench
+/// screen's `ColorMap` (32 entries, `Count` 32), read back with `GetRGB4`
+/// in Copperline: the same on both.
+pub(crate) const DEFAULT_COLORS: [u16; 32] = [
+    0x0AAA, 0x0000, 0x0FFF, 0x068B, 0x000F, 0x0F0F, 0x00FF, 0x0FFF, 0x0620, 0x0E50, 0x09F1, 0x0EB0,
+    0x055F, 0x092F, 0x00F8, 0x0CCC, 0x0000, 0x0E44, 0x0000, 0x0EEC, 0x0444, 0x0555, 0x0666, 0x0777,
+    0x0888, 0x0999, 0x0AAA, 0x0BBB, 0x0CCC, 0x0DDD, 0x0EEE, 0x0FFF,
+];
+
+/// Allocates the `ColorMap` of the default screen's `ViewPort`, with
+/// [`DEFAULT_COLORS`] in a table of its own, and returns it. Zeroed otherwise
+/// (`Flags`, the transparency fields). Called when the screen is made, from
+/// `crate::intuition`; panics if the guest heap has no room for 116 bytes,
+/// as the screen's other allocations do.
+pub(crate) fn alloc_default_colormap(heap: &mut GuestHeap, mem: &mut dyn AddressSpace) -> u32 {
+    let colormap = heap
+        .alloc(&mut *mem, COLORMAP_SIZE)
+        .expect("guest heap has room for the Screen's ColorMap");
+    let table = heap
+        .alloc(&mut *mem, 2 * DEFAULT_COLORS.len() as u32)
+        .expect("guest heap has room for the ColorMap's colour table");
+    for off in (0..COLORMAP_SIZE).step_by(4) {
+        mem.write_u32(colormap + off, 0);
+    }
+    mem.write_u8(colormap + CM_TYPE, COLORMAP_TYPE_V39);
+    mem.write_u16(colormap + CM_COUNT, DEFAULT_COLORS.len() as u16);
+    mem.write_u32(colormap + CM_COLORTABLE, table);
+    for (i, color) in DEFAULT_COLORS.iter().enumerate() {
+        mem.write_u16(table + 2 * i as u32, *color);
+    }
+    colormap
+}
+
+/// The colour table of the `ColorMap` at `cm`, as `(table, count)`, if there
+/// is one.
+fn color_table(mem: &dyn AddressSpace, cm: u32) -> Option<(u32, u32)> {
+    if cm == 0 {
+        return None;
+    }
+    let table = mem.read_u32(cm + CM_COLORTABLE);
+    let count = u32::from(mem.read_u16(cm + CM_COUNT));
+    (table != 0).then_some((table, count))
+}
+
+/// `LoadRGB4` (`A0` = `ViewPort`, `A1` = a table of `UWORD` colours as
+/// `$0RGB`, `D0` = how many): sets that many entries of the `ViewPort`'s
+/// `ColorMap`, from the first, and returns nothing. Nothing is shown here, so
+/// the map is all there is to set.
+///
+/// Measured against `GetRGB4` on Kickstart 3.1 (40.68) and 3.2 in
+/// Copperline: `LoadRGB4(vp, {$0F00, $00F0}, 2)` made entry 0 `$F00` and
+/// entry 1 `$0F0`, and a count of 0 changed nothing. Not measured, and
+/// guarded here so that a guest's mistake is not a host's: a count above the
+/// map's `Count` stops at it, a `ViewPort` that is `NULL` or has no map does
+/// nothing (a real one would likely fault), and the low 12 bits of an entry
+/// are kept, as the map holds 4 bits a gun.
+fn load_rgb4_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let viewport = ctx.cpu.address_register(AddressRegister(0));
+    let colors = ctx.cpu.address_register(AddressRegister(1));
+    let count = ctx.cpu.data_register(DataRegister(0)) & 0xFFFF;
+    if viewport == 0 {
+        return Ok(());
+    }
+    let cm = ctx.mem.read_u32(viewport + crate::intuition::VP_COLORMAP);
+    let Some((table, map_count)) = color_table(&*ctx.mem, cm) else {
+        return Ok(());
+    };
+    for i in 0..count.min(map_count) {
+        let color = ctx.mem.read_u16(colors + 2 * i) & 0x0FFF;
+        ctx.mem.write_u16(table + 2 * i, color);
+    }
+    Ok(())
+}
+
+/// `GetRGB4` (`A0` = `ColorMap`, `D0` = entry): the entry's `$0RGB`, or `-1`
+/// for one the map doesn't have (Kickstart 3.1 and 3.2 give `-1` for entry
+/// `Count` and for 999).
+fn get_rgb4_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let cm = ctx.cpu.address_register(AddressRegister(0));
+    let entry = ctx.cpu.data_register(DataRegister(0));
+    let color = match color_table(&*ctx.mem, cm) {
+        Some((table, count)) if entry < count => u32::from(ctx.mem.read_u16(table + 2 * entry)),
+        _ => u32::MAX,
+    };
+    ctx.cpu.set_data_register(DataRegister(0), color);
+    Ok(())
+}
+
+/// Lines in a PAL frame, 0 to 312 on a real Kickstart 3.1 and 3.2 (the range
+/// `VBeamPos` took over 20 000 calls in Copperline, changing as the beam
+/// moved).
+const FRAME_LINES: u128 = 313;
+/// A scan line is 64 microseconds.
+const LINE_MICROS: u128 = 64;
+
+/// The scan line a counter of E-clock `ticks` is at: 64 microseconds to a
+/// line, wrapping every 313.
+fn beam_line(ticks: u64) -> u32 {
+    let micros = u128::from(ticks) * 1_000_000 / u128::from(crate::exectask::ECLOCK_PAL_HZ);
+    ((micros / LINE_MICROS) % FRAME_LINES) as u32
+}
+
+/// `VBeamPos` (no args): the vertical position of the video beam, as a line
+/// number. There is no beam here, so it is where one would be: the line the
+/// time is at (see [`beam_line`]), from the emulated time under `--clock-mhz`
+/// (the same E-clock `ReadEClock` reads, which advances as the program's
+/// instructions do, so a loop waiting for the line to change ends, and a run
+/// is repeatable) and from the host's monotonic clock without. Door games seed
+/// their random numbers with it.
+fn vbeam_pos_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let line = beam_line(crate::exectask::eclock_ticks_now(&*ctx.cpu));
+    ctx.cpu.set_data_register(DataRegister(0), line);
+    Ok(())
+}
+
 /// `WaitTOF` (no args). Returns immediately -- no display beam to wait
 /// on.
 fn wait_tof_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
@@ -415,6 +546,9 @@ pub fn register_graphics_handlers<C: Cpu + 'static>(
     reg!("TextLength", text_length_handler::<C>);
     reg!("RectFill", rect_fill_handler::<C>);
     reg!("SetRast", set_rast_handler::<C>);
+    reg!("LoadRGB4", load_rgb4_handler::<C>);
+    reg!("GetRGB4", get_rgb4_handler::<C>);
+    reg!("VBeamPos", vbeam_pos_handler::<C>);
     reg!("WaitTOF", wait_tof_handler::<C>);
     reg!("WaitBlit", wait_blit_handler::<C>);
 }
@@ -503,6 +637,165 @@ mod tests {
         assert_eq!(rt.memory().read_u16(font + TF_BOLDSMEAR), 1);
         assert_eq!(rt.memory().read_u8(font + TF_LOCHAR), 0);
         assert_eq!(rt.memory().read_u8(font + TF_HICHAR), 255);
+    }
+
+    // --- LoadRGB4, GetRGB4, VBeamPos ---
+
+    /// A program that locks the default public screen (keeping it in A2),
+    /// then runs `body` with A6 = graphics.library; returns D0 at the end.
+    /// Colour words to load are at 0x1_8000.
+    fn screen_program(body: &[u16], colors: &[u16]) -> i32 {
+        use crate::dispatch::INTUITION_LIBRARY_BASE;
+        let mut full = vec![
+            move_imm_to_a(6),
+            (INTUITION_LIBRARY_BASE >> 16) as u16,
+            INTUITION_LIBRARY_BASE as u16,
+            move_imm_to_a(0), // A0 = NULL: the default public screen
+            0,
+            0,
+        ];
+        full.extend_from_slice(&jsr_disp16_a6(-510)); // LockPubScreen
+        full.push(0x2440); // movea.l d0,a2
+        full.extend_from_slice(&movea_graphics_base_to_a6());
+        full.extend_from_slice(body);
+        full.push(RTS);
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load_words(&mut mem, entry, &full);
+        for (i, &c) in colors.iter().enumerate() {
+            mem.write_u16(0x1_8000 + 2 * i as u32, c);
+        }
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x400,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed")
+    }
+
+    /// `LoadRGB4(screen->ViewPort, colors, count)` then `GetRGB4(map, entry)`.
+    fn load_then_get(colors: &[u16], count: u16, entry: u16) -> i32 {
+        let body = [
+            0x41EA,
+            44, // lea 44(a2),a0: the ViewPort
+            move_imm_to_a(1),
+            0x0001,
+            0x8000, // movea.l #$18000,a1
+            0x303C,
+            count, // move.w #count,d0
+        ];
+        let mut full = body.to_vec();
+        full.extend_from_slice(&jsr_disp16_a6(-192)); // LoadRGB4
+        full.extend_from_slice(&[
+            0x206A, 48, // movea.l 48(a2),a0: the ColorMap
+            0x303C, entry, // move.w #entry,d0
+        ]);
+        full.extend_from_slice(&jsr_disp16_a6(-582)); // GetRGB4
+        screen_program(&full, colors)
+    }
+
+    #[test]
+    fn load_rgb4_sets_the_entries_get_rgb4_reads_as_on_real_kickstart() {
+        // Kickstart 3.1 and 3.2: LoadRGB4(vp, {$0F00, $00F0}, 2) made
+        // entries 0 and 1 $F00 and $0F0.
+        assert_eq!(load_then_get(&[0x0F00, 0x00F0], 2, 0), 0x0F00);
+        assert_eq!(load_then_get(&[0x0F00, 0x00F0], 2, 1), 0x00F0);
+        // Past what was loaded, the default stays (entry 2 is $FFF).
+        assert_eq!(load_then_get(&[0x0F00, 0x00F0], 2, 2), 0x0FFF);
+        // A count of 0 changes nothing: entry 0 is still $AAA.
+        assert_eq!(load_then_get(&[0x0F00], 0, 0), 0x0AAA);
+        // Only the low 12 bits are kept.
+        assert_eq!(load_then_get(&[0xABCD], 1, 0), 0x0BCD);
+    }
+
+    #[test]
+    fn the_default_screens_colormap_is_the_workbenchs() {
+        // 32 entries: $AAA, $000, $FFF, $68B for the Workbench's four and
+        // the rest as the real ones (GetRGB4 on both Kickstarts).
+        let get = |entry: u16| {
+            let mut body = vec![0x206A, 48, 0x303C, entry];
+            body.extend_from_slice(&jsr_disp16_a6(-582));
+            screen_program(&body, &[])
+        };
+        assert_eq!(
+            [get(0), get(1), get(2), get(3), get(8), get(31)],
+            [0x0AAA, 0x0000, 0x0FFF, 0x068B, 0x0620, 0x0FFF]
+        );
+        // An entry the map doesn't have is -1, as on a real one.
+        assert_eq!(get(32), -1);
+        assert_eq!(get(999), -1);
+    }
+
+    #[test]
+    fn load_rgb4_stops_at_the_end_of_the_map_and_survives_a_missing_one() {
+        // 40 colours into a map of 32: entry 31 is the 32nd, nothing past it.
+        let colors: Vec<u16> = (0..40).map(|i| 0x0100 + i).collect();
+        assert_eq!(load_then_get(&colors, 40, 31), 0x0100 + 31);
+        assert_eq!(load_then_get(&colors, 40, 32), -1);
+        // A ViewPort with no ColorMap (cleared first: `clr.l 48(a2)`), and
+        // a map that isn't there, do nothing and answer -1.
+        let mut body = vec![
+            0x42AA,
+            48,
+            0x41EA,
+            44,
+            move_imm_to_a(1),
+            0x0001,
+            0x8000,
+            0x303C,
+            2,
+        ];
+        body.extend_from_slice(&jsr_disp16_a6(-192)); // LoadRGB4
+        body.extend_from_slice(&[0x206A, 48, 0x303C, 0]);
+        body.extend_from_slice(&jsr_disp16_a6(-582)); // GetRGB4(NULL, 0)
+        assert_eq!(screen_program(&body, &[0x0123, 0x0456]), -1);
+        // And a NULL ViewPort.
+        let mut body = vec![
+            move_imm_to_a(0),
+            0,
+            0,
+            move_imm_to_a(1),
+            0x0001,
+            0x8000,
+            0x303C,
+            2,
+        ];
+        body.extend_from_slice(&jsr_disp16_a6(-192));
+        body.extend_from_slice(&[0x7007]); // moveq #7,d0
+        assert_eq!(screen_program(&body, &[0x0123, 0x0456]), 7);
+    }
+
+    #[test]
+    fn the_beam_line_follows_the_time_and_wraps_each_frame() {
+        let hz = u64::from(crate::exectask::ECLOCK_PAL_HZ);
+        assert_eq!(beam_line(0), 0);
+        // 64 microseconds is a line: 46 E-clock ticks (1.41 us each) is 65 us.
+        assert_eq!(beam_line(46), 1);
+        assert_eq!(beam_line(45), 0, "63.4 us is still the first line");
+        // A frame is 313 lines, 20 032 us: 14 210 ticks is 20 031 us.
+        assert_eq!(beam_line(14_210), 312);
+        assert_eq!(beam_line(14_211), 0, "and then it wraps");
+        // A second is 49.9 frames: the line is where the fraction puts it.
+        assert_eq!(beam_line(hz), (1_000_000 / 64 % 313) as u32);
+        // Never out of 0..=312, whatever the time.
+        for ticks in (0..5_000_000).step_by(997) {
+            assert!(beam_line(ticks) <= 312);
+        }
+    }
+
+    #[test]
+    fn vbeam_pos_is_a_line_of_a_frame() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&jsr_disp16_a6(-384)); // VBeamPos
+        let line = screen_program(&body, &[]);
+        // 0 to 312, the range Kickstart 3.1 and 3.2 gave in Copperline.
+        assert!((0..=312).contains(&line), "line {line}");
     }
 
     #[test]

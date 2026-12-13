@@ -66,7 +66,7 @@ const WBENCHSCREEN: u16 = 0x0001;
 // ---- struct ViewPort (graphics/view.h), embedded in Screen -----------
 
 const VP_NEXT: u32 = 0;
-const VP_COLORMAP: u32 = 4;
+pub(crate) const VP_COLORMAP: u32 = 4;
 const VP_DWIDTH: u32 = 24;
 const VP_DHEIGHT: u32 = 26;
 const VP_MODES: u32 = 32;
@@ -223,10 +223,12 @@ fn ensure_default_screen<M: AddressSpace>(
     mem.write_u8(screen + SCR_WBORBOTTOM, 0);
     mem.write_u32(screen + SCR_FONT, 0);
 
-    // ViewPort: no real ColorMap/copper lists, but honest dimensions.
+    // ViewPort: a ColorMap with the Workbench's colours but no copper
+    // lists, and honest dimensions.
+    let colormap = crate::graphics::alloc_default_colormap(heap, mem);
     let vp = screen + SCR_VIEWPORT;
     mem.write_u32(vp + VP_NEXT, 0);
-    mem.write_u32(vp + VP_COLORMAP, 0);
+    mem.write_u32(vp + VP_COLORMAP, colormap);
     mem.write_u16(vp + VP_DWIDTH, 640);
     mem.write_u16(vp + VP_DHEIGHT, 200);
     mem.write_u16(vp + VP_MODES, 0);

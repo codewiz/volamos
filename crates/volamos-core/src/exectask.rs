@@ -3835,7 +3835,7 @@ fn read_eclock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// The E-clock counter `ReadEClock` reports -- see [`read_eclock_handler`]
 /// for where it comes from, with and without `--clock-mhz`. Also what a
 /// `UNIT_WAITECLOCK` request is measured against.
-fn eclock_ticks_now<C: Cpu>(cpu: &C) -> u64 {
+pub(crate) fn eclock_ticks_now<C: Cpu>(cpu: &C) -> u64 {
     match cpu.clock_hz() {
         Some(clock_hz) => {
             let emulated_secs = cpu.emulated_cycles() as f64 / clock_hz;
