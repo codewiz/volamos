@@ -236,8 +236,9 @@ pub struct LockEntry {
     /// "`CurrentDir` and Amiga-path reconstruction" section).
     pub amiga_path: String,
     /// The access mode requested at `Lock` time ([`SHARED_LOCK`] or
-    /// [`EXCLUSIVE_LOCK`]) -- recorded for debuggability only, since this
-    /// runtime doesn't enforce real exclusivity (single process).
+    /// [`EXCLUSIVE_LOCK`]). Another lock on the object is not refused for
+    /// it, but `OpenFromLock` makes the handle of an exclusive one
+    /// exclusive (see [`DosState::open_from_lock`]).
     pub access: i32,
 }
 

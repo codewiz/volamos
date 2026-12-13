@@ -1090,11 +1090,9 @@ impl DosState {
     /// semantics would destroy data for no reason a real filesystem
     /// would ever have. This always opens the existing file read+write
     /// (falling back to read-only) via [`Self::open_resolved`]'s
-    /// `MODE_OLDFILE` branch, for both access modes -- reading the
-    /// autodoc's "NEWFILE-like" wording as describing the resulting
-    /// handle's nominal access-mode *label* (which this runtime doesn't
-    /// track per-[`HostHandle`] at all -- there's no field to set either
-    /// way), not a license to re-create an already-locked file.
+    /// `MODE_OLDFILE` branch, for both access modes. A handle opened from
+    /// an `EXCLUSIVE_LOCK` is exclusive, as a `MODE_NEWFILE` one is, so
+    /// the file is in use until it is closed.
     pub fn open_from_lock(
         &mut self,
         heap: &mut GuestHeap,
@@ -1106,11 +1104,16 @@ impl DosState {
             .get(&lock_addr)
             .ok_or(ERROR_INVALID_LOCK)?
             .clone();
-        let result = self.open_resolved(heap, mem, entry.host_path, entry.amiga_path, MODE_OLDFILE);
-        if result.is_ok() {
-            self.unlock(heap, lock_addr);
+        let bptr =
+            self.open_resolved(heap, mem, entry.host_path, entry.amiga_path, MODE_OLDFILE)?;
+        if entry.access == crate::doslock::EXCLUSIVE_LOCK
+            && let Some(HostHandle::HostFile { exclusive, .. }) =
+                self.handles.get_mut(&addr_from_bptr(bptr))
+        {
+            *exclusive = true;
         }
-        result
+        self.unlock(heap, lock_addr);
+        Ok(bptr)
     }
 
     /// Opens `host_path` directly (no `Vfs` resolution at all) and
@@ -3761,6 +3764,34 @@ mod tests {
             !dos.locks.contains_key(&lock_addr),
             "a successful OpenFromLock must relinquish the lock"
         );
+    }
+
+    #[test]
+    fn open_from_lock_on_an_exclusive_lock_gives_an_exclusive_handle() {
+        let tmp = TempDir::new("openfromlock_exclusive");
+        fs::write(tmp.path().join("f.txt"), b"hello").unwrap();
+        fs::write(tmp.path().join("g.txt"), b"hello").unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let mut open_from = |dos: &mut DosState, name: &str, access: i32| {
+            let lock = dos.lock(&mut heap, &mut mem, name, access).unwrap();
+            dos.open_from_lock(&mut heap, &mut mem, addr_from_bptr(lock))
+                .expect("open_from_lock should succeed")
+        };
+        let exclusive = open_from(&mut dos, "SYS:f.txt", crate::doslock::EXCLUSIVE_LOCK);
+        open_from(&mut dos, "SYS:g.txt", crate::doslock::SHARED_LOCK);
+
+        assert_eq!(
+            dos.open(&mut heap, &mut mem, "SYS:f.txt", MODE_OLDFILE),
+            Err(ERROR_OBJECT_IN_USE),
+            "the exclusive lock's file is in use"
+        );
+        dos.open(&mut heap, &mut mem, "SYS:g.txt", MODE_OLDFILE)
+            .expect("the shared lock's file is not");
+        assert!(dos.close(&mut heap, addr_from_bptr(exclusive)));
+        dos.open(&mut heap, &mut mem, "SYS:f.txt", MODE_OLDFILE)
+            .expect("a closed file is not in use");
     }
 
     #[test]
