@@ -5393,8 +5393,8 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// see [`crate::profile`]. Call it once the program's entry point is
     /// set, since that is where the profile's outermost code is taken to
     /// begin.
-    pub fn enable_profile(&mut self) {
-        self.cpu.enable_profile();
+    pub fn enable_profile(&mut self, sample_period: Option<u64>) {
+        self.cpu.enable_profile(sample_period);
     }
 
     /// The profile [`Self::enable_profile`] collected, ending collection;

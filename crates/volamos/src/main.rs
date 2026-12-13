@@ -94,6 +94,7 @@
 mod completions;
 mod config;
 mod gdbserver;
+mod geiger_prof;
 mod profile_out;
 mod report;
 
@@ -313,6 +314,9 @@ struct Options {
     profile: Option<PathBuf>,
     /// `--coverage FILE` (issue #456): see [`profile_out`].
     coverage: Option<PathBuf>,
+    /// `--geiger-profile FILE` and `--geiger-rate`: see [`geiger_prof`].
+    geiger_profile: Option<PathBuf>,
+    geiger_rate: u32,
     volumes: Vec<(String, PathBuf)>,
     /// `-D`/`--disk`/`DISK`: disk images for `scsi.device` (issue #461).
     disks: Vec<volamos_core::diskimage::DiskImageSpec>,
@@ -1455,6 +1459,41 @@ struct Cli {
                       does, so it turns the JIT off if --jit was given; the bookkeeping makes a tight loop take about a quarter longer than a default run. CLI-only."
     )]
     coverage: Option<PathBuf>,
+
+    /// Write the run's samples to FILE, for Geiger's geiger-report (needs --clock-mhz)
+    #[arg(
+        long = "geiger-profile",
+        value_name = "FILE",
+        help_heading = "Instrumentation",
+        long_help = "Write a profile of the run to FILE in the format of Geiger \
+                      (https://github.com/tinic/geiger), a sampling profiler for real Amigas, \
+                      so that its host/geiger-report reads it: interactive flame graphs, \
+                      source and 68k disassembly, and --diff against a profile taken on a real \
+                      machine. volamos takes a sample every clock/rate cycles of emulated \
+                      time (see --geiger-rate), the instruction running at that moment, with \
+                      the exact call stack, so it needs --clock-mhz for the cycle count. Time \
+                      inside library handlers is not sampled -- they run in no emulated time. \
+                      Pass the same executable to geiger-report with --exe. Executes one \
+                      instruction at a time, as --profile does, so it turns the JIT off if \
+                      --jit was given. CLI-only."
+    )]
+    geiger_profile: Option<PathBuf>,
+
+    /// Samples a second of emulated time for --geiger-profile (default 1000)
+    #[arg(
+        long = "geiger-rate",
+        value_name = "HZ",
+        value_parser = clap::value_parser!(u32).range(1..=20000),
+        requires = "geiger_profile",
+        help_heading = "Instrumentation",
+        long_help = "Samples taken a second of emulated time for --geiger-profile, 1 to \
+                      20000, default 1000 as Geiger's. A short run needs a higher rate to be \
+                      sampled at all, and a loop whose length divides the period can be \
+                      sampled at one point of it. Geiger's reader wants the samples closer \
+                      together than a 20 ms video frame, so rates under 100 on a long run \
+                      confuse its time axis. CLI-only."
+    )]
+    geiger_rate: Option<u32>,
 
     /// Wait for gdb on this TCP port before running the program
     #[arg(
@@ -2772,6 +2811,8 @@ fn resolve(
         report_json: None,
         profile: None,
         coverage: None,
+        geiger_profile: None,
+        geiger_rate: geiger_prof::DEFAULT_RATE,
         volumes: overrides.volumes,
         disks: overrides.disks,
         assigns: overrides.assigns,
@@ -3060,7 +3101,11 @@ fn write_profile_outputs(
         return;
     };
     let Some((file, load)) = program else {
-        for (flag, path) in [("--profile", &opts.profile), ("--coverage", &opts.coverage)] {
+        for (flag, path) in [
+            ("--profile", &opts.profile),
+            ("--coverage", &opts.coverage),
+            ("--geiger-profile", &opts.geiger_profile),
+        ] {
             if path.is_some() {
                 eprintln!(
                     "volamos: {flag}: an overlay executable is not supported: \
@@ -3081,6 +3126,47 @@ fn write_profile_outputs(
             "{}",
             profile_out::table(&profiler, &resolver, &library_calls)
         );
+    }
+    if let (Some(path), Some(mhz)) = (&opts.geiger_profile, opts.clock_mhz) {
+        let capture = geiger_prof::Capture {
+            file,
+            load,
+            program: &opts.program,
+            rate: opts.geiger_rate,
+            clock_hz: (mhz * 1_000_000.0) as u64,
+            attn_flags: attn_flags_for(opts.cpu_type, opts.fpu, opts.cpu_library.is_some()),
+            has_format_word: opts.cpu_type != CpuType::M68000,
+        };
+        let bytes = geiger_prof::encode(&profiler, &capture);
+        if let Err(e) = std::fs::write(path, bytes) {
+            eprintln!("volamos: --geiger-profile {}: {e}", path.display());
+        } else {
+            let taken = profiler.sampled();
+            let kept = profiler.samples().len() as u64;
+            eprintln!(
+                "volamos: --geiger-profile: {kept} samples at {} Hz of emulated time{}",
+                opts.geiger_rate,
+                if taken > kept {
+                    format!(" ({} more taken and not kept)", taken - kept)
+                } else {
+                    String::new()
+                }
+            );
+            let deepest = profiler.chains().iter().map(Vec::len).max().unwrap_or(0);
+            if deepest > geiger_prof::MAX_STACK_DEPTH {
+                eprintln!(
+                    "volamos: --geiger-profile: calls were {deepest} deep and the format keeps \
+                     {}: the outermost callers are missing from the stacks",
+                    geiger_prof::MAX_STACK_DEPTH
+                );
+            }
+            if kept == 0 {
+                eprintln!(
+                    "volamos: --geiger-profile: the run was shorter than one sample; \
+                     raise --geiger-rate to see anything in it"
+                );
+            }
+        }
     }
     if let Some(path) = &opts.coverage {
         let text = profile_out::lcov(&profiler, file, load);
@@ -4318,6 +4404,14 @@ fn run(opts: &Options) -> Result<i32, String> {
     check_clock_mhz_jit(opts.clock_mhz, opts.jit, opts.jit_source)?;
     check_clock_mhz_sanitize(opts.clock_mhz, opts.sanitize.enabled)?;
     check_mem_wait_clock_mhz(opts.mem_wait, opts.clock_mhz)?;
+    if opts.geiger_profile.is_some() && opts.clock_mhz.is_none() {
+        return Err(
+            "--geiger-profile needs --clock-mhz: a sample is taken every so many emulated \
+             cycles, and only --clock-mhz's execution path keeps a cycle count -- add \
+             --clock-mhz N (the CPU's clock) to use it"
+                .to_string(),
+        );
+    }
     if opts.gdbserver.is_some() && opts.timeout.is_some() {
         return Err(
             "--gdbserver cannot be combined with --timeout: the time a program spends \
@@ -4557,15 +4651,24 @@ fn run(opts: &Options) -> Result<i32, String> {
     // Everything that picks where the program starts has run by now, so the
     // prologue that opens the CPU library can jump to the right place.
     let program_start = volamos_core::cpu::Cpu::pc(runtime.cpu());
-    let profiling = opts.profile.is_some() || opts.coverage.is_some();
+    let profiling =
+        opts.profile.is_some() || opts.coverage.is_some() || opts.geiger_profile.is_some();
     if profiling {
         // An overlay executable's hunks are not all loaded up front, so there
         // is nothing to name addresses by: refused before a slow run that
         // could not be reported.
         if hunk_file.overlay.is_some() {
-            return Err("--profile and --coverage do not support overlay executables".to_string());
+            return Err(
+                "--profile, --coverage and --geiger-profile do not support overlay executables"
+                    .to_string(),
+            );
         }
-        runtime.enable_profile();
+        // A sample every clock/rate cycles of emulated time, for --geiger-profile.
+        let sample_period = match (&opts.geiger_profile, opts.clock_mhz) {
+            (Some(_), Some(mhz)) => Some((mhz * 1_000_000.0 / f64::from(opts.geiger_rate)) as u64),
+            _ => None,
+        };
+        runtime.enable_profile(sample_period);
     }
     if let Some(name) = &cpu_library_name {
         runtime.prepare_cpu_library(name)?;
@@ -5295,6 +5398,8 @@ fn main() -> ExitCode {
     let report_json = cli.report_json.take();
     let profile = cli.profile.take();
     let coverage = cli.coverage.take();
+    let geiger_profile = cli.geiger_profile.take();
+    let geiger_rate = cli.geiger_rate.take().unwrap_or(geiger_prof::DEFAULT_RATE);
     if let Some(path) = &report_json {
         report::begin_bare(path.clone());
     }
@@ -5366,6 +5471,8 @@ fn main() -> ExitCode {
     opts.report_json = report_json;
     opts.profile = profile;
     opts.coverage = coverage;
+    opts.geiger_profile = geiger_profile;
+    opts.geiger_rate = geiger_rate;
     opts.workbench = workbench;
     opts.shell = shell;
     opts.guest_args_os = guest_args_os;
@@ -6840,6 +6947,8 @@ mod tests {
             "--report-json",
             "--profile",
             "--coverage",
+            "--geiger-profile",
+            "--geiger-rate",
             "--gdbserver",
             "--config",
             "--completions",

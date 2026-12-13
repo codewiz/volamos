@@ -12,7 +12,7 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--sanitize-uninit] [--sanitize-lowmem] [--sanitize-wild]
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
         [--emu68-debug] [--stack-report] [--report-json FILE]
-        [--profile FILE] [--coverage FILE]
+        [--profile FILE] [--coverage FILE] [--geiger-profile FILE [--geiger-rate HZ]]
         [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net]
         [--workbench] [--shell] [--config FILE|--no-config]
         <program> [args...]
@@ -2220,6 +2220,56 @@ end_of_record
   of instructions.
 - Like `--profile`, it runs one instruction at a time with the JIT off, and
   covers only the top-level program. The two can be given together.
+
+## `--geiger-profile FILE`, `--geiger-rate HZ`
+
+Writes the run's samples to `FILE` in the profile format of
+[Geiger](https://github.com/tinic/geiger), a sampling profiler for real
+Amigas, so that its `geiger-report` reads a volamos run: an interactive
+flame graph, callers and callees, C source lines and 68k disassembly, a
+`--diff` between two runs, or JSON for scripts. Needs
+[`--clock-mhz`](#-clock-mhz-n), since a sample is taken every
+`clock / rate` cycles of emulated time, and `--geiger-rate` (1 to 20000,
+default 1000, the rate Geiger samples at) says how many a second. CLI-only,
+like the other instrumentation flags.
+
+```sh
+volamos --cpu 68040 --clock-mhz 25 --geiger-profile run.prof ./mytool args
+python3 geiger-report run.prof --exe ./mytool --map mytool.map --objdir build --html run.html
+```
+```
+volamos: --geiger-profile: 13071 samples at 1000 Hz of emulated time
+```
+
+`geiger-report` takes the same options for a volamos profile as for one from
+a machine (pass the executable with `--exe`; a map and the object files for
+a gcc build's static functions and source lines). A run of Geiger's own
+proof, `geigerchain` with `--expect-stack`, ends `stacks: PASS` on one.
+
+- **What a sample is.** The instruction running at that moment of emulated
+  time, so a long instruction is sampled as often as its cycles say, and the
+  shares converge on the exact costs of [`--profile`](#-profile-file). A run
+  shorter than one sample period is written empty and says so; raise
+  `--geiger-rate`. Samples are periodic, as Geiger's are, so a loop whose
+  length divides the period can be sampled at one point of it.
+- **The call stack is exact**, the return address of each open call,
+  innermost first, up to 64 deep (a deeper one loses its outermost callers,
+  and volamos says so), and does not depend on the program's frame pointers
+  or on how it was built.
+- **The period is a whole number of cycles**, `clock / rate` rounded down,
+  so the rate in the file is nominal: 7.09379 MHz at 1000 Hz samples every
+  7093 cycles, about 0.01% faster.
+- **What is made up.** The beam position a sample carries is worked out from
+  the cycle count as a PAL machine's would run; the interrupt level, audio
+  channel and Exec version (Kickstart 3.1's 40) are Geiger's own; the CPU is
+  the `--cpu` asked for (`AttnFlags` says so, and a 68000 has no exception
+  frame format to check); there is one task, the program.
+- **What is missing.** Time in the library handlers is not sampled, because
+  they run in no emulated time, so the profile has none of Kickstart in it
+  where a real run shows `exec.library` and `dos.library`. Only the
+  top-level program is sampled, and an overlay executable is not supported.
+- The file ends at 8 000 000 samples, and says so in its header (Geiger's
+  `OVERFLOW`) and on stderr.
 
 ## `--gdbserver [ADDR:]PORT`
 

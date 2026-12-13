@@ -37,6 +37,17 @@
 //! is already open further down the stack adds to its call-graph edge but
 //! not to the function's own inclusive total, as callgrind does.
 //!
+//! # Samples
+//!
+//! With [`Profiler::enable_sampling`] it also takes a sample every so many
+//! emulated cycles, as a sampling profiler would: the address of the
+//! instruction that was running at that moment, and the return addresses of
+//! the open calls, innermost first, so that a sampling profiler's tools can
+//! read the run (`--geiger-profile`). The instruction that spans a sample's
+//! moment is the one sampled, so a long instruction is sampled as often as
+//! its cycles say, and the samples' shares converge on the exact costs.
+//! Nothing is sampled without a cycle count, which is `--clock-mhz`.
+//!
 //! # What it does not follow
 //!
 //! One call stack is kept for the whole run. Tasks created with
@@ -131,6 +142,37 @@ struct Frame {
     sp: u32,
     /// The running total when the call was made.
     start: Cost,
+    /// The address the call returns to: what the call pushed.
+    ret: u32,
+}
+
+/// One sample of the run: see [`Profiler::enable_sampling`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sample {
+    /// The instruction that was running.
+    pub pc: u32,
+    /// Emulated cycles from the start of the run to this sample.
+    pub cycle: u64,
+    /// The call chain at the time, an index into [`Profiler::chains`].
+    pub chain: u32,
+}
+
+/// The most samples kept. A run past it carries on being counted
+/// ([`Profiler::sampled`]) and is reported as truncated.
+pub const MAX_SAMPLES: usize = 8_000_000;
+
+/// The call chains a run's samples are taken in, each once, innermost
+/// return address first, and the samples.
+#[derive(Debug, Default)]
+struct Sampling {
+    /// Cycles between samples; the next is at `next`.
+    period: u64,
+    next: u64,
+    samples: Vec<Sample>,
+    /// Samples taken, kept or not.
+    taken: u64,
+    chains: Vec<Vec<u32>>,
+    chain_ids: std::collections::HashMap<Vec<u32>, u32>,
 }
 
 /// Collects what `--profile` and `--coverage` report. See the module docs.
@@ -154,6 +196,8 @@ pub struct Profiler {
     total: Cost,
     /// Where the program starts: the "function" the outermost code is in.
     root: u32,
+    /// Samples, when asked for: see [`Self::enable_sampling`].
+    sampling: Option<Box<Sampling>>,
 }
 
 impl Profiler {
@@ -165,12 +209,26 @@ impl Profiler {
         }
     }
 
+    /// Takes a sample every `period_cycles` emulated cycles from now on.
+    /// Needs the cycle count of `--clock-mhz`: without one nothing is
+    /// sampled. A period of 0 is taken as 1.
+    pub fn enable_sampling(&mut self, period_cycles: u64) {
+        let period = period_cycles.max(1);
+        self.sampling = Some(Box::new(Sampling {
+            period,
+            next: period,
+            ..Sampling::default()
+        }));
+    }
+
     /// Records one executed instruction at `pc`.
     ///
     /// `op` is what the instruction was, from [`crate::m68kops::classify`] on
     /// its opcode before it ran; `new_pc` and `sp` the program counter and
     /// stack pointer after it; `cost` its instructions (1) and cycles.
-    /// `native` says a call went into the library jump table.
+    /// `native` says a call went into the library jump table, and `ret` is
+    /// what a call pushed, the address it returns to (0 for anything else).
+    #[allow(clippy::too_many_arguments)]
     pub fn instruction(
         &mut self,
         pc: u32,
@@ -179,8 +237,18 @@ impl Profiler {
         new_pc: u32,
         sp: u32,
         native: bool,
+        ret: u32,
     ) {
         self.total.add(cost);
+        // Out of line, and only when a sample is due: this runs for every
+        // instruction of a profiled run.
+        if self
+            .sampling
+            .as_deref()
+            .is_some_and(|s| s.next <= self.total.cycles)
+        {
+            self.sample(pc);
+        }
         self.by_pc.entry(pc).or_default().add(cost);
         match op {
             ControlFlowOp::Jsr | ControlFlowOp::Bsr if native => {
@@ -197,6 +265,7 @@ impl Profiler {
                     site: pc,
                     sp,
                     start: self.total,
+                    ret,
                 });
             }
             ControlFlowOp::Rts | ControlFlowOp::Rtd | ControlFlowOp::Rtr => {
@@ -210,6 +279,38 @@ impl Profiler {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Takes the samples that fall inside the instruction at `pc`, which has
+    /// just been added to the total: those whose moment lies in the cycles it
+    /// took. The calls open are the ones open as it started.
+    #[inline(never)]
+    fn sample(&mut self, pc: u32) {
+        let Some(sampling) = self.sampling.as_deref_mut() else {
+            return;
+        };
+        let now = self.total.cycles;
+        let chain: Vec<u32> = self.stack.iter().rev().map(|f| f.ret).collect();
+        let id = match sampling.chain_ids.get(&chain) {
+            Some(&id) => id,
+            None => {
+                let id = sampling.chains.len() as u32;
+                sampling.chains.push(chain.clone());
+                sampling.chain_ids.insert(chain, id);
+                id
+            }
+        };
+        while sampling.next <= now {
+            sampling.taken += 1;
+            if sampling.samples.len() < MAX_SAMPLES {
+                sampling.samples.push(Sample {
+                    pc,
+                    cycle: sampling.next,
+                    chain: id,
+                });
+            }
+            sampling.next += sampling.period;
         }
     }
 
@@ -271,6 +372,27 @@ impl Profiler {
         &self.native
     }
 
+    /// The samples taken, in order, if [`Self::enable_sampling`] was called.
+    pub fn samples(&self) -> &[Sample] {
+        self.sampling.as_deref().map_or(&[], |s| &s.samples)
+    }
+
+    /// How many samples were taken, including any past [`MAX_SAMPLES`].
+    pub fn sampled(&self) -> u64 {
+        self.sampling.as_deref().map_or(0, |s| s.taken)
+    }
+
+    /// The call chains the samples refer to: return addresses, innermost
+    /// first.
+    pub fn chains(&self) -> &[Vec<u32>] {
+        self.sampling.as_deref().map_or(&[], |s| &s.chains)
+    }
+
+    /// The cycles between samples, if sampling.
+    pub fn sample_period(&self) -> Option<u64> {
+        self.sampling.as_deref().map(|s| s.period)
+    }
+
     /// Everything executed.
     pub fn total(&self) -> Cost {
         self.total
@@ -296,11 +418,11 @@ mod tests {
     fn run(p: &mut Profiler) {
         for _ in 0..2 {
             // main: bsr f ; f: bsr g ; g: (2 instructions) ; rts ; f: nop ; rts
-            p.instruction(0x1000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFFC, false);
-            p.instruction(0x2000, ONE, ControlFlowOp::Bsr, 0x3000, 0xFF8, false);
-            p.instruction(0x3000, ONE, ControlFlowOp::Other, 0x3002, 0xFF8, false);
-            p.instruction(0x3002, ONE, ControlFlowOp::Rts, 0x2002, 0xFFC, false);
-            p.instruction(0x2002, ONE, ControlFlowOp::Rts, 0x1002, 0x1000, false);
+            p.instruction(0x1000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFFC, false, 0);
+            p.instruction(0x2000, ONE, ControlFlowOp::Bsr, 0x3000, 0xFF8, false, 0);
+            p.instruction(0x3000, ONE, ControlFlowOp::Other, 0x3002, 0xFF8, false, 0);
+            p.instruction(0x3002, ONE, ControlFlowOp::Rts, 0x2002, 0xFFC, false, 0);
+            p.instruction(0x2002, ONE, ControlFlowOp::Rts, 0x1002, 0x1000, false, 0);
         }
         p.finish();
     }
@@ -334,8 +456,8 @@ mod tests {
     #[test]
     fn a_library_call_is_counted_and_opens_no_frame() {
         let mut p = Profiler::new(0x1000);
-        p.instruction(0x1000, ONE, ControlFlowOp::Jsr, 0x0A00, 0xFFC, true);
-        p.instruction(0x1004, ONE, ControlFlowOp::Rts, 0x9000, 0x1000, false);
+        p.instruction(0x1000, ONE, ControlFlowOp::Jsr, 0x0A00, 0xFFC, true, 0);
+        p.instruction(0x1004, ONE, ControlFlowOp::Rts, 0x9000, 0x1000, false, 0);
         assert_eq!(p.native_calls()[&0x0A00], 1);
         assert!(p.functions().is_empty());
     }
@@ -344,10 +466,10 @@ mod tests {
     fn recursion_counts_inclusive_cost_once() {
         let mut p = Profiler::new(0x1000);
         // main calls r; r calls itself once; each level does one add.
-        p.instruction(0x1000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFFC, false);
-        p.instruction(0x2000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFF8, false);
-        p.instruction(0x2000, ONE, ControlFlowOp::Rts, 0x2002, 0xFFC, false);
-        p.instruction(0x2002, ONE, ControlFlowOp::Rts, 0x1002, 0x1000, false);
+        p.instruction(0x1000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFFC, false, 0);
+        p.instruction(0x2000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFF8, false, 0);
+        p.instruction(0x2000, ONE, ControlFlowOp::Rts, 0x2002, 0xFFC, false, 0);
+        p.instruction(0x2002, ONE, ControlFlowOp::Rts, 0x1002, 0x1000, false, 0);
         let r = p.functions()[&0x2000];
         assert_eq!(r.calls, 2);
         // Outermost call: bsr + rts + rts after its own frame opened = 3
@@ -363,21 +485,126 @@ mod tests {
     #[test]
     fn a_return_that_skips_frames_closes_them_all() {
         let mut p = Profiler::new(0x1000);
-        p.instruction(0x1000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFFC, false);
-        p.instruction(0x2000, ONE, ControlFlowOp::Bsr, 0x3000, 0xFF8, false);
+        p.instruction(0x1000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFFC, false, 0);
+        p.instruction(0x2000, ONE, ControlFlowOp::Bsr, 0x3000, 0xFF8, false, 0);
         // g unwinds straight to main's caller: the stack rises past both.
-        p.instruction(0x3000, ONE, ControlFlowOp::Rts, 0x1002, 0x1000, false);
+        p.instruction(0x3000, ONE, ControlFlowOp::Rts, 0x1002, 0x1000, false, 0);
         // Nothing is left open to be charged for the rest of the run.
-        p.instruction(0x1002, ONE, ControlFlowOp::Other, 0x1004, 0x1000, false);
+        p.instruction(0x1002, ONE, ControlFlowOp::Other, 0x1004, 0x1000, false, 0);
         p.finish();
         assert_eq!(p.functions()[&0x2000].inclusive.instructions, 2);
+    }
+
+    // --- samples ---
+
+    fn plain(p: &mut Profiler, pc: u32, cycles: u64) {
+        let cost = Cost {
+            instructions: 1,
+            cycles,
+        };
+        p.instruction(pc, cost, ControlFlowOp::Other, pc + 2, 0xFFC, false, 0);
+    }
+
+    #[test]
+    fn a_sample_is_taken_every_period_of_cycles_in_the_instruction_running() {
+        let mut p = Profiler::new(0x1000);
+        p.enable_sampling(10);
+        // 4-cycle instructions at 0x1000, 0x1002, ... : cycles 0-4, 4-8,
+        // 8-12 (the sample at 10), 12-16, 16-20 (the sample at 20).
+        for i in 0..5 {
+            plain(&mut p, 0x1000 + 2 * i, 4);
+        }
+        let samples = p.samples();
+        assert_eq!(samples.len(), 2);
+        assert_eq!((samples[0].pc, samples[0].cycle), (0x1004, 10));
+        assert_eq!((samples[1].pc, samples[1].cycle), (0x1008, 20));
+        assert_eq!(p.sampled(), 2);
+    }
+
+    #[test]
+    fn a_long_instruction_is_sampled_as_often_as_its_cycles_say() {
+        let mut p = Profiler::new(0x1000);
+        p.enable_sampling(10);
+        plain(&mut p, 0x1000, 35);
+        let cycles: Vec<_> = p.samples().iter().map(|s| (s.pc, s.cycle)).collect();
+        assert_eq!(cycles, [(0x1000, 10), (0x1000, 20), (0x1000, 30)]);
+    }
+
+    #[test]
+    fn nothing_is_sampled_without_a_cycle_count_or_without_asking() {
+        let mut p = Profiler::new(0x1000);
+        p.enable_sampling(10);
+        for i in 0..50 {
+            plain(&mut p, 0x1000 + 2 * i, 0);
+        }
+        assert!(p.samples().is_empty());
+        let mut q = Profiler::new(0x1000);
+        plain(&mut q, 0x1000, 100);
+        assert!(q.samples().is_empty());
+        assert_eq!(q.sampled(), 0);
+    }
+
+    #[test]
+    fn a_samples_chain_is_the_open_calls_return_addresses_innermost_first() {
+        let mut p = Profiler::new(0x1000);
+        p.enable_sampling(10);
+        let four = Cost {
+            instructions: 1,
+            cycles: 4,
+        };
+        // main calls f (returning to 0x1006), which calls g (returning to
+        // 0x2006); then a sample falls inside g, then after both returned.
+        p.instruction(
+            0x1002,
+            four,
+            ControlFlowOp::Bsr,
+            0x2000,
+            0xFFC,
+            false,
+            0x1006,
+        );
+        p.instruction(
+            0x2002,
+            four,
+            ControlFlowOp::Bsr,
+            0x3000,
+            0xFF8,
+            false,
+            0x2006,
+        );
+        p.instruction(0x3000, four, ControlFlowOp::Other, 0x3002, 0xFF8, false, 0); // 8..12: sample at 10
+        p.instruction(0x3002, four, ControlFlowOp::Rts, 0x2006, 0xFFC, false, 0);
+        p.instruction(0x2006, four, ControlFlowOp::Rts, 0x1006, 0x1000, false, 0);
+        for i in 0..3 {
+            plain(&mut p, 0x1006 + 2 * i, 4); // 20..32: the sample at 30
+        }
+        let chains = p.chains();
+        let at = |i: usize| chains[p.samples()[i].chain as usize].clone();
+        assert_eq!(p.samples()[0].pc, 0x3000);
+        assert_eq!(at(0), [0x2006, 0x1006], "g, then f, innermost first");
+        // The sample at 20 is in f's return, g already closed.
+        assert_eq!(p.samples()[1].pc, 0x2006);
+        assert_eq!(at(1), [0x1006]);
+        assert_eq!(p.samples()[2].pc, 0x100A);
+        assert!(at(2).is_empty(), "back in main there are no open calls");
+    }
+
+    #[test]
+    fn the_same_chain_is_kept_once() {
+        let mut p = Profiler::new(0x1000);
+        p.enable_sampling(2);
+        for i in 0..20 {
+            plain(&mut p, 0x1000 + 2 * i, 2);
+        }
+        assert_eq!(p.samples().len(), 20);
+        assert_eq!(p.chains().len(), 1);
     }
 
     #[test]
     fn finish_closes_calls_still_open() {
         let mut p = Profiler::new(0x1000);
-        p.instruction(0x1000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFFC, false);
-        p.instruction(0x2000, ONE, ControlFlowOp::Other, 0x2002, 0xFFC, false);
+        p.instruction(0x1000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFFC, false, 0);
+        p.instruction(0x2000, ONE, ControlFlowOp::Other, 0x2002, 0xFFC, false, 0);
         p.finish();
         assert_eq!(p.functions()[&0x2000].inclusive.instructions, 1);
     }

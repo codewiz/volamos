@@ -710,7 +710,7 @@ impl M68kCpu {
         // The instruction before this call has run: charge it from the
         // state it left, before any check below can stop the run and let
         // the host change that state.
-        self.profile_flush();
+        self.profile_flush(Some(mem));
         // One instruction per batch. Only once every check has passed is
         // the next instruction certain to run, so it is noted last.
         let allowed = self.limited_batch_checks(1)?;
@@ -1179,7 +1179,11 @@ impl M68kCpu {
     /// the state it left (the program counter and stack pointer after it)
     /// and, under `--clock-mhz`, the cycles it took as the difference of the
     /// running count.
-    fn profile_flush(&mut self) {
+    ///
+    /// `mem` is read for what a call pushed, the address it returns to, for
+    /// the profile's samples; the run's last instruction is charged without
+    /// it, and a call there returns nowhere.
+    fn profile_flush(&mut self, mem: Option<&FlatMemory>) {
         let Some((pc, op, cycles_before)) = self.profile_pending.take() else {
             return;
         };
@@ -1190,8 +1194,14 @@ impl M68kCpu {
             instructions: 1,
             cycles: self.cycles.saturating_sub(cycles_before),
         };
+        let ret = match mem {
+            Some(mem) if !native && matches!(op, ControlFlowOp::Jsr | ControlFlowOp::Bsr) => {
+                mem.peek_u32(sp)
+            }
+            _ => 0,
+        };
         if let Some(profiler) = self.profiler.as_deref_mut() {
-            profiler.instruction(pc, cost, op, new_pc, sp, native);
+            profiler.instruction(pc, cost, op, new_pc, sp, native, ret);
         }
     }
 
@@ -1471,15 +1481,19 @@ impl Cpu for M68kCpu {
         stop
     }
 
-    fn enable_profile(&mut self) {
-        self.profiler = Some(Box::new(crate::profile::Profiler::new(self.core.pc)));
+    fn enable_profile(&mut self, sample_period: Option<u64>) {
+        let mut profiler = crate::profile::Profiler::new(self.core.pc);
+        if let Some(period) = sample_period {
+            profiler.enable_sampling(period);
+        }
+        self.profiler = Some(Box::new(profiler));
         self.profile_pending = None;
         self.refresh_limited();
     }
 
     fn take_profile(&mut self) -> Option<crate::profile::Profiler> {
         // The last instruction is charged here: nothing runs after it.
-        self.profile_flush();
+        self.profile_flush(None);
         let mut profiler = self.profiler.take()?;
         self.refresh_limited();
         profiler.finish();
@@ -3357,7 +3371,7 @@ mod tests {
         load_words(&mut mem, TRAP_TABLE_END, &words);
         let mut cpu = M68kCpu::with_config(CpuType::M68000, false);
         cpu.set_pc(TRAP_TABLE_END);
-        cpu.enable_profile();
+        cpu.enable_profile(None);
         for _ in 0..3 {
             cpu.set_preempt_deadline(Some(std::time::Instant::now()));
             assert!(matches!(cpu.run(&mut mem), StopReason::Preempted));
@@ -3383,7 +3397,7 @@ mod tests {
         load_words(&mut mem, TRAP_TABLE_END, &words);
         let mut cpu = M68kCpu::with_config(CpuType::M68000, false);
         cpu.set_pc(TRAP_TABLE_END);
-        cpu.enable_profile();
+        cpu.enable_profile(None);
         assert!(matches!(cpu.run(&mut mem), StopReason::Trap(_)));
         cpu.set_pc(TRAP_TABLE_END + 8); // past the TRAP, as a handler would
         assert!(matches!(cpu.run(&mut mem), StopReason::Trap(_)));

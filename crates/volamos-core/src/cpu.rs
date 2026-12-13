@@ -449,8 +449,10 @@ pub trait Cpu {
     /// `--coverage` (issue #456; see [`crate::profile`]): every instruction
     /// from here on is recorded with its cost, one per batch, whatever the
     /// JIT setting. A backend that cannot do this ignores the call, and
-    /// [`Cpu::take_profile`] then has nothing to give.
-    fn enable_profile(&mut self) {}
+    /// [`Cpu::take_profile`] then has nothing to give. `sample_period` asks
+    /// for a sample every so many emulated cycles as well (see
+    /// [`crate::profile::Profiler::enable_sampling`]).
+    fn enable_profile(&mut self, _sample_period: Option<u64>) {}
 
     /// The profile [`Cpu::enable_profile`] collected, with calls still open
     /// closed, ending the collection. `None` if it was never enabled.
