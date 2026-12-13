@@ -2263,9 +2263,9 @@ const ADO_PROMPT_LEN: u32 = ADO_DUMMY + 5;
 /// Size of each `DOS_CLI` buffer whose tag isn't given: "dos will use
 /// it's preferred values" (`<dos/dostags.h>`); AROS uses 255 for all
 /// four.
-const CLI_BUFFER_DEFAULT: u32 = 255;
+pub(crate) const CLI_BUFFER_DEFAULT: u32 = 255;
 /// `RETURN_ERROR` (10), per `<dos/dos.h>`: a fresh CLI's `cli_FailLevel`.
-const RETURN_ERROR: u32 = 10;
+pub(crate) const RETURN_ERROR: u32 = 10;
 /// The `DOS_CLI` buffers: each `struct CommandLineInterface` field that
 /// holds one, and the tag that sizes it.
 const CLI_BUFFERS: [(u32, u32); 4] = [

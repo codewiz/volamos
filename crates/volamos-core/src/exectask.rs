@@ -1148,6 +1148,16 @@ pub(crate) const NP_EXITDATA: u32 = NP_DUMMY + 25;
 /// `NP_Arguments` (`NP_Dummy + 21`): a C string, copied, that the entry
 /// point gets in `A0` with its length in `D0`, and `pr_Arguments`.
 const NP_ARGUMENTS: u32 = NP_DUMMY + 21;
+/// `NP_Cli` (`NP_Dummy + 18`, `BOOL`): give the new process a
+/// `struct CommandLineInterface` of its own. Default FALSE.
+const NP_CLI: u32 = NP_DUMMY + 18;
+/// `NP_Path` (`NP_Dummy + 19`, `BPTR`): the new CLI's command path, a
+/// chain of `{BPTR next; BPTR lock}` nodes the process owns. Only with
+/// `NP_Cli`; default a copy of the caller's.
+const NP_PATH: u32 = NP_DUMMY + 19;
+/// `NP_CommandName` (`NP_Dummy + 20`): the new CLI's command name, a C
+/// string (not a `BSTR`). Only with `NP_Cli`; default the caller's.
+const NP_COMMANDNAME: u32 = NP_DUMMY + 20;
 
 /// Real `CreateNewProc`'s documented default `NP_StackSize`: 4000
 /// bytes.
@@ -1241,8 +1251,18 @@ fn open_nil<C: Cpu>(ctx: &mut HandlerContext<'_, C>, mode: i32) -> u32 {
 /// failure the caller keeps ownership, and a seglist the guest already
 /// unloaded fails the run at exit rather than panicking. Giving both
 /// `NP_Seglist` and `NP_Entry` is documented as invalid; `NP_Seglist`
-/// wins here, and that choice is not hardware-checked. The remaining
-/// tags (`NP_Cli`/`NP_Path`/`NP_CopyVars`/...) are ignored.
+/// wins here, and that choice is not hardware-checked. `NP_Cli` (issue
+/// #568) gives the process a `struct CommandLineInterface`: see
+/// [`spawn_process`] for what it holds, and what the process then is to
+/// startup code (a CLI process, not one waiting for a Workbench
+/// message). `NP_CommandName` names it (a C string; default the caller's
+/// `cli_CommandName`), and `NP_Path` is its command path, used as given
+/// and freed when the process ends (default: the caller's, `DupLock`ed
+/// directory by directory, and none if the caller has no CLI) -- the
+/// NDK 3.2 `CreateNewProc` autodoc for all three, and AROS's
+/// `rom/dos/createnewproc.c` for the order. The remaining tags
+/// (`NP_NotifyOnDeath`/`NP_Synchronous`, which real DOS never
+/// implemented) are ignored.
 ///
 /// The child's initial registers: `A7` = the top of its own freshly
 /// allocated stack (with [`crate::dispatch::TASK_EXIT_STUB_ADDR`]
@@ -1324,6 +1344,15 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         flags |= PRF_CLOSEERROR;
     }
 
+    let cli = tag_data(ctx.mem, tags, NP_CLI).is_some_and(|v| v != 0);
+    let cli_command_name = cli.then(|| match tag_data(ctx.mem, tags, NP_COMMANDNAME) {
+        Some(ptr) if ptr != 0 => {
+            String::from_utf8_lossy(&crate::guestmem::read_c_string(ctx.mem, ptr)).into_owned()
+        }
+        _ => caller_command_name(ctx.mem, ctx.current_task),
+    });
+    let command_path = tag_data(ctx.mem, tags, NP_PATH);
+
     let spec = SpawnSpec {
         entry,
         stack_size,
@@ -1341,12 +1370,58 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         current_dir: tag_data(ctx.mem, tags, NP_CURRENTDIR),
         home_dir: tag_data(ctx.mem, tags, NP_HOMEDIR),
         copy_vars: tag_data(ctx.mem, tags, NP_COPYVARS).is_none_or(|v| v != 0),
-        cli_command_name: None,
+        cli_command_name,
         seglist: seglist_to_free,
     };
     let task = spawn_process(ctx, spec).unwrap_or(0);
+    // `spawn_process` gave the child its CLI, for the name `cli_command_name`
+    // carries: there is one whenever there is a child.
+    let child_cli = (task != 0)
+        .then(|| crate::guestmem::addr_from_bptr(ctx.mem.read_u32(task + PR_CLI_OFFSET)))
+        .filter(|&addr| addr != 0);
+    if let Some(child_cli) = child_cli.filter(|_| cli) {
+        match command_path {
+            // Used as given, and the child's to free: the NDK 3.2 autodoc
+            // says only a default path is copied.
+            Some(list) => ctx.mem.write_u32(child_cli + CLI_COMMAND_DIR_OFFSET, list),
+            None => {
+                // A copy of the caller's: a lock on each directory it names.
+                // `seed_command_dirs` leaves the list `refresh_command_dirs`
+                // read in `command_dirs`, which is the caller's own.
+                ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
+                let dirs = ctx.dos.command_dirs.clone();
+                ctx.dos.seed_command_dirs(ctx.heap, ctx.mem, task, &dirs);
+                ctx.dos.command_dirs = dirs;
+            }
+        }
+    }
     ctx.cpu.set_data_register(DataRegister(0), task);
     Ok(())
+}
+
+/// The address of `task`'s `struct CommandLineInterface`, or `0`: a task
+/// that is not a `Process` (one made with `AddTask`) has no `pr_CLI` to
+/// read, and the bytes at that offset of its shorter `struct Task` are
+/// someone else's.
+fn process_cli(mem: &dyn AddressSpace, task: u32) -> u32 {
+    if mem.read_u8(task + LN_TYPE) != NT_PROCESS {
+        return 0;
+    }
+    crate::guestmem::addr_from_bptr(mem.read_u32(task + PR_CLI_OFFSET))
+}
+
+/// `cli_CommandName` of `task`'s CLI, which `NP_Cli`'s `NP_CommandName`
+/// defaults to; empty if it has no CLI.
+fn caller_command_name(mem: &dyn AddressSpace, task: u32) -> String {
+    let cli = process_cli(mem, task);
+    if cli == 0 {
+        return String::new();
+    }
+    let name = crate::guestmem::addr_from_bptr(mem.read_u32(cli + CLI_COMMAND_NAME_OFFSET));
+    if name == 0 {
+        return String::new();
+    }
+    String::from_utf8_lossy(&crate::guestmem::read_bstr(mem, name)).into_owned()
 }
 
 /// What [`spawn_process`] needs to start a process: everything
@@ -1477,14 +1552,55 @@ pub(crate) fn spawn_process<C: Cpu>(
         for i in 0..CLI_STRUCT_SIZE {
             ctx.mem.write_u8(cli.wrapping_add(i), 0);
         }
-        let name_bytes = command_name.as_bytes();
-        let name_bstr = ctx
-            .heap
-            .alloc(ctx.mem, 1 + name_bytes.len().min(255) as u32)
-            .ok()?;
-        write_bstr(ctx.mem, name_bstr, name_bytes);
+        // The four `BSTR` buffers `AllocDosObject(DOS_CLI)` makes, which
+        // `CreateNewProc` takes its CLI from (AROS `createnewproc.c`): empty
+        // but for the command name, with room for 255 bytes, so
+        // `SetProgramName`, `SetPrompt` and `SetCurrentDirName` have
+        // somewhere to write. A startup that wants them (libnix's
+        // `posix_spawn()` child reads and writes the CLI) finds them there.
+        let mut buffers = [0u32; 4];
+        for n in 0..buffers.len() {
+            let Ok(block) = ctx
+                .heap
+                .alloc(ctx.mem, crate::dosfile::CLI_BUFFER_DEFAULT + 1)
+            else {
+                // The heap is full: give back what the CLI took.
+                for done in &buffers[..n] {
+                    let _ = ctx.heap.free(*done);
+                }
+                let _ = ctx.heap.free(cli);
+                return None;
+            };
+            for i in 0..=crate::dosfile::CLI_BUFFER_DEFAULT {
+                ctx.mem.write_u8(block.wrapping_add(i), 0);
+            }
+            buffers[n] = block;
+        }
+        let [set_name, command_name_bstr, command_file, prompt] = buffers;
+        write_bstr(ctx.mem, command_name_bstr, command_name.as_bytes());
+        // The prompt starts as the caller's (AROS does the same), so a
+        // command run from a shell shows the shell's.
+        let caller_cli = process_cli(ctx.mem, parent);
+        if caller_cli != 0 {
+            let caller_prompt =
+                crate::guestmem::addr_from_bptr(ctx.mem.read_u32(caller_cli + CLI_PROMPT_OFFSET));
+            if caller_prompt != 0 {
+                let text = crate::guestmem::read_bstr(ctx.mem, caller_prompt);
+                write_bstr(ctx.mem, prompt, &text);
+            }
+        }
+        for (offset, block) in [
+            (CLI_SET_NAME_OFFSET, set_name),
+            (CLI_COMMAND_NAME_OFFSET, command_name_bstr),
+            (CLI_COMMAND_FILE_OFFSET, command_file),
+            (CLI_PROMPT_OFFSET, prompt),
+        ] {
+            ctx.mem.write_u32(cli + offset, bptr_from_addr(block));
+        }
         ctx.mem
-            .write_u32(cli + CLI_COMMAND_NAME_OFFSET, bptr_from_addr(name_bstr));
+            .write_u32(cli + CLI_FAIL_LEVEL_OFFSET, crate::dosfile::RETURN_ERROR);
+        ctx.mem
+            .write_u32(cli + CLI_BACKGROUND_OFFSET, crate::dosfile::DOSTRUE);
         ctx.mem.write_u32(cli + CLI_STANDARD_INPUT_OFFSET, input);
         ctx.mem
             .write_u32(cli + CLI_DEFAULT_STACK_OFFSET, stack_size / 4);
@@ -1800,6 +1916,20 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         ctx.heap
             .free(name_bstr)
             .unwrap_or_else(|e| panic!("exiting task's own cli_CommandName: {e}"));
+        // Its other buffers, which `spawn_process` makes, or a `SetPrompt`
+        // or `SetCurrentDirName` on a CLI without them does. Not every
+        // block is ours to free (a program may have pointed a field at
+        // its own), so a failed free is not an error.
+        for offset in [
+            CLI_SET_NAME_OFFSET,
+            CLI_COMMAND_FILE_OFFSET,
+            CLI_PROMPT_OFFSET,
+        ] {
+            let buffer = crate::guestmem::addr_from_bptr(ctx.mem.read_u32(cli + offset));
+            if buffer != 0 {
+                let _ = ctx.heap.free(buffer);
+            }
+        }
         ctx.heap
             .free(cli)
             .unwrap_or_else(|e| panic!("exiting task's own CommandLineInterface: {e}"));
@@ -9039,6 +9169,22 @@ mod tests {
         /// read from [`extra_tag_cell`] -- the parent's `before_spawn`
         /// code stores a lock there.
         extra_tag: Option<u32>,
+        /// More tags, with values known before the run.
+        tags: Vec<(u32, TagValue)>,
+        /// The main program's name, its `cli_CommandName`.
+        program_name: &'static str,
+        /// The main program's command path (Amiga paths, on `vfs`).
+        command_dirs: Vec<&'static str>,
+        /// Asserts the guest heap has as much free space after the run as
+        /// before it: what the children allocated, they freed.
+        heap_must_come_back: bool,
+    }
+
+    /// The value of a [`ProcCase::tags`] tag.
+    enum TagValue {
+        Plain(u32),
+        /// The address of the case's string at this offset.
+        Str(u32),
     }
 
     /// Where a case's string at `offset` lives.
@@ -9175,6 +9321,17 @@ mod tests {
             mem.write_u32(next_tag + 4, 0); // filled in by the parent's code
             next_tag += 8;
         }
+        for (tag, value) in &case.tags {
+            mem.write_u32(next_tag, *tag);
+            mem.write_u32(
+                next_tag + 4,
+                match value {
+                    TagValue::Plain(v) => *v,
+                    TagValue::Str(offset) => str_addr(marker, *offset),
+                },
+            );
+            next_tag += 8;
+        }
         mem.write_u32(next_tag, 0);
         mem.write_u32(next_tag + 4, 0);
         for (offset, text) in &case.strings {
@@ -9193,17 +9350,34 @@ mod tests {
                 entry,
                 load_end,
                 args: Vec::new(),
+                program_name: case.program_name.to_string(),
                 ..StartConfig::default()
             },
         );
         if let Some(vfs) = case.vfs {
             rt.set_vfs(vfs);
         }
+        if !case.command_dirs.is_empty() {
+            let dirs: Vec<String> = case.command_dirs.iter().map(|d| d.to_string()).collect();
+            assert!(
+                rt.set_command_dirs(&dirs).is_empty(),
+                "the command path locks"
+            );
+        }
         let parent_task = rt.current_task();
         rt.memory_mut()
             .write_u32(entry + (parent_imm_idx as u32) * 2 + 2, parent_task);
+        let free_before = rt.heap_mut().free_bytes();
         let mut out = Vec::new();
-        rt.run(&mut out, None).expect("run should succeed")
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        if case.heap_must_come_back {
+            assert_eq!(
+                free_before,
+                rt.heap_mut().free_bytes(),
+                "the children's heap blocks were not all freed"
+            );
+        }
+        code
     }
 
     #[test]
@@ -9305,6 +9479,7 @@ mod tests {
             vfs: Some(vfs),
             strings: vec![(0, b"a"), (8, b"b"), (16, b"fa")],
             extra_tag: None,
+            ..Default::default()
         };
         let code = run_case(
             case,
@@ -9333,6 +9508,7 @@ mod tests {
             vfs: Some(vfs),
             strings: vec![(0, b"a"), (16, b"fa")],
             extra_tag: None,
+            ..Default::default()
         };
         let code = run_case(
             case,
@@ -9351,6 +9527,346 @@ mod tests {
         assert_ne!(code, 0, "the child didn't start in its parent's directory");
     }
 
+    /// `Cli()` with `A6` = dos.library: `D0` and `A0` = the address of the
+    /// child's `struct CommandLineInterface` (`Cli()` converts `pr_CLI`,
+    /// which is a BPTR, itself), or `0` with no CLI.
+    fn cli_address_words() -> Vec<u16> {
+        vec![
+            0x4EAE,
+            (-492i16) as u16, // jsr Cli(a6)
+            0x2040,           // movea.l d0,a0
+        ]
+    }
+
+    /// After [`cli_address_words`]: `D0` = the length and first character
+    /// of the `BSTR` the CLI field at `offset` points at, as `len << 8 |
+    /// char`.
+    fn cli_bstr_head_words(offset: u16) -> Vec<u16> {
+        let mut w = cli_address_words();
+        w.extend_from_slice(&[
+            0x2028, offset, // move.l offset(a0),d0
+            0xE588, // lsl.l #2,d0
+            0x2040, // movea.l d0,a0
+            0x7000, // moveq #0,d0
+            0x1010, // move.b (a0),d0
+            0xE148, // lsl.w #8,d0
+            0x1028, 0x0001, // move.b 1(a0),d0
+        ]);
+        w
+    }
+
+    /// A case that gives the child a CLI, with `tags` besides, and has it
+    /// report `D0` after `child_words` through the shared word.
+    fn np_cli_case(tags: Vec<(u32, TagValue)>) -> ProcCase {
+        let mut all = vec![(NP_CLI, TagValue::Plain(1))];
+        all.extend(tags);
+        ProcCase {
+            tags: all,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_task_that_is_not_a_process_has_no_cli_to_read_568() {
+        // A `Task` from AddTask is 92 bytes; `pr_CLI` is at offset 172 of a
+        // `Process`, so whatever lies there is not a BPTR.
+        let mut mem = FlatMemory::new(0x1000);
+        let task = 0x100;
+        mem.write_u8(task + LN_TYPE, NT_TASK);
+        mem.write_u32(task + PR_CLI_OFFSET, 0x40);
+        assert_eq!(process_cli(&mem, task), 0);
+        assert_eq!(caller_command_name(&mem, task), "");
+        mem.write_u8(task + LN_TYPE, NT_PROCESS);
+        assert_eq!(
+            process_cli(&mem, task),
+            0x100,
+            "a Process: the BPTR, as an address"
+        );
+    }
+
+    #[test]
+    fn np_cli_gives_the_child_a_cli_568() {
+        // posix_spawn() from libnix reads pr_CLI in its child and runs the
+        // program with RunCommand() only if it is set: a child without
+        // one returned 127 and ran nothing.
+        let child = |marker: u32| {
+            let mut w = vec![0x4EAE, (-492i16) as u16]; // Cli()
+            w.extend_from_slice(&store_d0_at(marker));
+            w
+        };
+        let load = |marker: u32| load_d0_from(marker).to_vec();
+        let with = run_case(np_cli_case(vec![]), &|_| vec![], &child, &load);
+        assert_ne!(with, 0, "NP_Cli: Cli() is the child's own CLI");
+        let without = run_case(ProcCase::default(), &|_| vec![], &child, &load);
+        assert_eq!(without, 0, "no NP_Cli: no CLI, as before");
+    }
+
+    #[test]
+    fn np_commandname_names_the_childs_cli_568() {
+        let case = np_cli_case(vec![(NP_COMMANDNAME, TagValue::Str(0))]);
+        let case = ProcCase {
+            strings: vec![(0, b"ab")],
+            ..case
+        };
+        let code = run_case(
+            case,
+            &|_| vec![],
+            &|marker| {
+                let mut w = cli_bstr_head_words(16); // cli_CommandName
+                w.extend_from_slice(&store_d0_at(marker));
+                w
+            },
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_eq!(code, 0x0261, "length 2, then 'a'");
+    }
+
+    #[test]
+    fn np_cli_command_name_defaults_to_the_callers_568() {
+        let case = ProcCase {
+            program_name: "xyz",
+            ..np_cli_case(vec![])
+        };
+        let code = run_case(
+            case,
+            &|_| vec![],
+            &|marker| {
+                let mut w = cli_bstr_head_words(16);
+                w.extend_from_slice(&store_d0_at(marker));
+                w
+            },
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_eq!(code, 0x0378, "length 3, then 'x'");
+    }
+
+    #[test]
+    fn np_cli_default_stack_is_the_childs_stack_in_longwords_568() {
+        // cli_DefaultStack is what posix_spawn()'s child overwrites, and
+        // what a command run from it gets as its own default.
+        let case = np_cli_case(vec![(NP_STACKSIZE, TagValue::Plain(0x2000))]);
+        let code = run_case(
+            case,
+            &|_| vec![],
+            &|marker| {
+                let mut w = cli_address_words();
+                w.extend_from_slice(&[0x2028, 52]); // move.l cli_DefaultStack(a0),d0
+                w.extend_from_slice(&store_d0_at(marker));
+                w
+            },
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_eq!(code, 0x2000 / 4);
+    }
+
+    #[test]
+    fn np_cli_child_gets_a_cli_module_fail_level_and_buffers_568() {
+        // cli_Module (60) starts clear for posix_spawn() to save and set;
+        // the fail level and background flag are what AllocDosObject
+        // (DOS_CLI) gives; the prompt and current directory name are
+        // there to write to.
+        let child = |marker: u32| {
+            let mut w = cli_address_words();
+            w.extend_from_slice(&[0x2028, 60]); // cli_Module
+            w.extend_from_slice(&store_d0_at(marker));
+            w.extend_from_slice(&cli_address_words());
+            w.extend_from_slice(&[0x2028, 20]); // cli_FailLevel
+            w.extend_from_slice(&store_d0_at(marker + 4));
+            w.extend_from_slice(&cli_address_words());
+            w.extend_from_slice(&[0x2028, 24]); // cli_Prompt
+            w.extend_from_slice(&store_d0_at(marker + 8));
+            w.extend_from_slice(&cli_address_words());
+            w.extend_from_slice(&[0x2028, 4]); // cli_SetName
+            w.extend_from_slice(&store_d0_at(marker + 12));
+            w
+        };
+        // Exit code: module 0 and fail level 10, with a prompt and a
+        // directory name buffer: 1 when all hold.
+        let check = |marker: u32| {
+            let mut w = imm_to_d(7, 1).to_vec();
+            w.extend_from_slice(&load_d0_from(marker));
+            w.extend_from_slice(&[0x4A80, 0x6702, 0x7E00]); // tst.l d0; beq.s +2; moveq #0,d7
+            w.extend_from_slice(&load_d0_from(marker + 4));
+            w.extend_from_slice(&[0x0480, 0, 10]); // subi.l #10,d0
+            w.extend_from_slice(&[0x6702, 0x7E00]); // beq.s +2; moveq #0,d7
+            w.extend_from_slice(&load_d0_from(marker + 8));
+            w.extend_from_slice(&[0x4A80, 0x6602, 0x7E00]); // tst.l d0; bne.s +2; moveq #0,d7
+            w.extend_from_slice(&load_d0_from(marker + 12));
+            w.extend_from_slice(&[0x4A80, 0x6602, 0x7E00]);
+            w.push(0x2007); // move.l d7,d0
+            w
+        };
+        let code = run_case(np_cli_case(vec![]), &|_| vec![], &child, &check);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn np_cli_child_starts_with_the_callers_prompt_568() {
+        // AROS createnewproc.c copies the prompt too. The child reads
+        // it with GetPrompt() into a buffer after the case's strings.
+        let case = ProcCase {
+            strings: vec![(0, b"hi> ")],
+            ..np_cli_case(vec![])
+        };
+        let code = run_case(
+            case,
+            &|marker| {
+                let mut w = imm_to_d(1, str_addr(marker, 0)).to_vec();
+                w.extend_from_slice(&jsr_disp16_a6(-582)); // SetPrompt
+                w
+            },
+            &|marker| {
+                let buffer = str_addr(marker, 0x40);
+                let mut w = imm_to_d(1, buffer).to_vec();
+                w.extend_from_slice(&imm_to_d(2, 16));
+                w.extend_from_slice(&jsr_disp16_a6(-588)); // GetPrompt
+                w.push(0x7000); // moveq #0,d0
+                w.extend_from_slice(&[0x3039, (buffer >> 16) as u16, buffer as u16]); // move.w (buffer).l,d0
+                w.extend_from_slice(&store_d0_at(marker));
+                w
+            },
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_eq!(code, 0x6869, "\"hi\"");
+    }
+
+    /// After [`cli_address_words`]: `D0` = how many nodes `cli_CommandDir`
+    /// chains.
+    fn command_dir_count_words() -> Vec<u16> {
+        let mut w = cli_address_words();
+        w.extend_from_slice(&[
+            0x2028, 8,      // move.l cli_CommandDir(a0),d0
+            0x7200, // moveq #0,d1
+            0x4A80, // loop: tst.l d0
+            0x670A, // beq.s done
+            0x5281, // addq.l #1,d1
+            0xE588, // lsl.l #2,d0
+            0x2040, // movea.l d0,a0
+            0x2010, // move.l (a0),d0
+            0x60F2, // bra.s loop
+            0x2001, // done: move.l d1,d0
+        ]);
+        w
+    }
+
+    #[test]
+    fn np_cli_copies_the_callers_command_path_by_default_568() {
+        let (vfs, _root) = vfs_with_two_dirs();
+        let case = ProcCase {
+            vfs: Some(vfs),
+            command_dirs: vec!["SYS:a", "SYS:b"],
+            ..np_cli_case(vec![])
+        };
+        let code = run_case(
+            case,
+            &|_| vec![],
+            &|marker| {
+                let mut w = command_dir_count_words();
+                w.extend_from_slice(&store_d0_at(marker));
+                w
+            },
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_eq!(code, 2, "a node for each of SYS:a and SYS:b");
+    }
+
+    #[test]
+    fn np_cli_without_a_caller_path_has_none_568() {
+        let code = run_case(
+            np_cli_case(vec![]),
+            &|_| vec![],
+            &|marker| {
+                let mut w = command_dir_count_words();
+                w.extend_from_slice(&store_d0_at(marker));
+                w
+            },
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn an_explicit_np_path_of_null_is_no_command_path_568() {
+        let (vfs, _root) = vfs_with_two_dirs();
+        let case = ProcCase {
+            vfs: Some(vfs),
+            command_dirs: vec!["SYS:a", "SYS:b"],
+            ..np_cli_case(vec![(NP_PATH, TagValue::Plain(0))])
+        };
+        let code = run_case(
+            case,
+            &|_| vec![],
+            &|marker| {
+                let mut w = command_dir_count_words();
+                w.extend_from_slice(&store_d0_at(marker));
+                w
+            },
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_eq!(code, 0, "the caller's path is only the default");
+    }
+
+    #[test]
+    fn np_path_is_the_childs_command_path_as_given_568() {
+        // A one-node list in the parent's data: the child's cli_CommandDir
+        // is that BPTR, not a copy of it, and the process ends cleanly
+        // with it.
+        let (vfs, _root) = vfs_with_two_dirs();
+        let case = ProcCase {
+            vfs: Some(vfs),
+            command_dirs: vec!["SYS:a", "SYS:b"],
+            extra_tag: Some(NP_PATH),
+            ..np_cli_case(vec![])
+        };
+        let node = |marker: u32| (marker + 0x80) >> 2;
+        let code = run_case(
+            case,
+            &|marker| {
+                let mut w = imm_to_d(0, node(marker)).to_vec();
+                w.extend_from_slice(&store_d0_at(extra_tag_cell(marker)));
+                w
+            },
+            &|marker| {
+                let mut w = cli_address_words();
+                w.extend_from_slice(&[0x2028, 8]); // cli_CommandDir
+                w.extend_from_slice(&store_d0_at(marker + 4));
+                w
+            },
+            &|marker| {
+                let mut w = load_d0_from(marker + 4).to_vec();
+                w.extend_from_slice(&[0x0480, (node(marker) >> 16) as u16, node(marker) as u16]); // subi.l #node,d0
+                w
+            },
+        );
+        assert_eq!(code, 0, "the child's list is the one NP_Path named");
+    }
+
+    #[test]
+    fn np_cli_children_free_their_cli_when_they_end_568() {
+        // The CLI, its four buffers, its command path and the locks on it
+        // all go back to the heap, whatever the children did with them.
+        let (vfs, _root) = vfs_with_two_dirs();
+        let case = ProcCase {
+            vfs: Some(vfs),
+            strings: vec![(0, b"p")],
+            command_dirs: vec!["SYS:a", "SYS:b"],
+            heap_must_come_back: true,
+            ..np_cli_case(vec![])
+        };
+        let code = run_case(
+            case,
+            &|_| vec![],
+            &|marker| {
+                // SetPrompt and SetCurrentDirName on the child's own CLI.
+                let mut w = imm_to_d(1, str_addr(marker, 0)).to_vec();
+                w.extend_from_slice(&jsr_disp16_a6(-582));
+                w
+            },
+            &|_| vec![0x7000], // moveq #0,d0
+        );
+        assert_eq!(code, 0);
+    }
+
     #[test]
     fn np_current_dir_sets_the_childs_current_dir_326() {
         // The parent stays in SYS:, locks "b" into the NP_CurrentDir tag;
@@ -9361,6 +9877,7 @@ mod tests {
             vfs: Some(vfs),
             strings: vec![(8, b"b"), (24, b"fb")],
             extra_tag: Some(NP_CURRENTDIR),
+            ..Default::default()
         };
         let code = run_case(
             case,
@@ -9405,6 +9922,7 @@ mod tests {
             vfs: Some(vfs),
             strings: vec![(0, b"a"), (8, b"b"), (16, b"PROGDIR:fa")],
             extra_tag: None,
+            ..Default::default()
         };
         let code = run_case(
             case,
@@ -9430,6 +9948,7 @@ mod tests {
             vfs: Some(vfs),
             strings: vec![(0, b"a"), (16, b"PROGDIR:fa")],
             extra_tag: None,
+            ..Default::default()
         };
         let code = run_case(
             case,
@@ -9457,6 +9976,7 @@ mod tests {
             vfs: Some(vfs),
             strings: vec![(8, b"b"), (24, b"PROGDIR:fb")],
             extra_tag: Some(NP_HOMEDIR),
+            ..Default::default()
         };
         let code = run_case(
             case,
@@ -9493,6 +10013,7 @@ mod tests {
             vfs: Some(vfs),
             strings: vec![(0, b"a"), (16, b"fa")],
             extra_tag: Some(NP_CURRENTDIR),
+            ..Default::default()
         };
         let code = run_case(
             case,

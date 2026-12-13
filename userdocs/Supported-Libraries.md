@@ -290,6 +290,24 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   and `GetFileSysTask`/`SetFileSysTask` (`pr_FileSystemTask`, which a new
   process copies from its parent) are per process as well; a child starts
   with `IoErr()` 0, not its parent's, and with an empty input buffer.
+
+  `NP_Cli` gives the new process a `struct CommandLineInterface`, as on
+  AmigaOS, so startup code and `Cli()` see a CLI process (without one it
+  takes the process for a Workbench launch and waits for a message that
+  never comes). That is how libnix's `posix_spawn()` starts its child,
+  which runs the program with `RunCommand()` only if `pr_CLI` is set; the
+  child returned 127 without running anything. The CLI has its own
+  `cli_CommandName` (`NP_CommandName`, a C string, or the caller's),
+  `cli_DefaultStack` from the process's stack size, a clear `cli_Module`,
+  `cli_FailLevel` and `cli_Background` as `AllocDosObject(DOS_CLI)` sets
+  them, empty `cli_SetName` and `cli_CommandFile` buffers, and a
+  `cli_Prompt` that starts as the caller's. Its command path
+  (`cli_CommandDir`, what `Path` shows) is `NP_Path`, a chain of locks
+  the process then owns, or by default a copy of the caller's, a lock on
+  each directory; a caller without a CLI has none to copy. All of it goes
+  back to the heap when the process ends. The behaviour is that of the NDK
+  3.2 `CreateNewProc` autodoc and AROS's `createnewproc.c`; it has not been
+  checked on real hardware.
 - Console task: `GetConsoleTask`/`SetConsoleTask` read and set the calling
   process's `pr_ConsoleTask`; `SetConsoleTask` returns the previous value.
   clib2's Workbench startup makes its console window the console
