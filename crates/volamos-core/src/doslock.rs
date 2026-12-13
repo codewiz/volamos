@@ -1225,6 +1225,36 @@ fn alloc_lock_struct(
     Ok(addr)
 }
 
+/// `fib_DiskKey` for the host file or directory at `host_path`.
+///
+/// FFS stores the block number of the object's header there, a different
+/// number for each file and directory on a volume (AROS's FFS handler,
+/// `rom/filesys/afs/main.c`, sets it to `header_block`), and a libc
+/// `stat()` returns it as `st_ino`: libnix's `__stat.c` does
+/// `st_ino = fib->fib_DiskKey`.
+/// Programs compare `st_dev` and `st_ino` to recognize the same file, as
+/// GCC's preprocessor does to drop duplicate include directories, so a
+/// key that is the same for every file makes them all one (issue #569).
+/// A host volume has no header blocks; the host's inode number, folded
+/// to 32 bits, is as unique and stays the same between calls. Elsewhere,
+/// a hash of the path stands in for it. Never 0, which code such as
+/// libnix's `nftw()` takes for "no inode".
+fn host_disk_key(host_path: &Path) -> u32 {
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(host_path).map_or(0, |m| m.ino())
+    };
+    #[cfg(not(unix))]
+    let id = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        host_path.hash(&mut hasher);
+        hasher.finish()
+    };
+    ((id ^ (id >> 32)) as u32).max(1)
+}
+
 /// Fills a guest `struct FileInfoBlock` at `fib_addr` for an entry named
 /// `name` at `host_path` (a file if `is_dir` is false, in which case
 /// `size` is its byte length; `size` is ignored -- written as `0` --
@@ -1257,7 +1287,10 @@ pub(crate) fn fill_fib(
     // written.
     let meta = dosmeta::read_or_host_date(host_path);
 
-    mem.write_u32(fib_addr.wrapping_add(FIB_DISKKEY_OFFSET), 0);
+    mem.write_u32(
+        fib_addr.wrapping_add(FIB_DISKKEY_OFFSET),
+        host_disk_key(host_path),
+    );
     mem.write_u32(
         fib_addr.wrapping_add(FIB_DIRENTRYTYPE_OFFSET),
         entry_type as u32,
@@ -2499,6 +2532,46 @@ mod tests {
             read_c_string(&mem, fib_addr + FIB_COMMENT_OFFSET),
             b"a note"
         );
+    }
+
+    #[test]
+    fn examine_and_exnext_give_each_entry_its_own_disk_key() {
+        let tmp = TempDir::new("examine-diskkey");
+        fs::create_dir(tmp.path().join("work")).unwrap();
+        fs::write(tmp.path().join("work/a.txt"), b"a").unwrap();
+        fs::write(tmp.path().join("work/b.txt"), b"b").unwrap();
+        fs::create_dir(tmp.path().join("work/c_dir")).unwrap();
+
+        let mut heap = GuestHeap::new(0x1000, 0x8000);
+        let mut mem = FlatMemory::new(0x8000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let fib_addr = 0x4000;
+        let mut examine = |path: &str| {
+            let bptr = dos.lock(&mut heap, &mut mem, path, SHARED_LOCK).unwrap();
+            dos.examine(&mut mem, addr_from_bptr(bptr), fib_addr)
+                .expect("examine");
+            mem.read_u32(fib_addr + FIB_DISKKEY_OFFSET)
+        };
+        let keys = [
+            examine("SYS:work"),
+            examine("SYS:work/a.txt"),
+            examine("SYS:work/b.txt"),
+            examine("SYS:work/c_dir"),
+        ];
+        assert!(keys.iter().all(|&k| k != 0), "{keys:?}");
+        for (i, k) in keys.iter().enumerate() {
+            assert!(!keys[i + 1..].contains(k), "{keys:?}");
+        }
+        assert_eq!(examine("SYS:work/a.txt"), keys[1]);
+
+        // ExNext gives an entry the key Examine gives it.
+        let bptr = dos
+            .lock(&mut heap, &mut mem, "SYS:work", SHARED_LOCK)
+            .unwrap();
+        let addr = addr_from_bptr(bptr);
+        dos.examine(&mut mem, addr, fib_addr).expect("examine dir");
+        dos.ex_next(&mut mem, addr, fib_addr).expect("first entry");
+        assert_eq!(mem.read_u32(fib_addr + FIB_DISKKEY_OFFSET), keys[1]);
     }
 
     #[test]

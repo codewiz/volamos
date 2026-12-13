@@ -112,6 +112,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/
   `ExAllEnd`/`CurrentDir`/`ParentDir`/`ParentOfFH`/`SameLock`/
   `ChangeMode`/`NameFromLock`/`GetCurrentDirName`.
+  On a host directory, `fib_DiskKey` is the host's inode number folded to
+  32 bits, different for each file and directory as the header block is
+  on FFS, so the `st_ino` a libc `stat()` returns tells files apart.
   `ExAll` honours both `eac_MatchString` and `eac_MatchFunc`: a guest
   `struct Hook` is called for each entry once it is filled in (`A0` the hook,
   `A1` the `ExAllData`, `A2` a pointer to the `ED_*` type; `D0.W` the answer),
