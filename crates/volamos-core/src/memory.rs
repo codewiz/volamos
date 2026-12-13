@@ -22,6 +22,7 @@
 //! feature that's off by default. An `Option` field is far simpler and
 //! costs nothing when unused.
 
+use crate::memmap::RegionKind;
 use crate::sanitize::ShadowMap;
 
 /// The width of one guest CPU store, as seen by a [`StorePort`].
@@ -323,6 +324,11 @@ pub struct MemTimingCounts {
     pub hits: u64,
     pub writes: u64,
     pub evictions: u64,
+    /// Of `reads`/`writes`, the ones to a cache-inhibited class (chip or
+    /// slow RAM with its own cost, issue #580): each a bus access, none
+    /// of them in `fills`/`hits`.
+    pub uncached_reads: u64,
+    pub uncached_writes: u64,
 }
 
 /// One part's data-cache organization, for
@@ -352,10 +358,69 @@ pub struct DcacheGeometry {
 /// `--mem-wait`'s measured costs in CPU clocks: one read line fill,
 /// and one line's worth of writing (per store when write-through, per
 /// dirty-line eviction when copyback).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MemWaitCosts {
     pub read_line_clocks: f64,
     pub write_clocks: f64,
+}
+
+/// What one class of RAM costs under `--mem-wait`, when it differs from
+/// the rest (issue #580).
+///
+/// `cached` says how the data cache treats it. Chip and slow RAM are
+/// **cache-inhibited** on real hardware -- the custom chips write them
+/// by DMA, so `68040.library` maps them that way (Copperline's data
+/// cache likewise "only covers expansion RAM/ROM") -- and an access to
+/// one is a bus access of its own: no line is filled, so four longwords
+/// from one line cost four accesses, and a store always reaches the
+/// bus. For those the costs are **per access**. For fast, Zorro III and
+/// accelerator RAM they are the usual per-line-fill and per-line-write
+/// costs, through the data cache.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegionCost {
+    pub costs: MemWaitCosts,
+    pub cached: bool,
+}
+
+/// `--mem-wait`'s whole model: the costs that apply to all of memory,
+/// and the classes of RAM that differ from them.
+///
+/// With no class overridden ([`Self::uniform`]) every access is billed
+/// through the data cache at `base`, as before there were classes. A
+/// class is overridden with [`Self::with_region`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MemWaitModel {
+    pub base: MemWaitCosts,
+    /// Indexed by [`RegionKind::index`]; `None` means `base`.
+    pub regions: [Option<RegionCost>; RegionKind::COUNT],
+}
+
+impl MemWaitModel {
+    /// All of memory at `base`, cached.
+    pub fn uniform(base: MemWaitCosts) -> Self {
+        Self {
+            base,
+            regions: [None; RegionKind::COUNT],
+        }
+    }
+
+    /// `self` with `kind` costed as `cost`.
+    #[must_use]
+    pub fn with_region(mut self, kind: RegionKind, cost: RegionCost) -> Self {
+        self.regions[kind.index()] = Some(cost);
+        self
+    }
+
+    /// The cost given for `kind`, if any.
+    pub fn region(&self, kind: RegionKind) -> Option<RegionCost> {
+        self.regions[kind.index()]
+    }
+}
+
+impl From<MemWaitCosts> for MemWaitModel {
+    fn from(base: MemWaitCosts) -> Self {
+        Self::uniform(base)
+    }
 }
 
 /// What a misaligned data access costs, see
@@ -490,6 +555,15 @@ struct MemTimingModel {
     /// the number that explains why a store-heavy run still costs
     /// something.
     evictions: u64,
+    /// Accesses to a cache-inhibited class, see [`RegionCost`].
+    uncached_reads: u64,
+    uncached_writes: u64,
+    /// The address ranges of the classes that have a cost of their own
+    /// (`lo`, one past `hi`, index into [`Self::class_costs`]). Empty
+    /// when none does, which is the case for every uniform model, so
+    /// those pay one `is_empty` test per access.
+    spans: Vec<(u32, u64, usize)>,
+    class_costs: [Option<RegionCost>; RegionKind::COUNT],
 }
 
 impl MemTimingModel {
@@ -509,9 +583,18 @@ impl MemTimingModel {
         dcache_bytes: u32,
         ways: usize,
         write_policy: WritePolicy,
-        read_line_clocks: f64,
-        write_clocks: f64,
+        model: MemWaitModel,
+        region_spans: &[(u32, u64, RegionKind)],
     ) -> Self {
+        let MemWaitCosts {
+            read_line_clocks,
+            write_clocks,
+        } = model.base;
+        let spans = region_spans
+            .iter()
+            .filter(|&&(_, _, kind)| model.region(kind).is_some())
+            .map(|&(lo, hi, kind)| (lo, hi, kind.index()))
+            .collect();
         let ways = ways.max(1);
         let total_lines = (dcache_bytes / Self::LINE_SIZE) as usize;
         let sets = total_lines / ways;
@@ -533,6 +616,32 @@ impl MemTimingModel {
             reads: 0,
             writes: 0,
             evictions: 0,
+            uncached_reads: 0,
+            uncached_writes: 0,
+            spans,
+            class_costs: model.regions,
+        }
+    }
+
+    /// The class of RAM `addr` is in, if it has a cost of its own.
+    #[inline]
+    fn region_cost(&self, addr: u32) -> Option<RegionCost> {
+        if self.spans.is_empty() {
+            return None;
+        }
+        self.spans
+            .iter()
+            .find(|&&(lo, hi, _)| addr >= lo && u64::from(addr) < hi)
+            .and_then(|&(_, _, class)| self.class_costs[class])
+    }
+
+    /// What a line fill or a line's write costs at `addr`: its class's,
+    /// or the model's own.
+    #[inline]
+    fn line_costs(&self, addr: u32) -> (f64, f64) {
+        match self.region_cost(addr) {
+            Some(cost) => (cost.costs.read_line_clocks, cost.costs.write_clocks),
+            None => (self.read_line_clocks, self.write_clocks),
         }
     }
 
@@ -564,12 +673,14 @@ impl MemTimingModel {
 
         if self.lines[victim].dirty {
             // Copyback only: a write-through cache never holds dirty
-            // data, so this cannot fire there.
+            // data, so this cannot fire there. The victim is written
+            // back to its own class of RAM.
             self.evictions += 1;
-            self.owed += self.write_clocks;
+            let victim_tag = self.lines[victim].tag.unwrap_or(line);
+            self.owed += self.line_costs(victim_tag).1;
         }
         self.fills += 1;
-        self.owed += self.read_line_clocks;
+        self.owed += self.line_costs(line).0;
         self.lines[victim] = CacheLine {
             tag: Some(line),
             dirty: false,
@@ -597,8 +708,16 @@ impl MemTimingModel {
     /// fill (plus the victim's writeback, if it was dirty).
     fn note_read(&mut self, addr: u32, len: u32) {
         self.reads += 1;
-        let (sets, uncached) = (self.sets, self.lines.is_empty());
-        let _ = sets;
+        if let Some(cost) = self.region_cost(addr)
+            && !cost.cached
+        {
+            // A cache-inhibited class: one bus access, billed as such.
+            // (An access straddling a line boundary is still one.)
+            self.uncached_reads += 1;
+            self.owed += cost.costs.read_line_clocks;
+            return;
+        }
+        let uncached = self.lines.is_empty();
         let mut lines = Vec::new();
         Self::for_each_line(addr, len, |line| lines.push(line));
         for line in lines {
@@ -607,7 +726,7 @@ impl MemTimingModel {
                 // read is a bus access, and there is nowhere to record
                 // it.
                 self.fills += 1;
-                self.owed += self.read_line_clocks;
+                self.owed += self.line_costs(line).0;
             } else if self.find(line).is_some() {
                 self.hits += 1;
             } else {
@@ -623,13 +742,22 @@ impl MemTimingModel {
     /// bus cost to the eventual eviction in [`Self::fill`].
     fn note_write(&mut self, addr: u32, len: u32) {
         self.writes += 1;
+        if let Some(cost) = self.region_cost(addr)
+            && !cost.cached
+        {
+            // A cache-inhibited class: the store always reaches the bus,
+            // whatever the part's write policy is.
+            self.uncached_writes += 1;
+            self.owed += cost.costs.write_clocks;
+            return;
+        }
         match self.write_policy {
-            WritePolicy::WriteThrough => self.owed += self.write_clocks,
+            WritePolicy::WriteThrough => self.owed += self.line_costs(addr).1,
             WritePolicy::CopyBack => {
                 if self.lines.is_empty() {
                     // Nothing to hold the store: it goes to the bus,
                     // like a write-through one.
-                    self.owed += self.write_clocks;
+                    self.owed += self.line_costs(addr).1;
                     return;
                 }
                 let mut lines = Vec::new();
@@ -661,7 +789,8 @@ impl MemTimingModel {
         for index in 0..self.lines.len() {
             if self.lines[index].dirty {
                 self.evictions += 1;
-                self.owed += self.write_clocks;
+                let tag = self.lines[index].tag.unwrap_or(0);
+                self.owed += self.line_costs(tag).1;
             }
             self.lines[index] = CacheLine {
                 tag: None,
@@ -859,6 +988,10 @@ pub struct FlatMemory {
     /// Boxed for the same reason [`Self::shadow`] is: the disabled
     /// case shouldn't carry the model's `Vec` inline.
     mem_timing: Option<Box<MemTimingModel>>,
+    /// Where each class of RAM is, when the memory came from a layout
+    /// (`lo`, one past `hi`, class): what `--mem-wait` needs to bill chip
+    /// and fast RAM differently. Empty for a plain [`Self::new`].
+    region_spans: Vec<(u32, u64, RegionKind)>,
     /// See [`Self::set_misaligned_costs`].
     misaligned_read: MisalignedCost,
     misaligned_write: MisalignedCost,
@@ -920,6 +1053,7 @@ impl FlatMemory {
             ports: Vec::new(),
             icache: None,
             mem_timing: None,
+            region_spans: Vec::new(),
             misaligned_read: MisalignedCost::default(),
             misaligned_write: MisalignedCost::default(),
             misaligned_clocks: 0,
@@ -966,6 +1100,11 @@ impl FlatMemory {
                 base: r.base,
                 bytes: vec![0u8; r.size as usize],
             })
+            .collect();
+        mem.region_spans = layout
+            .regions()
+            .iter()
+            .map(|r| (r.base, r.end(), r.kind))
             .collect();
         mem.choose_windows();
         mem
@@ -1513,7 +1652,13 @@ impl FlatMemory {
     ///
     /// Harmless before or after [`crate::loader::load`], same
     /// reasoning as [`Self::enable_icache`]: tags only, no contents.
-    pub fn enable_mem_timing(&mut self, geometry: DcacheGeometry, costs: MemWaitCosts) {
+    ///
+    /// `costs` is a [`MemWaitCosts`] for all of memory, or a
+    /// [`MemWaitModel`] that also costs some classes of RAM of their own
+    /// (issue #580); the classes' addresses are those of the layout this
+    /// memory was built from ([`Self::from_layout`]), so a plain
+    /// [`Self::new`] has only the one cost.
+    pub fn enable_mem_timing(&mut self, geometry: DcacheGeometry, costs: impl Into<MemWaitModel>) {
         self.mem_timing = Some(Box::new(MemTimingModel::new(
             geometry.bytes,
             geometry.ways,
@@ -1522,8 +1667,8 @@ impl FlatMemory {
             } else {
                 WritePolicy::WriteThrough
             },
-            costs.read_line_clocks,
-            costs.write_clocks,
+            costs.into(),
+            &self.region_spans,
         )));
         self.timed = true;
     }
@@ -1564,6 +1709,8 @@ impl FlatMemory {
             hits: t.hits,
             writes: t.writes,
             evictions: t.evictions,
+            uncached_reads: t.uncached_reads,
+            uncached_writes: t.uncached_writes,
         })
     }
 
@@ -2204,6 +2351,181 @@ mod tests {
         mem.count_write(128, 4);
         assert_eq!(mem.take_mem_timing_clocks(), 0);
         assert_eq!(mem.mem_timing_counts(), None);
+    }
+
+    // --- per-region costs (issue #580) ---
+
+    const MIB: u32 = 1 << 20;
+
+    /// Chip at 0, Zorro II fast at $200000 and Zorro III at $10000000,
+    /// 1 MiB each, costed as `model` under `geometry`.
+    fn region_memory(geometry: DcacheGeometry, model: MemWaitModel) -> FlatMemory {
+        use crate::memmap::{MemoryLayout, MemoryRegion};
+        let layout = MemoryLayout::new(vec![
+            MemoryRegion::new(RegionKind::Chip, 0, MIB),
+            MemoryRegion::new(RegionKind::Fast, 0x20_0000, MIB),
+            MemoryRegion::new(RegionKind::Zorro3, 0x1000_0000, MIB),
+        ])
+        .expect("a valid layout");
+        let mut mem = FlatMemory::from_layout(&layout);
+        mem.enable_mem_timing(geometry, model);
+        mem
+    }
+
+    const CACHE_4K: DcacheGeometry = DcacheGeometry {
+        bytes: 4096,
+        ways: 4,
+        copyback: true,
+    };
+
+    fn fast_costs() -> MemWaitCosts {
+        MemWaitCosts {
+            read_line_clocks: 32.0,
+            write_clocks: 8.0,
+        }
+    }
+
+    fn inhibited(read: f64, write: f64) -> RegionCost {
+        RegionCost {
+            costs: MemWaitCosts {
+                read_line_clocks: read,
+                write_clocks: write,
+            },
+            cached: false,
+        }
+    }
+
+    #[test]
+    fn a_cache_inhibited_class_pays_every_access_not_every_line_580() {
+        // Four longwords from one chip line cost four accesses, where the
+        // same four from fast RAM share one line fill: chip RAM is not
+        // in the data cache on real hardware.
+        let model =
+            MemWaitModel::uniform(fast_costs()).with_region(RegionKind::Chip, inhibited(10.0, 5.0));
+        let mut mem = region_memory(CACHE_4K, model);
+        for i in 0..4 {
+            mem.count_read(i * 4, 4);
+        }
+        assert_eq!(mem.take_mem_timing_clocks(), 40, "four accesses of 10");
+        for i in 0..4 {
+            mem.count_read(0x20_0000 + i * 4, 4);
+        }
+        assert_eq!(mem.take_mem_timing_clocks(), 32, "one fill of 32");
+        let c = mem.mem_timing_counts().expect("model installed");
+        assert_eq!((c.reads, c.uncached_reads), (8, 4));
+        assert_eq!((c.fills, c.hits), (1, 3), "only fast RAM is in the cache");
+    }
+
+    #[test]
+    fn a_store_to_a_cache_inhibited_class_always_reaches_the_bus_580() {
+        // Copyback would make the second store to a line free; a
+        // cache-inhibited one is not copyback.
+        let model =
+            MemWaitModel::uniform(fast_costs()).with_region(RegionKind::Chip, inhibited(12.0, 5.0));
+        let mut mem = region_memory(CACHE_4K, model);
+        mem.count_write(0x100, 4);
+        mem.count_write(0x100, 4);
+        mem.count_write(0x100, 4);
+        assert_eq!(
+            mem.take_mem_timing_clocks(),
+            15,
+            "5 a store, none of the read's 12"
+        );
+        // The same two stores to fast RAM: allocate the line once, then
+        // free, with the writeback still to come.
+        mem.count_write(0x20_0100, 4);
+        mem.count_write(0x20_0100, 4);
+        assert_eq!(mem.take_mem_timing_clocks(), 32, "the allocating fill only");
+        let c = mem.mem_timing_counts().expect("model installed");
+        assert_eq!((c.writes, c.uncached_writes), (5, 3));
+    }
+
+    #[test]
+    fn a_cached_class_pays_its_own_fill_and_its_victims_writeback_580() {
+        // One line in the cache, so every new line evicts the last.
+        let one_line = DcacheGeometry {
+            bytes: 16,
+            ways: 1,
+            copyback: true,
+        };
+        let z3 = RegionCost {
+            costs: MemWaitCosts {
+                read_line_clocks: 100.0,
+                write_clocks: 20.0,
+            },
+            cached: true,
+        };
+        let model = MemWaitModel::uniform(fast_costs()).with_region(RegionKind::Zorro3, z3);
+        let mut mem = region_memory(one_line, model);
+        // Dirty a Zorro II line (a fill at the base cost) ...
+        mem.count_write(0x20_0000, 4);
+        assert_eq!(mem.take_mem_timing_clocks(), 32);
+        // ... then read a Zorro III one: the dirty line goes back to
+        // Zorro II RAM (8), and the new one is filled at the Zorro III cost.
+        mem.count_read(0x1000_0000, 4);
+        assert_eq!(mem.take_mem_timing_clocks(), 8 + 100);
+        // Dirty that Zorro III line, then read a Zorro II one: this time
+        // the writeback is the Zorro III one.
+        mem.count_write(0x1000_0000, 4);
+        assert_eq!(mem.take_mem_timing_clocks(), 0, "already resident");
+        mem.count_read(0x20_0000, 4);
+        assert_eq!(mem.take_mem_timing_clocks(), 20 + 32);
+    }
+
+    #[test]
+    fn memory_outside_every_costed_class_pays_the_base_cost_580() {
+        // An address in no region at all (stubs, the trap table's own
+        // addresses) and one in a class with no cost of its own.
+        let model =
+            MemWaitModel::uniform(fast_costs()).with_region(RegionKind::Chip, inhibited(10.0, 5.0));
+        let mut mem = region_memory(CACHE_4K, model);
+        mem.count_read(0x20_0000, 4); // Zorro II, no override
+        mem.count_read(0x7000_0000, 4); // unmapped
+        assert_eq!(mem.take_mem_timing_clocks(), 64);
+    }
+
+    #[test]
+    fn a_plain_cost_is_exactly_what_it_was_before_there_were_classes_580() {
+        // `MemWaitCosts` alone: chip is cached like everything else, so
+        // existing invocations don't change.
+        let mut mem = region_memory(CACHE_4K, fast_costs().into());
+        for i in 0..4 {
+            mem.count_read(i * 4, 4);
+        }
+        assert_eq!(mem.take_mem_timing_clocks(), 32);
+        let c = mem.mem_timing_counts().expect("model installed");
+        assert_eq!((c.uncached_reads, c.uncached_writes), (0, 0));
+    }
+
+    #[test]
+    fn region_costs_need_a_layout_to_know_where_the_regions_are_580() {
+        // A plain `FlatMemory::new` has no regions, so an override has
+        // nothing to apply to and everything is the base cost.
+        let model =
+            MemWaitModel::uniform(fast_costs()).with_region(RegionKind::Chip, inhibited(10.0, 5.0));
+        let mut mem = FlatMemory::new(4096);
+        mem.enable_mem_timing(CACHE_4K, model);
+        mem.count_read(0, 4);
+        assert_eq!(mem.take_mem_timing_clocks(), 32);
+    }
+
+    #[test]
+    fn a_class_with_no_data_cache_still_pays_per_access_580() {
+        // A 68020 has no data cache: every read is a bus access anyway.
+        let no_cache = DcacheGeometry {
+            bytes: 0,
+            ways: 1,
+            copyback: false,
+        };
+        let model =
+            MemWaitModel::uniform(fast_costs()).with_region(RegionKind::Chip, inhibited(10.0, 5.0));
+        let mut mem = region_memory(no_cache, model);
+        mem.count_read(0, 4);
+        mem.count_read(4, 4);
+        assert_eq!(mem.take_mem_timing_clocks(), 20, "chip: 10 an access");
+        mem.count_read(0x20_0000, 4);
+        mem.count_read(0x20_0004, 4);
+        assert_eq!(mem.take_mem_timing_clocks(), 64, "fast: 32 a line touched");
     }
 
     #[test]

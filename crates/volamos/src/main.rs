@@ -107,7 +107,8 @@ use volamos_core::backend::{CpuType, M68kCpu, TRAP_TABLE_END, address_mask, addr
 use volamos_core::dispatch::{Runtime, StartConfig, TraceEvent};
 use volamos_core::exectask::install_host_break_handler;
 use volamos_core::loader::Location;
-use volamos_core::memory::{DcacheGeometry, FlatMemory, MemWaitCosts};
+use volamos_core::memmap::RegionKind;
+use volamos_core::memory::{DcacheGeometry, FlatMemory, MemWaitCosts, MemWaitModel, RegionCost};
 use volamos_core::vfs::{Vfs, VfsConfig};
 use volamos_core::{DEFAULT_STACK_SIZE, LoadError, loader};
 
@@ -427,7 +428,7 @@ struct Options {
     /// [`parse_mem_wait`] for the accepted spellings and
     /// [`volamos_core::memory::FlatMemory::enable_mem_timing`] for the
     /// model. CLI-only, like `cache`/`clock_mhz` above.
-    mem_wait: Option<(f64, f64)>,
+    mem_wait: Option<MemWaitModel>,
     /// `--fpsp` (issue #129, extended to `--cpu 68040` by issue
     /// #217): software-emulate the real-68060 "unimplemented
     /// instruction" set (most FPU transcendentals plus MOVEP/CHK2/CMP2/
@@ -1235,7 +1236,13 @@ struct Cli {
                       line fill, 368 ns per write), zorro3 (2132/524) or chip (3416/856) -- or \
                       your own clocks as READ or READ,WRITE (e.g. 32.6,9.2). A preset is a \
                       time, so it is converted to clocks at --clock-mhz (at 25 MHz: 32.6 and \
-                      9.2 clocks for a3640); your own numbers are clocks and are used as given. The data cache models \
+                      9.2 clocks for a3640); your own numbers are clocks and are used as given. Classes of RAM that \
+                      differ are costed after it as CLASS=COST (CLASS chip, slow, fast, accel \
+                      or z3; COST a read figure or READ/WRITE, clocks or with an ns suffix \
+                      nanoseconds; fast, accel and z3 also take a preset), e.g. \
+                      a3640,z3=zorro3,chip=1130ns. Chip and slow RAM are cache-inhibited on \
+                      real hardware, so a cost given for them is per access and goes round the \
+                      data cache, and a preset is refused for them. The data cache models \
                       each part's real organization: 256 bytes direct-mapped and write-through \
                       on the 68030, 4 KiB 4-way copyback on the 68040, 8 KiB 4-way copyback on \
                       the 68060, and none at all on the 68000/68010/68020, where every data \
@@ -2006,35 +2013,108 @@ const MEM_WAIT_PRESETS: &[MemWaitPreset] = &[
     },
 ];
 
-/// What `--mem-wait` was given: costs in CPU clocks (the numeric form,
-/// used as typed) or in nanoseconds (a preset), which become clocks once
-/// `--clock-mhz` is known.
+/// One `--mem-wait` cost, in the unit it was given in: CPU clocks (what
+/// you type, used as given) or nanoseconds (a preset, or a number with an
+/// `ns` suffix), which become clocks once `--clock-mhz` is known.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum MemWaitSpec {
-    Clocks { read: f64, write: f64 },
-    Nanos { read: f64, write: f64 },
+enum MemWaitAmount {
+    Clocks(f64),
+    Nanos(f64),
 }
 
-impl MemWaitSpec {
-    /// `(read line fill, write)` in CPU clocks at `clock_mhz`.
-    ///
-    /// Without a clock a time can't be converted, but that run is an
-    /// error anyway (`check_mem_wait_clock_mhz`), so the preset's own
-    /// clock stands in rather than every caller carrying an `Option`.
-    fn in_clocks(self, clock_mhz: Option<f64>) -> (f64, f64) {
+impl MemWaitAmount {
+    fn in_clocks(self, mhz: f64) -> f64 {
         match self {
-            MemWaitSpec::Clocks { read, write } => (read, write),
-            MemWaitSpec::Nanos { read, write } => {
-                let mhz = clock_mhz.unwrap_or(MEM_WAIT_PRESET_MHZ);
-                (read * mhz / 1000.0, write * mhz / 1000.0)
-            }
+            MemWaitAmount::Clocks(clocks) => clocks,
+            MemWaitAmount::Nanos(ns) => ns * mhz / 1000.0,
         }
     }
 }
 
-/// Parses `--mem-wait`: a preset name from [`MEM_WAIT_PRESETS`] (a time,
-/// converted at `--clock-mhz` by [`MemWaitSpec::in_clocks`]), or explicit
-/// clocks as `READ` (writes cost the same) or `READ,WRITE`.
+/// A read cost and a write cost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MemWaitCostSpec {
+    read: MemWaitAmount,
+    write: MemWaitAmount,
+}
+
+impl MemWaitCostSpec {
+    fn clocks(read: f64, write: f64) -> Self {
+        Self {
+            read: MemWaitAmount::Clocks(read),
+            write: MemWaitAmount::Clocks(write),
+        }
+    }
+
+    fn in_clocks(self, mhz: f64) -> MemWaitCosts {
+        MemWaitCosts {
+            read_line_clocks: self.read.in_clocks(mhz),
+            write_clocks: self.write.in_clocks(mhz),
+        }
+    }
+}
+
+/// What `--mem-wait` was given: the cost of all memory, and the classes
+/// of RAM that were given a cost of their own (issue #580).
+#[derive(Clone, Debug, PartialEq)]
+struct MemWaitSpec {
+    base: MemWaitCostSpec,
+    regions: Vec<(RegionKind, MemWaitCostSpec)>,
+}
+
+impl MemWaitSpec {
+    /// The model in CPU clocks at `clock_mhz`.
+    ///
+    /// Without a clock a time can't be converted, but that run is an
+    /// error anyway (`check_mem_wait_clock_mhz`), so the presets' own
+    /// clock stands in rather than every caller carrying an `Option`.
+    fn in_clocks(&self, clock_mhz: Option<f64>) -> MemWaitModel {
+        let mhz = clock_mhz.unwrap_or(MEM_WAIT_PRESET_MHZ);
+        let mut model = MemWaitModel::uniform(self.base.in_clocks(mhz));
+        for &(kind, spec) in &self.regions {
+            model = model.with_region(
+                kind,
+                RegionCost {
+                    costs: spec.in_clocks(mhz),
+                    cached: mem_wait_region_is_cached(kind),
+                },
+            );
+        }
+        model
+    }
+}
+
+/// Whether the data cache holds `kind` of RAM. Chip and slow RAM are
+/// cache-inhibited on real hardware (the custom chips write them by
+/// DMA), so a cost given for them is per access, not per line.
+fn mem_wait_region_is_cached(kind: RegionKind) -> bool {
+    !matches!(kind, RegionKind::Chip | RegionKind::Slow)
+}
+
+/// The classes `--mem-wait` can cost, by the names `--chip`, `--fast`,
+/// `--slow`, `--accel` and `--z3` use for their sizes.
+const MEM_WAIT_REGIONS: [RegionKind; 5] = [
+    RegionKind::Chip,
+    RegionKind::Slow,
+    RegionKind::Fast,
+    RegionKind::Accelerator,
+    RegionKind::Zorro3,
+];
+
+/// Parses `--mem-wait`: the cost of all memory, then any classes of RAM
+/// with a cost of their own, comma-separated.
+///
+/// - The cost of all memory is a preset name from [`MEM_WAIT_PRESETS`]
+///   (a time, converted at `--clock-mhz` by [`MemWaitSpec::in_clocks`]),
+///   or clocks as `READ` (writes cost the same) or `READ,WRITE`. It can
+///   be left out, when everything not given a class costs nothing.
+/// - A class is `CLASS=COST`, with `CLASS` one of `chip`, `slow`, `fast`,
+///   `accel` or `z3`, and `COST` a read figure, or `READ/WRITE`, each
+///   clocks or (with an `ns` suffix) nanoseconds. For `fast`, `accel` and
+///   `z3` it can also be a preset name, and the costs are per line, as
+///   the cost of all memory is. For `chip` and `slow`, which are
+///   cache-inhibited, they are per access and a preset is refused: the
+///   presets are line fills, which is not what an access to them costs.
 ///
 /// Rejects negatives and non-finite values -- a negative charge would
 /// run the cycle counter backwards -- and accepts `0` so
@@ -2042,49 +2122,139 @@ impl MemWaitSpec {
 /// for a miss", which isolates the cache's hit-rate reporting from its
 /// timing effect.
 fn parse_mem_wait(raw: &str) -> Result<MemWaitSpec, String> {
-    if let Some(preset) = MEM_WAIT_PRESETS.iter().find(|p| p.name == raw) {
-        return Ok(MemWaitSpec::Nanos {
-            read: preset.read_line_ns,
-            write: preset.write_ns,
-        });
-    }
-    let (read_raw, write_raw) = match raw.split_once(',') {
-        Some((read, write)) => (read, write),
-        None => (raw, raw),
+    let presets = || {
+        MEM_WAIT_PRESETS
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} ({}, {} ns read / {} ns write)",
+                    p.name, p.what, p.read_line_ns, p.write_ns
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     };
-    let parse_one = |what: &str, text: &str| -> Result<f64, String> {
-        let value: f64 = text.trim().parse().map_err(|_| {
+    let amount = |text: &str, allow_ns: bool, what: &str| -> Result<MemWaitAmount, String> {
+        let text = text.trim();
+        let (number, nanos) = match text.strip_suffix("ns") {
+            Some(number) if allow_ns => (number.trim(), true),
+            _ => (text, false),
+        };
+        let value: f64 = number.parse().map_err(|_| {
             // Name every preset *and* what it measures: a bad value is
             // most often a misremembered preset, and "a3640" alone
             // doesn't tell anyone whether it's the one they want.
-            let presets = MEM_WAIT_PRESETS
-                .iter()
-                .map(|p| {
-                    format!(
-                        "{} ({}, {} ns read / {} ns write)",
-                        p.name, p.what, p.read_line_ns, p.write_ns
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
             format!(
                 "invalid --mem-wait value '{raw}': expected clocks as READ or READ,WRITE \
                  (e.g. 32.6,9.2), or one of these presets, which are times converted to \
-                 clocks at --clock-mhz, not numbers to type: {presets}"
+                 clocks at --clock-mhz, not numbers to type: {}",
+                presets()
             )
         })?;
         if !value.is_finite() || value < 0.0 {
             return Err(format!(
-                "invalid --mem-wait {what} '{}': must be a finite, non-negative number of clocks",
-                text.trim()
+                "invalid --mem-wait {what} '{text}': must be a finite, non-negative number of clocks{}",
+                if allow_ns {
+                    " (or nanoseconds, with an ns suffix)"
+                } else {
+                    ""
+                }
             ));
         }
-        Ok(value)
+        Ok(if nanos {
+            MemWaitAmount::Nanos(value)
+        } else {
+            MemWaitAmount::Clocks(value)
+        })
     };
-    Ok(MemWaitSpec::Clocks {
-        read: parse_one("read cost", read_raw)?,
-        write: parse_one("write cost", write_raw)?,
-    })
+    let preset_spec = |name: &str| {
+        MEM_WAIT_PRESETS
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| MemWaitCostSpec {
+                read: MemWaitAmount::Nanos(p.read_line_ns),
+                write: MemWaitAmount::Nanos(p.write_ns),
+            })
+    };
+
+    let tokens: Vec<&str> = raw.split(',').map(str::trim).collect();
+    let split = tokens
+        .iter()
+        .position(|t| t.contains('='))
+        .unwrap_or(tokens.len());
+    let (base_tokens, class_tokens) = tokens.split_at(split);
+
+    let base = match base_tokens {
+        [] => MemWaitCostSpec::clocks(0.0, 0.0),
+        [one] => match preset_spec(one) {
+            Some(preset) => preset,
+            None => {
+                let value = amount(one, false, "read cost")?;
+                MemWaitCostSpec {
+                    read: value,
+                    write: value,
+                }
+            }
+        },
+        [read, write] => MemWaitCostSpec {
+            read: amount(read, false, "read cost")?,
+            write: amount(write, false, "write cost")?,
+        },
+        _ => {
+            return Err(format!(
+                "invalid --mem-wait value '{raw}': expected a preset, READ or READ,WRITE, \
+                 then CLASS=COST for any classes of RAM that differ (e.g. a3640,chip=1130ns)"
+            ));
+        }
+    };
+
+    let mut regions: Vec<(RegionKind, MemWaitCostSpec)> = Vec::new();
+    for token in class_tokens {
+        let Some((class, cost)) = token.split_once('=') else {
+            return Err(format!(
+                "invalid --mem-wait value '{raw}': '{token}' follows a CLASS=COST and is not one \
+                 (the cost of all memory comes first)"
+            ));
+        };
+        let class = class.trim();
+        let kind = MEM_WAIT_REGIONS
+            .into_iter()
+            .find(|k| k.name() == class)
+            .ok_or_else(|| {
+                let names: Vec<_> = MEM_WAIT_REGIONS.iter().map(|k| k.name()).collect();
+                format!(
+                    "invalid --mem-wait class '{class}': expected one of {}",
+                    names.join(", ")
+                )
+            })?;
+        if regions.iter().any(|&(seen, _)| seen == kind) {
+            return Err(format!("--mem-wait gives {class} a cost twice"));
+        }
+        let cost = cost.trim();
+        let spec = if let Some(preset) = preset_spec(cost) {
+            if !mem_wait_region_is_cached(kind) {
+                return Err(format!(
+                    "--mem-wait {class}={cost}: a preset is a cost per cache line fill, and \
+                     {class} RAM is cache-inhibited, so what it costs is per access -- give \
+                     the figure itself, e.g. {class}=1130ns or {class}=28/28"
+                ));
+            }
+            preset
+        } else {
+            let (read, write) = match cost.split_once('/') {
+                Some((read, write)) => (read, Some(write)),
+                None => (cost, None),
+            };
+            let read = amount(read, true, "read cost")?;
+            let write = match write {
+                Some(write) => amount(write, true, "write cost")?,
+                None => read,
+            };
+            MemWaitCostSpec { read, write }
+        };
+        regions.push((kind, spec));
+    }
+    Ok(MemWaitSpec { base, regions })
 }
 
 /// `--mem-wait`'s modeled data-cache organization for `cpu_type`:
@@ -2151,7 +2321,7 @@ fn dcache_geometry_for_cpu(cpu_type: CpuType) -> DcacheGeometry {
 /// path that accumulates a cycle count, so charged memory clocks would
 /// go nowhere.
 fn check_mem_wait_clock_mhz(
-    mem_wait: Option<(f64, f64)>,
+    mem_wait: Option<MemWaitModel>,
     clock_mhz: Option<f64>,
 ) -> Result<(), String> {
     if mem_wait.is_none() || clock_mhz.is_some() {
@@ -2181,14 +2351,15 @@ fn enable_fetch_stall_for_cpu(
     mem: &mut FlatMemory,
     cpu_type: CpuType,
     cache: bool,
-    mem_wait: Option<(f64, f64)>,
+    mem_wait: Option<MemWaitModel>,
 ) {
     if !cache {
         return;
     }
-    let Some((read_line_clocks, _)) = mem_wait else {
+    let Some(model) = mem_wait else {
         return;
     };
+    let read_line_clocks = model.base.read_line_clocks;
     if matches!(
         cpu_type,
         CpuType::M68EC040 | CpuType::M68LC040 | CpuType::M68040
@@ -2541,7 +2712,7 @@ fn resolve(
         sanitize,
         clock_mhz,
         cache,
-        mem_wait: mem_wait.map(|spec| spec.in_clocks(clock_mhz)),
+        mem_wait: mem_wait.as_ref().map(|spec| spec.in_clocks(clock_mhz)),
         fpsp_emulate,
         stack_report,
         net: overrides.net.unwrap_or(false),
@@ -2868,10 +3039,24 @@ fn config_json(opts: &Options) -> report::Json {
         ("cache", Json::Bool(opts.cache)),
         (
             "mem_wait",
-            Json::opt(opts.mem_wait, |(read_line, write)| {
+            Json::opt(opts.mem_wait, |model| {
+                let regions = MEM_WAIT_REGIONS
+                    .into_iter()
+                    .filter_map(|kind| model.region(kind).map(|cost| (kind, cost)))
+                    .map(|(kind, cost)| {
+                        (
+                            kind.name().to_string(),
+                            Json::object([
+                                ("read_clocks", Json::Float(cost.costs.read_line_clocks)),
+                                ("write_clocks", Json::Float(cost.costs.write_clocks)),
+                                ("cached", Json::Bool(cost.cached)),
+                            ]),
+                        )
+                    });
                 Json::object([
-                    ("read_line_clocks", Json::Float(read_line)),
-                    ("write_clocks", Json::Float(write)),
+                    ("read_line_clocks", Json::Float(model.base.read_line_clocks)),
+                    ("write_clocks", Json::Float(model.base.write_clocks)),
+                    ("regions", Json::Object(regions.collect())),
                 ])
             }),
         ),
@@ -3075,6 +3260,8 @@ fn clock_json<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>) -> repo
             ("line_hits", Json::UInt(c.hits)),
             ("writes", Json::UInt(c.writes)),
             ("dirty_line_writebacks", Json::UInt(c.evictions)),
+            ("uncached_reads", Json::UInt(c.uncached_reads)),
+            ("uncached_writes", Json::UInt(c.uncached_writes)),
         ])
     });
     let native_calls = runtime
@@ -3600,7 +3787,7 @@ fn build_nested_runtime(
     sanitize: &InstrumentationOptions,
     clock_mhz: Option<f64>,
     cache: bool,
-    mem_wait: Option<(f64, f64)>,
+    mem_wait: Option<MemWaitModel>,
     fpsp_emulate: bool,
     stack_report: bool,
     net: bool,
@@ -3629,14 +3816,8 @@ fn build_nested_runtime(
     }
     // --mem-wait: inherited by a nested System()/Execute() run exactly
     // as --cache/--cpu/--clock-mhz are; see `dcache_size_for_cpu`.
-    if let Some((read_clocks, write_clocks)) = mem_wait {
-        mem.enable_mem_timing(
-            dcache_geometry_for_cpu(cpu_type),
-            MemWaitCosts {
-                read_line_clocks: read_clocks,
-                write_clocks,
-            },
-        );
+    if let Some(model) = mem_wait {
+        mem.enable_mem_timing(dcache_geometry_for_cpu(cpu_type), model);
     }
     enable_fetch_stall_for_cpu(&mut mem, cpu_type, cache, mem_wait);
     sanitize.install_debug_ports(&mut mem, cpu_type);
@@ -3783,7 +3964,7 @@ fn run_nested_program(
     sanitize: InstrumentationOptions,
     clock_mhz: Option<f64>,
     cache: bool,
-    mem_wait: Option<(f64, f64)>,
+    mem_wait: Option<MemWaitModel>,
     fpsp_emulate: bool,
     stack_report: bool,
     net: bool,
@@ -4131,14 +4312,8 @@ fn run(opts: &Options) -> Result<i32, String> {
         // may legitimately be 0 bytes (a 68020 has no data cache), so
         // unlike --cache there's no `None` case to skip -- a part with
         // no cache still pays for its accesses.
-        if let Some((read_clocks, write_clocks)) = opts.mem_wait {
-            mem.enable_mem_timing(
-                dcache_geometry_for_cpu(opts.cpu_type),
-                MemWaitCosts {
-                    read_line_clocks: read_clocks,
-                    write_clocks,
-                },
-            );
+        if let Some(model) = opts.mem_wait {
+            mem.enable_mem_timing(dcache_geometry_for_cpu(opts.cpu_type), model);
         }
         enable_fetch_stall_for_cpu(&mut mem, opts.cpu_type, opts.cache, opts.mem_wait);
         opts.sanitize.install_debug_ports(&mut mem, opts.cpu_type);
@@ -4175,14 +4350,8 @@ fn run(opts: &Options) -> Result<i32, String> {
         // may legitimately be 0 bytes (a 68020 has no data cache), so
         // unlike --cache there's no `None` case to skip -- a part with
         // no cache still pays for its accesses.
-        if let Some((read_clocks, write_clocks)) = opts.mem_wait {
-            mem.enable_mem_timing(
-                dcache_geometry_for_cpu(opts.cpu_type),
-                MemWaitCosts {
-                    read_line_clocks: read_clocks,
-                    write_clocks,
-                },
-            );
+        if let Some(model) = opts.mem_wait {
+            mem.enable_mem_timing(dcache_geometry_for_cpu(opts.cpu_type), model);
         }
         enable_fetch_stall_for_cpu(&mut mem, opts.cpu_type, opts.cache, opts.mem_wait);
         opts.sanitize.install_debug_ports(&mut mem, opts.cpu_type);
@@ -4703,6 +4872,8 @@ fn format_mem_timing(counts: volamos_core::memory::MemTimingCounts) -> Option<St
         hits,
         writes,
         evictions,
+        uncached_reads,
+        uncached_writes,
     } = counts;
     if reads == 0 && writes == 0 {
         return None;
@@ -4722,10 +4893,21 @@ fn format_mem_timing(counts: volamos_core::memory::MemTimingCounts) -> Option<St
     };
     // Evictions are where a copyback cache's stores actually reach the
     // bus, so "N writes" alone would misleadingly suggest N bus writes.
+    // Chip and slow RAM given a cost of their own (issue #580) are not in
+    // the cache: their accesses are counted among `reads`/`writes` but
+    // touch no line, so say how many there were or the lines look short.
+    let uncached = if uncached_reads == 0 && uncached_writes == 0 {
+        String::new()
+    } else {
+        format!(
+            " -- {uncached_reads} reads and {uncached_writes} writes were cache-inhibited bus \
+             accesses (chip or slow RAM)"
+        )
+    };
     Some(format!(
         "modeled memory: {reads} data reads touching {lines} cache lines -- {hits} hits, \
          {fills} line fills{rate} -- and {writes} writes causing {evictions} dirty-line \
-         writebacks"
+         writebacks{uncached}"
     ))
 }
 
@@ -6055,6 +6237,20 @@ mod tests {
 
     // --- --mem-wait (issue #148) ---
 
+    /// The cost of all memory, in clocks at `mhz`, as `(read, write)`.
+    fn base_clocks(spec: &MemWaitSpec, mhz: Option<f64>) -> (f64, f64) {
+        let base = spec.in_clocks(mhz).base;
+        (base.read_line_clocks, base.write_clocks)
+    }
+
+    /// A whole-memory spec in clocks, with no class of its own.
+    fn clocks_spec(read: f64, write: f64) -> MemWaitSpec {
+        MemWaitSpec {
+            base: MemWaitCostSpec::clocks(read, write),
+            regions: Vec::new(),
+        }
+    }
+
     #[test]
     fn mem_wait_presets_are_the_measured_a3640_numbers() {
         // The provenance matters more than the values: these come from
@@ -6062,7 +6258,7 @@ mod tests {
         // in issue #148. If they're ever recalibrated, this test is the
         // place that records what they were.
         // Times, converted at the clock they were measured at: 25 MHz.
-        let at_25 = |name| parse_mem_wait(name).map(|spec| spec.in_clocks(Some(25.0)));
+        let at_25 = |name| parse_mem_wait(name).map(|spec| base_clocks(&spec, Some(25.0)));
         assert_eq!(at_25("a3640"), Ok((32.6, 9.2)));
         assert_eq!(at_25("zorro3"), Ok((53.3, 13.1)));
         assert_eq!(at_25("chip"), Ok((85.4, 21.4)));
@@ -6074,13 +6270,13 @@ mod tests {
         // same line is twice the clocks at twice the speed (and half at
         // half).
         let a3640 = parse_mem_wait("a3640").expect("preset");
-        assert_eq!(a3640.in_clocks(Some(25.0)), (32.6, 9.2));
-        assert_eq!(a3640.in_clocks(Some(50.0)), (65.2, 18.4));
-        assert_eq!(a3640.in_clocks(Some(12.5)), (16.3, 4.6));
+        assert_eq!(base_clocks(&a3640, Some(25.0)), (32.6, 9.2));
+        assert_eq!(base_clocks(&a3640, Some(50.0)), (65.2, 18.4));
+        assert_eq!(base_clocks(&a3640, Some(12.5)), (16.3, 4.6));
         // What you type is clocks, and stays clocks.
         let own = parse_mem_wait("32.6,9.2").expect("numbers");
-        assert_eq!(own.in_clocks(Some(50.0)), (32.6, 9.2));
-        assert_eq!(own.in_clocks(None), (32.6, 9.2));
+        assert_eq!(base_clocks(&own, Some(50.0)), (32.6, 9.2));
+        assert_eq!(base_clocks(&own, None), (32.6, 9.2));
     }
 
     #[test]
@@ -6094,13 +6290,17 @@ mod tests {
             .expect("parses")
             .mem_wait
         };
-        assert_eq!(opts("25"), Some((85.4, 21.4)));
-        assert_eq!(opts("50"), Some((170.8, 42.8)));
+        let base = |model: Option<MemWaitModel>| {
+            let base = model.expect("--mem-wait given").base;
+            (base.read_line_clocks, base.write_clocks)
+        };
+        assert_eq!(base(opts("25")), (85.4, 21.4));
+        assert_eq!(base(opts("50")), (170.8, 42.8));
     }
 
     #[test]
     fn mem_wait_accepts_explicit_clocks() {
-        let clocks = |read, write| Ok(MemWaitSpec::Clocks { read, write });
+        let clocks = |read, write| Ok(clocks_spec(read, write));
         assert_eq!(parse_mem_wait("32.6,9.2"), clocks(32.6, 9.2));
         assert_eq!(
             parse_mem_wait("8"),
@@ -6116,6 +6316,116 @@ mod tests {
             parse_mem_wait("0"),
             clocks(0.0, 0.0),
             "zero models the cache without charging, for hit-rate-only runs"
+        );
+    }
+
+    // --- per-class costs (issue #580) ---
+
+    fn model(spec: &str, mhz: f64) -> MemWaitModel {
+        parse_mem_wait(spec).expect(spec).in_clocks(Some(mhz))
+    }
+
+    #[test]
+    fn mem_wait_classes_follow_the_cost_of_all_memory_580() {
+        let m = model("a3640,chip=1130ns", 25.0);
+        assert_eq!(
+            (m.base.read_line_clocks, m.base.write_clocks),
+            (32.6, 9.2),
+            "the rest is as it was"
+        );
+        let chip = m.region(RegionKind::Chip).expect("chip given");
+        assert!(!chip.cached, "chip RAM is cache-inhibited");
+        assert_eq!(
+            (chip.costs.read_line_clocks, chip.costs.write_clocks),
+            (28.25, 28.25),
+            "1130 ns is 28.25 clocks at 25 MHz, and one figure is both"
+        );
+        for other in [RegionKind::Slow, RegionKind::Fast, RegionKind::Zorro3] {
+            assert_eq!(m.region(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn mem_wait_costs_a_class_in_clocks_nanoseconds_or_a_preset_580() {
+        let m = model("0,fast=32.6/9.2,accel=zorro3,slow=100ns/50ns,z3=20/5", 50.0);
+        let cost = |kind| {
+            let r = m.region(kind).expect("given");
+            (r.costs.read_line_clocks, r.costs.write_clocks, r.cached)
+        };
+        assert_eq!(cost(RegionKind::Fast), (32.6, 9.2, true), "clocks as typed");
+        assert_eq!(
+            cost(RegionKind::Accelerator),
+            (106.6, 26.2, true),
+            "a preset is a time: 2132 and 524 ns at 50 MHz"
+        );
+        assert_eq!(
+            cost(RegionKind::Slow),
+            (5.0, 2.5, false),
+            "ns converted, and slow is cache-inhibited"
+        );
+        assert_eq!(cost(RegionKind::Zorro3), (20.0, 5.0, true));
+    }
+
+    #[test]
+    fn mem_wait_can_cost_only_the_classes_580() {
+        // No cost for the rest: the cache is modeled, everything else free.
+        let m = model("chip=1130ns", 25.0);
+        assert_eq!((m.base.read_line_clocks, m.base.write_clocks), (0.0, 0.0));
+        assert!(m.region(RegionKind::Chip).is_some());
+    }
+
+    #[test]
+    fn mem_wait_refuses_a_preset_for_a_cache_inhibited_class_580() {
+        // The presets are line fills, and nobody has measured what an
+        // access to chip costs: using the line fill as that would be the
+        // plausible wrong number this model was built to avoid.
+        for bad in ["a3640,chip=chip", "chip=a3640", "a3640,slow=zorro3"] {
+            let err = parse_mem_wait(bad).expect_err(bad);
+            assert!(err.contains("cache-inhibited"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn mem_wait_rejects_bad_class_costs_580() {
+        for bad in [
+            "a3640,ram=10",         // not a class
+            "a3640,chip=",          // no cost
+            "a3640,chip=-1",        // negative
+            "a3640,chip=nan",       // not finite
+            "a3640,chip=10,chip=5", // twice
+            "a3640,chip=10,32.6",   // the cost of all memory goes first
+            "a3640,chip=10/5/1",    // three figures
+            "a3640,chip=10nsns",    // not a number
+            "32.6,9.2,1,chip=10",   // too many figures for all memory
+        ] {
+            assert!(
+                parse_mem_wait(bad).is_err(),
+                "--mem-wait {bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn mem_wait_class_costs_reach_the_options_580() {
+        let opts = parse_args(
+            [
+                "--clock-mhz",
+                "50",
+                "--mem-wait",
+                "a3640,chip=1130ns",
+                "prog",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .expect("parses");
+        let model = opts.mem_wait.expect("given");
+        assert_eq!(model.base.read_line_clocks, 65.2, "the preset at 50 MHz");
+        assert_eq!(
+            model
+                .region(RegionKind::Chip)
+                .map(|r| r.costs.read_line_clocks),
+            Some(56.5)
         );
     }
 
@@ -6143,18 +6453,24 @@ mod tests {
         );
     }
 
+    fn a3640_model() -> MemWaitModel {
+        parse_mem_wait("a3640")
+            .expect("preset")
+            .in_clocks(Some(25.0))
+    }
+
     #[test]
     fn mem_wait_without_clock_mhz_is_rejected() {
         // Same posture as --clock-mhz + --jit: an unusable combination
         // fails loudly instead of silently modeling nothing.
-        assert!(check_mem_wait_clock_mhz(Some((32.6, 9.2)), None).is_err());
-        assert!(check_mem_wait_clock_mhz(Some((32.6, 9.2)), Some(25.0)).is_ok());
+        assert!(check_mem_wait_clock_mhz(Some(a3640_model()), None).is_err());
+        assert!(check_mem_wait_clock_mhz(Some(a3640_model()), Some(25.0)).is_ok());
         assert!(check_mem_wait_clock_mhz(None, None).is_ok());
     }
 
     #[test]
     fn mem_wait_rejection_explains_the_fix() {
-        let err = check_mem_wait_clock_mhz(Some((32.6, 9.2)), None).expect_err("needs a clock");
+        let err = check_mem_wait_clock_mhz(Some(a3640_model()), None).expect_err("needs a clock");
         assert!(err.contains("--clock-mhz"), "{err}");
     }
 
@@ -6201,7 +6517,7 @@ mod tests {
                 .map(|s| s.to_string()),
         )
         .expect("parses");
-        assert_eq!(opts.mem_wait, Some((32.6, 9.2)));
+        assert_eq!(opts.mem_wait, Some(a3640_model()));
         assert_eq!(
             parse_args(["prog"].iter().map(|s| s.to_string()))
                 .expect("parses")
@@ -6220,6 +6536,8 @@ mod tests {
             hits,
             writes,
             evictions,
+            uncached_reads: 0,
+            uncached_writes: 0,
         };
         let line = format_mem_timing(counts(4, 1, 3, 2, 1)).expect("some traffic");
         assert!(line.contains("4 data reads"), "{line}");
@@ -6237,6 +6555,24 @@ mod tests {
         assert!(
             unaligned.contains("1 data reads touching 2 cache lines"),
             "{unaligned}"
+        );
+        assert!(
+            !line.contains("cache-inhibited"),
+            "none, so nothing said: {line}"
+        );
+        // Chip and slow RAM with a cost of their own touch no line, so the
+        // line says how many of the accesses were theirs (issue #580).
+        let inhibited = format_mem_timing(MemTimingCounts {
+            uncached_reads: 3,
+            uncached_writes: 2,
+            ..counts(4, 1, 0, 2, 0)
+        })
+        .expect("some traffic");
+        assert!(
+            inhibited.contains(
+                "3 reads and 2 writes were cache-inhibited bus accesses (chip or slow RAM)"
+            ),
+            "{inhibited}"
         );
         // No data traffic at all: nothing to say, and no NaN hit rate.
         assert_eq!(format_mem_timing(counts(0, 0, 0, 0, 0)), None);

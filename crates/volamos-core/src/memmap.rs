@@ -157,7 +157,21 @@ pub enum RegionKind {
 }
 
 impl RegionKind {
-    /// Short lowercase name, as used in diagnostics and (later) on the
+    /// How many kinds there are, for tables indexed by [`Self::index`].
+    pub const COUNT: usize = 5;
+
+    /// This kind's position in a table of [`Self::COUNT`].
+    pub fn index(self) -> usize {
+        match self {
+            RegionKind::Chip => 0,
+            RegionKind::Slow => 1,
+            RegionKind::Fast => 2,
+            RegionKind::Accelerator => 3,
+            RegionKind::Zorro3 => 4,
+        }
+    }
+
+    /// Short lowercase name, as used in diagnostics and on the
     /// command line.
     pub fn name(self) -> &'static str {
         match self {
