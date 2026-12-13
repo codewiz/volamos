@@ -191,17 +191,26 @@ pub(crate) const FH_TYPE_OFFSET: u32 = 8;
 /// Byte offset of `fh_Port` within `struct FileHandle` (`dos/dosextens.h`).
 /// Despite the name/type, real AmigaOS treats it as a plain `LONG`, not a
 /// pointer: "If it is non-zero, the file is interactive" (RKRM
-/// `files.md`), consulted directly by `IsInteractive()`. Written non-zero
-/// only for the lazily-created `Input()`/`Output()` default handles
-/// (stdin/stdout are conceptually a console, always interactive); real
+/// `files.md`), consulted directly by `IsInteractive()`. It is
+/// [`FH_PORT_INTERACTIVE`] (`DOSTRUE`, `-1`: some programs test for that
+/// exact value) only for the lazily-created `Input()`/`Output()` default
+/// handles (stdin/stdout are conceptually a console, always interactive,
+/// whether the host's are a terminal or a pipe, so that a door game run
+/// through one can read single keys); real
 /// host files opened via `Open()` leave it `0` (correctly
 /// non-interactive, matching "the FFS and the RAM-Handler are file
 /// systems and thus create non-interactive files").
 const FH_PORT_OFFSET: u32 = 4;
-/// The non-zero sentinel written to `fh_Port` for interactive handles --
-/// any non-zero value works, since callers only ever test it for
-/// zero-ness, never interpret it as a real pointer.
-const FH_PORT_INTERACTIVE: u32 = 1;
+/// What is written to `fh_Port` for interactive handles: `DOSTRUE`, `-1`, as a
+/// real console handler writes it. Measured on Kickstart 3.1 (40.68) and 3.2
+/// in Copperline, on the boot console's `Input()`: `fh_Port` is `$FFFFFFFF`
+/// there, and `0` on a file. `IsInteractive()` only asks whether it is
+/// non-zero, but a program may ask whether it is `-1`: SAS/C's packet code
+/// for the console (`getch()` and the rest) sends its request to `fh_Type`
+/// only when `fh_Port + 1` is zero, and otherwise waits for a reply it never
+/// asked for. With any other non-zero value (this was `1`) such a program
+/// hangs at its first key.
+const FH_PORT_INTERACTIVE: u32 = 0xFFFF_FFFF;
 
 /// Maps a [`std::io::Error`] to an AmigaOS `IoErr()` code. The one place
 /// this runtime translates host I/O errors; every handler that touches
@@ -3806,14 +3815,17 @@ mod tests {
     }
 
     #[test]
-    fn input_and_output_default_handles_are_marked_interactive() {
+    fn the_console_handles_fh_port_is_dostrue_as_on_real_kickstart() {
+        // Kickstart 3.1 (40.68) and 3.2, the boot console's Input():
+        // fh_Port is $FFFFFFFF. SAS/C's console packet code tests for -1
+        // exactly (`addq.l #1,fh_Port; bne skip`).
         let mut heap = GuestHeap::new(0x1000, 0x2000);
         let mut mem = FlatMemory::new(0x2000);
         let mut dos = DosState::new(None);
         let in_addr = dos.input_addr(&mut heap, &mut mem).unwrap();
         let out_addr = dos.output_addr(&mut heap, &mut mem).unwrap();
-        assert_ne!(mem.read_u32(in_addr + FH_PORT_OFFSET), 0);
-        assert_ne!(mem.read_u32(out_addr + FH_PORT_OFFSET), 0);
+        assert_eq!(mem.read_u32(in_addr + FH_PORT_OFFSET), 0xFFFF_FFFF);
+        assert_eq!(mem.read_u32(out_addr + FH_PORT_OFFSET), 0xFFFF_FFFF);
     }
 
     #[test]

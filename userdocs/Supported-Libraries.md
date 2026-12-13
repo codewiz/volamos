@@ -159,6 +159,11 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   code's `A0` points at)/`AllocDosObject`/`FreeDosObject`
   (`DOS_RDARGS`, `DOS_EXALLCONTROL`, `DOS_FIB`, and `DOS_FILEHANDLE` —
   a real `FileHandle`, the same allocation `Open` itself uses).
+- `Input()` and `Output()` are interactive, as a console's are: `IsInteractive()`
+  is `TRUE` and `fh_Port` is `DOSTRUE` (`-1`) as on Kickstart 3.1 and 3.2
+  (a file's is `0`). Some C runtimes ask for `-1` exactly -- SAS/C's
+  `getch()` waits for a reply to a packet it never sent when it finds any
+  other non-zero value -- so a door game that reads single keys needs it.
 - A `FileHandle` a program builds from another's fields -- a new one from
   `AllocDosObject(DOS_FILEHANDLE)` with `fh_Port`, `fh_Type` and `fh_Arg1`
   copied, as libnix's `posix_spawn()` makes for its child's standard
