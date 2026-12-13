@@ -4846,6 +4846,9 @@ impl io::Write for GuestStdout<'_> {
                 filter.set_cursor_reports(volamos_core::hostterm::cursor_reports_readable());
             }
             filter.filter(buf, &mut self.scratch);
+            // The raw input event classes the guest has set so far, which a
+            // sequence split across writes may have just completed (#488).
+            volamos_core::hostterm::set_raw_event_classes(filter.raw_event_classes());
             // Before the write: the terminal may answer at once.
             let requests = filter.take_requests();
             for _ in 0..requests.cursor_position {

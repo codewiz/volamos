@@ -296,8 +296,12 @@ output for the terminal:
   the Amiga, whatever parameter the program gave.
 - Cursor off and on (`CSI 0 SP p` / `CSI SP p`) become the host's
   `ESC [?25l` / `ESC [?25h`.
-- Amiga-only sequences are dropped: page and line length, offsets, raw
-  input events, the Amiga-only `>` background-colour parameter of `SGR`,
+- Raw input events (`CSI n {` to ask for a class, `CSI n }` to stop) are
+  not written to the terminal. volamos remembers the classes asked for
+  and reports one of them: a resized terminal (class 12), see
+  [Keyboard and Terminal Input](Keyboard.md#a-resized-terminal).
+- Amiga-only sequences are dropped: page and line length, offsets, the
+  Amiga-only `>` background-colour parameter of `SGR`,
   and the `SO`/`SI` shift into the Latin-1 upper half (the shifted
   characters themselves are kept). So are `ESC` sequences the Amiga
   doesn't define, such as `ESC ( 0`, which would switch the host
@@ -311,7 +315,8 @@ program started and a command it ran with `System()` finished, and
 
 The same setting covers input. In raw mode, host key sequences become
 the Amiga's: cursor up `ESC [ A` arrives as `$9B A`. The window size
-request (`CSI SP q`) is answered from the terminal's size, and the
+request (`CSI SP q`) is answered from the terminal's size, a resize of
+the terminal is reported to a program that asked for it, and the
 cursor position request (`CSI 6 n`) is passed to the terminal with its
 answer translated back. See
 [Keyboard and Terminal Input](Keyboard.md) for the full key map.

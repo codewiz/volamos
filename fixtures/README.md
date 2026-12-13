@@ -1390,6 +1390,26 @@ it `Wait`s for `SIGBREAKF_CTRL_D` and exits with the signals it
 received, since the console raises the break whatever the guest is
 doing.
 
+## issue #488 fixture: `rawresize`
+
+What a full-screen program does to hear that its window was resized, by
+hand. Source of truth: `gen_rawresize.py` (no vasm, like its siblings). It:
+
+1. `SetMode(Input(), 1)` (raw input);
+2. writes `CSI 12 {` ("set raw events", class 12, `IECLASS_SIZEWINDOW`);
+3. prints `READY`;
+4. blocks in `Read(Input(), buf, 32)` until the console reports an event;
+5. checks it is the 18 bytes of a resize report, `CSI 12;0;0;0;0;0;0;0|`
+   (the shape Kickstart 3.1 and 3.2 send, with an *x* and *y* that mean
+   nothing), prints `RESIZED` and exits 0, or prints `BAD` and exits 10.
+
+Used by `crates/volamos/tests/term_resize_e2e.rs`, which runs it on a
+pseudo-terminal and sends the process a `SIGWINCH`.
+
+`rawresizelate` (also from `gen_rawresize.py`) waits half a second
+(`Delay(25)`) before the read, so a `SIGWINCH` sent as soon as it says
+`READY` arrives while the guest is not yet waiting for input.
+
 ## issue #20 fixture: `minishell`
 
 A stand-in for the AmigaDOS Shell, to test how `--shell` starts one

@@ -93,6 +93,34 @@
 //! A piped stdin is read through `std`'s buffer as before, and only
 //! translated when `--term-charset on` asks for it ([`read_piped_stdin`]).
 //!
+//! # Raw input events: a resized terminal (issue #488)
+//!
+//! A full-screen program asks the console to report window events with
+//! `CSI n {` (aSRE) and stops with `CSI n }` (aRRE); the output filter
+//! keeps the classes asked for ([`crate::termout::TermFilter::
+//! raw_event_classes`]) and the CLI hands them to [`set_raw_event_classes`].
+//! Of the classes only 12 (`IECLASS_SIZEWINDOW`) is made here: when the host
+//! terminal is resized (`SIGWINCH`) and the guest has class 12 set, with
+//! the console raw and stdin a terminal, the console's report goes into the
+//! input ([`SIZE_WINDOW_REPORT`]). The guest then asks for the window
+//! bounds again (`CSI 0 SP q`), which is answered from the terminal's new
+//! size ([`answer_window_status`]), as it would be on an Amiga.
+//!
+//! The report is what real Kickstart 3.1 (40.68) and 3.2 give for a window
+//! the program resizes, read off the console in Copperline: `CSI
+//! 12;0;0;0;x;y;0;0|`, with qualifiers 0, the time as 0;0, and an *x* and
+//! *y* that mean nothing (different junk on each ROM, so 0 here).
+//!
+//! Waking a guest that is blocked in `Read()`, `WaitForChar()` or a `Wait`
+//! for a break key is the part that needs care, because a read in progress
+//! is not interrupted by a signal (it is retried). The `SIGWINCH` handler
+//! sets a flag and also writes a byte to a pipe, and those calls wait on
+//! stdin and the pipe together ([`unix`]'s `resize_read_fd`) -- only once
+//! class 12 has been set, so a run that never asks is exactly as before.
+//! A resize the guest is not waiting for yet is found by the check every
+//! library call makes ([`pump_console_breaks_now`]); the pipe is what a
+//! signal in the gap between that check and the wait is not lost to.
+//!
 //! # Other platforms
 //!
 //! There is no termios outside Unix. Elsewhere stdin is never a TTY as
@@ -235,6 +263,42 @@ pub(crate) fn stdin_is_raw() -> bool {
 /// Takes and clears the pending console break signals.
 pub(crate) fn take_console_breaks() -> u32 {
     PENDING_CONSOLE_BREAKS.swap(0, Ordering::SeqCst)
+}
+
+/// The raw input event classes the guest has asked the console for (`CSI n
+/// {`), a bit per class: see [`set_raw_event_classes`].
+static RAW_EVENTS: AtomicU32 = AtomicU32::new(0);
+
+/// `IECLASS_SIZEWINDOW`, the raw input event class of a window resized.
+pub const RAW_EVENT_SIZE_WINDOW: u32 = 12;
+
+/// The console's input event report for a resized window (aIER, class 12):
+/// `CSI 12;0;0;<qualifiers>;<x>;<y>;<seconds>;<microseconds>|`, as Kickstart
+/// 3.1 and 3.2 send it, with every field but the class 0.
+pub(crate) const SIZE_WINDOW_REPORT: &[u8] = b"\x9b12;0;0;0;0;0;0;0|";
+
+/// Tells the input side which raw input event classes the guest has set,
+/// a bit per class: the output filter's view of `CSI n {` and `CSI n }`.
+/// Setting class 12 starts watching the terminal's size ([`SIZE_WINDOW_
+/// REPORT`]); nothing else is made yet. Called after each write.
+pub fn set_raw_event_classes(classes: u32) {
+    let before = RAW_EVENTS.swap(classes, Ordering::SeqCst);
+    let size = 1 << RAW_EVENT_SIZE_WINDOW;
+    #[cfg(unix)]
+    if classes & size != 0 && before & size == 0 && stdin_is_tty() {
+        // A resize from before the guest asked is not news to it.
+        unix::forget_pending_resize();
+        unix::start_resize_notifier();
+    }
+    #[cfg(not(unix))]
+    let _ = (before, size);
+}
+
+/// Whether a resize is reported to the guest: it asked for class 12, the
+/// console is raw (a cooked console is line input, with no events), and
+/// stdin is a terminal.
+fn size_window_report_due(classes: u32, tty: bool, raw: bool) -> bool {
+    tty && raw && classes & (1 << RAW_EVENT_SIZE_WINDOW) != 0
 }
 
 /// Removes `Ctrl+D`, `Ctrl+E` and `Ctrl+F` from raw-mode input and raises
@@ -482,7 +546,11 @@ mod unix {
         let mut term = STDIN_TERM.lock().unwrap_or_else(|e| e.into_inner());
         let first = term.saved.is_none();
         term.set_raw(raw)?;
-        super::RAW.store(raw, std::sync::atomic::Ordering::SeqCst);
+        if super::RAW.swap(raw, std::sync::atomic::Ordering::SeqCst) != raw {
+            // A resize while the console was in the other mode is not
+            // reported once it changes (issue #488).
+            forget_pending_resize();
+        }
         if first {
             register_exit_hook();
         }
@@ -556,6 +624,219 @@ mod unix {
         }
     }
 
+    /// A resize of the host terminal has been seen and not yet turned into
+    /// the console's report ([`take_resize`]).
+    static RESIZE_PENDING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    /// The pipe the `SIGWINCH` handler writes to, so that a call waiting on
+    /// stdin can also wait for a resize: its read end, and write end, or -1
+    /// before [`start_resize_notifier`] has made it.
+    static RESIZE_READ: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+    static RESIZE_WRITE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    /// The `SIGWINCH` handler. Only async-signal-safe things: atomics and
+    /// `write(2)` on a non-blocking pipe (a full pipe already says a resize
+    /// is waiting, so a failed write loses nothing).
+    extern "C" fn on_winch(_signum: i32) {
+        RESIZE_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+        let fd = RESIZE_WRITE.load(std::sync::atomic::Ordering::SeqCst);
+        if fd >= 0 {
+            let byte = 1u8;
+            // SAFETY: a valid pointer and length; write(2) is signal-safe.
+            let _ = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+        }
+    }
+
+    /// Makes the pipe and installs the `SIGWINCH` handler, once; called when
+    /// the guest first sets class 12. Best effort: with no pipe or handler
+    /// the guest simply gets no resize reports. The pipe is not inherited
+    /// by `popen`/`System` children.
+    pub(super) fn start_resize_notifier() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            if let Err(error) = install_resize_notifier() {
+                // Not fatal (the guest just gets no resize reports), but not
+                // silent either.
+                eprintln!("volamos: cannot watch the terminal size: {error}");
+            }
+        });
+    }
+
+    /// The work of [`start_resize_notifier`]. Nothing is left installed if a
+    /// step fails: the handler writes to a pipe that is not non-blocking
+    /// only if every `fcntl` worked.
+    fn install_resize_notifier() -> std::io::Result<()> {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` holds the two descriptors pipe(2) fills in.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let prepare = |fd: i32| -> std::io::Result<()> {
+            // SAFETY: fcntl(2) on a descriptor this function just made.
+            unsafe {
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = prepare(fds[0]).and_then(|()| prepare(fds[1])) {
+            // SAFETY: closing the two descriptors made above.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(error);
+        }
+        RESIZE_READ.store(fds[0], std::sync::atomic::Ordering::SeqCst);
+        RESIZE_WRITE.store(fds[1], std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: an all-zero sigaction is a valid starting point; the
+        // handler touches nothing but atomics and write(2).
+        let installed = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_winch as extern "C" fn(i32) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut())
+        };
+        if installed != 0 {
+            let error = std::io::Error::last_os_error();
+            // The handler never runs, so the pipe is not waited on.
+            RESIZE_READ.store(-1, std::sync::atomic::Ordering::SeqCst);
+            RESIZE_WRITE.store(-1, std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: closing the two descriptors made above.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The read end of the resize pipe, once there is one.
+    fn resize_read_fd() -> Option<i32> {
+        let fd = RESIZE_READ.load(std::sync::atomic::Ordering::SeqCst);
+        (fd >= 0).then_some(fd)
+    }
+
+    /// Drops a resize that has been seen and not reported, and the wake it
+    /// left on the pipe: one from before the guest asked for the event, or
+    /// while the console was cooked, is not news to it.
+    pub(super) fn forget_pending_resize() {
+        if let Some(fd) = resize_read_fd() {
+            drain_fd(fd);
+        }
+        RESIZE_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a resize has been seen and not yet reported.
+    #[cfg(test)]
+    pub(super) fn resize_pending() -> bool {
+        RESIZE_PENDING.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// For a test: stands in a pipe for the resize pipe.
+    #[cfg(test)]
+    pub(super) fn set_resize_pipe_for_test(read: i32, write: i32) {
+        RESIZE_READ.store(read, std::sync::atomic::Ordering::SeqCst);
+        RESIZE_WRITE.store(write, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// For a test: what the handler does to the flag.
+    #[cfg(test)]
+    pub(super) fn mark_resize_pending_for_test() {
+        RESIZE_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Reads out whatever `fd` (non-blocking) holds, so that it stops waking
+    /// `poll(2)`.
+    pub(super) fn drain_fd(fd: i32) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: a valid buffer and length.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    /// Turns a resize the host terminal has had into the console's report on
+    /// the end of `ahead`, if the guest wants it ([`super::
+    /// size_window_report_due`]). Empties the pipe either way, so the wake
+    /// it caused is over. `true` if a report was added.
+    pub(super) fn take_resize(ahead: &mut std::collections::VecDeque<u8>) -> bool {
+        if let Some(fd) = resize_read_fd() {
+            drain_fd(fd);
+        }
+        if !RESIZE_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        let due = super::size_window_report_due(
+            super::RAW_EVENTS.load(std::sync::atomic::Ordering::SeqCst),
+            stdin_is_tty(),
+            super::stdin_is_raw(),
+        );
+        if due {
+            ahead.extend(super::SIZE_WINDOW_REPORT);
+        }
+        due
+    }
+
+    /// Waits for input on `key_fd` or `resize_fd`, up to `timeout` (`None`:
+    /// for ever, or until a signal): `(key_fd's poll events, a resize is
+    /// waiting)`. No events and `false` on a timeout or a signal.
+    pub(super) fn poll_key_or_resize(
+        key_fd: i32,
+        resize_fd: i32,
+        timeout: Option<Duration>,
+    ) -> (libc::c_short, bool) {
+        let mut fds = [
+            libc::pollfd {
+                fd: key_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: resize_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let millis = timeout.map_or(-1, poll_millis);
+        // SAFETY: two valid pollfd entries.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) };
+        if n <= 0 {
+            return (0, false);
+        }
+        (fds[0].revents, fds[1].revents & libc::POLLIN != 0)
+    }
+
+    /// Whether `revents` of a poll on stdin mean a read would not block:
+    /// input, or a hang-up, an error or a closed descriptor, which a read
+    /// reports at once rather than the wait going round again.
+    pub(super) fn key_ready(revents: libc::c_short) -> bool {
+        revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    }
+
+    /// [`stdin_ready`], but a resize the guest asked to be told of also ends
+    /// the wait (with its report on the input, so `true`).
+    fn stdin_ready_or_resize(timeout: Duration) -> bool {
+        let Some(resize_fd) = resize_read_fd() else {
+            return stdin_ready(timeout);
+        };
+        let (revents, resize) = poll_key_or_resize(libc::STDIN_FILENO, resize_fd, Some(timeout));
+        if resize {
+            take_resize(&mut lookahead());
+        }
+        key_ready(revents) || resize
+    }
+
     /// Keys read ahead of the guest while it was not reading, with
     /// `Ctrl+D`/`E`/`F` already taken out: see [`pump_console_breaks`].
     static LOOKAHEAD: Mutex<std::collections::VecDeque<u8>> =
@@ -593,11 +874,28 @@ mod unix {
                     return Ok(n);
                 }
             }
-            if let Some(wait) = super::held_input_wait()
-                && !stdin_ready(wait)
-            {
-                super::flush_input(&mut lookahead());
-                continue;
+            if let Some(wait) = super::held_input_wait() {
+                let ready = stdin_ready_or_resize(wait);
+                if !lookahead().is_empty() {
+                    continue; // a resize report arrived meanwhile
+                }
+                if !ready {
+                    super::flush_input(&mut lookahead());
+                    continue;
+                }
+            }
+            if let Some(resize_fd) = resize_read_fd() {
+                // A read in progress is not interrupted by a signal, so wait
+                // for a key and for the resize together (issue #488). A
+                // signal that ends the wait early lands here too: look again.
+                let (revents, resize) = poll_key_or_resize(libc::STDIN_FILENO, resize_fd, None);
+                if resize || RESIZE_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+                    take_resize(&mut lookahead());
+                    continue;
+                }
+                if !key_ready(revents) {
+                    continue;
+                }
             }
             let n = read_fd(libc::STDIN_FILENO, &mut chunk)?;
             if n == 0 {
@@ -693,6 +991,11 @@ mod unix {
         if raised != 0 {
             super::PENDING_CONSOLE_BREAKS.fetch_or(raised, std::sync::atomic::Ordering::SeqCst);
         }
+        // A resize the guest is not blocked on a read for: it still finds
+        // the report in its input at its next read or `WaitForChar`.
+        if RESIZE_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+            take_resize(&mut lookahead());
+        }
     }
 
     /// Blocks until stdin has input, `deadline` passes (`None`: never), or
@@ -712,6 +1015,18 @@ mod unix {
         let mut slice = SLICE;
         if let Some(deadline) = deadline {
             slice = slice.min(deadline.saturating_duration_since(std::time::Instant::now()));
+        }
+        // A resize the guest asked to be told of ends the wait too, with its
+        // report on the input (issue #488).
+        if let Some(resize_fd) = resize_read_fd() {
+            let (revents, resize) = poll_key_or_resize(libc::STDIN_FILENO, resize_fd, Some(slice));
+            if resize || RESIZE_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+                take_resize(&mut lookahead());
+                return true;
+            }
+            // As below: true unless the terminal has hung up.
+            return revents & libc::POLLIN != 0
+                || revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0;
         }
         pollfd.revents = 0;
         let n = unsafe { libc::poll(&mut pollfd, 1, poll_millis(slice)) };
@@ -751,7 +1066,7 @@ mod unix {
             // timeout, or the held input's moment being up -- never past
             // the caller's timeout, so WaitForChar(fh, 0) doesn't block.
             let wait = held.map_or(deadline - now, |h| h.min(deadline - now));
-            if !stdin_ready(wait) && held.is_none() {
+            if !stdin_ready_or_resize(wait) && held.is_none() {
                 return false;
             }
         }
@@ -914,6 +1229,125 @@ mod unix {
             assert_eq!(poll_millis(Duration::from_micros(1_000)), 1);
             assert_eq!(poll_millis(Duration::from_micros(1_001)), 2);
             assert_eq!(poll_millis(Duration::from_secs(u64::MAX / 2)), i32::MAX);
+        }
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn the_size_window_report_is_what_kickstart_sends_488() {
+        // `CSI 12;0;0;0;x;y;0;0|`, read off the console of Kickstart 3.1
+        // (40.68) and 3.2 in Copperline: qualifiers 0, the time 0;0.
+        assert_eq!(SIZE_WINDOW_REPORT[0], 0x9B);
+        assert_eq!(&SIZE_WINDOW_REPORT[1..], b"12;0;0;0;0;0;0;0|");
+    }
+
+    #[test]
+    fn a_resize_is_reported_only_for_a_raw_terminal_that_asked_488() {
+        let class12 = 1 << RAW_EVENT_SIZE_WINDOW;
+        assert!(size_window_report_due(class12, true, true));
+        // Not asked for, or only other classes.
+        assert!(!size_window_report_due(0, true, true));
+        assert!(!size_window_report_due(1 << 2 | 1 << 11, true, true));
+        // A cooked console is line input; a stdin that is no terminal has no
+        // console.
+        assert!(!size_window_report_due(class12, true, false));
+        assert!(!size_window_report_due(class12, false, true));
+    }
+
+    #[cfg(unix)]
+    mod pipes {
+        use super::*;
+        use std::time::Duration;
+
+        fn pipe() -> (i32, i32) {
+            let mut fds = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+            unsafe { libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) };
+            (fds[0], fds[1])
+        }
+
+        fn put(fd: i32) {
+            let byte = 1u8;
+            assert_eq!(
+                unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) },
+                1
+            );
+        }
+
+        #[test]
+        fn a_byte_on_the_resize_pipe_wakes_the_wait_and_draining_ends_it_488() {
+            let (key_r, key_w) = pipe();
+            let (resize_r, resize_w) = pipe();
+            let wait = Some(Duration::ZERO);
+            assert_eq!(unix::poll_key_or_resize(key_r, resize_r, wait), (0, false));
+
+            put(resize_w);
+            put(resize_w);
+            assert_eq!(unix::poll_key_or_resize(key_r, resize_r, wait), (0, true));
+            unix::drain_fd(resize_r);
+            assert_eq!(
+                unix::poll_key_or_resize(key_r, resize_r, wait),
+                (0, false),
+                "both bytes read out"
+            );
+
+            // A key is its own wake, and not a resize.
+            put(key_w);
+            let (revents, resize) = unix::poll_key_or_resize(key_r, resize_r, wait);
+            assert!(revents & libc::POLLIN != 0 && !resize);
+            for fd in [key_r, key_w, resize_r, resize_w] {
+                unsafe { libc::close(fd) };
+            }
+        }
+
+        #[test]
+        fn a_closed_descriptor_ends_a_wait_so_the_read_reports_it_488() {
+            // POLLNVAL, as stdin closed under the guest would give: not a
+            // wait to go round again.
+            assert!(unix::key_ready(libc::POLLNVAL));
+            assert!(unix::key_ready(libc::POLLHUP));
+            assert!(!unix::key_ready(0));
+        }
+
+        #[test]
+        fn a_resize_from_before_the_guest_asked_is_forgotten_488() {
+            // Run alone in this module: the flag is the process's.
+            let (resize_r, resize_w) = pipe();
+            unix::set_resize_pipe_for_test(resize_r, resize_w);
+            put(resize_w);
+            unix::mark_resize_pending_for_test();
+            assert!(unix::resize_pending());
+            unix::forget_pending_resize();
+            assert!(!unix::resize_pending(), "the flag");
+            // (poll ignores a negative descriptor, so only the pipe counts.)
+            assert_eq!(
+                unix::poll_key_or_resize(-1, resize_r, Some(Duration::ZERO)),
+                (0, false),
+                "and the byte on the pipe"
+            );
+            unix::set_resize_pipe_for_test(-1, -1);
+            unsafe {
+                libc::close(resize_r);
+                libc::close(resize_w);
+            }
+        }
+
+        #[test]
+        fn a_wait_with_nothing_to_wake_it_times_out_488() {
+            let (key_r, key_w) = pipe();
+            let (resize_r, resize_w) = pipe();
+            let started = std::time::Instant::now();
+            let result = unix::poll_key_or_resize(key_r, resize_r, Some(Duration::from_millis(30)));
+            assert_eq!(result, (0, false));
+            assert!(started.elapsed() >= Duration::from_millis(25));
+            for fd in [key_r, key_w, resize_r, resize_w] {
+                unsafe { libc::close(fd) };
+            }
         }
     }
 }

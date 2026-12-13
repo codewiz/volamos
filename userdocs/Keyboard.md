@@ -148,3 +148,27 @@ input:
   needs raw mode and `--term-escapes`. Otherwise the request is dropped,
   since the answer would be stuck in a cooked line or arrive in a form
   the program doesn't expect.
+
+## A resized terminal
+
+A full-screen program (an editor, a pager) wants to know when its window
+changes size. On the Amiga it asks the console to report window events
+with `CSI 12 {` ("set raw events", class 12) and stops with `CSI 12 }`;
+when the window is resized the console puts an event report in the
+program's input, and the program asks for the window bounds again
+(`CSI SP q`) and redraws.
+
+volamos does the same when you resize the terminal it runs in. Once the
+program has asked for class 12, with the console in raw mode and stdin a
+terminal, a resize puts `$9B 12;0;0;0;0;0;0;0 |` in the input: the shape
+Kickstart 3.1 and 3.2 send, with the qualifiers and the time 0 and an *x*
+and *y* that mean nothing on the Amiga either. It wakes a program that is
+blocked in `Read()` or `WaitForChar()`, not only one that reads next. The
+new size is the answer to the window size request above.
+
+Resizes that happen before the program looks, as when you drag the
+window edge, are reported once, not once each as on the Amiga: the
+program asks for the size anyway and gets the latest. Nothing is
+reported when the program did not ask, when the console is cooked, or
+when stdin is not a terminal, and `--term-escapes off` turns it off. The
+other raw event classes (a mouse, a key, a closed window) are not made.
