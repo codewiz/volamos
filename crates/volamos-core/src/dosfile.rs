@@ -1225,6 +1225,31 @@ impl DosState {
         self.input_buf.splice(at..at, bytes.iter().copied());
     }
 
+    /// The handle a `FileHandle` at `addr` stands for: `addr` itself if it
+    /// is one this runtime made, else the one its `fh_Arg1` names if that
+    /// is, else `addr`.
+    ///
+    /// A program may build a `FileHandle` of its own from another's fields
+    /// -- libnix's `posix_spawn()` gives its child copies of its standard
+    /// handles that way, with `fh_Port`, `fh_Type` and `fh_Arg1` copied
+    /// (`copy()` in `sources/nix20/extra/posix_spawn.c`, AmigaPorts/libnix)
+    /// -- and on AmigaOS the copy works, since a handler knows a file by its
+    /// `fh_Arg1`, not by the address of the struct. [`Self::alloc_file_handle`]
+    /// stores the handle's own address there, so a copy's `fh_Arg1` is the key
+    /// of the handle in [`Self::handles`]. A copy shares the original's
+    /// position, as it would a handler's.
+    pub(crate) fn resolve_copied_handle(&self, mem: &dyn AddressSpace, addr: u32) -> u32 {
+        if addr == 0 || self.handles.contains_key(&addr) || !mem.is_mapped(addr, FILE_HANDLE_SIZE) {
+            return addr;
+        }
+        let original = mem.read_u32(addr.wrapping_add(FH_ARG1_OFFSET));
+        if original != addr && self.handles.contains_key(&original) {
+            original
+        } else {
+            addr
+        }
+    }
+
     /// Whether the handle at `addr` is the host console: the `Input()`
     /// handle, or the `Output()` handle (which doubles as the console
     /// `*`) when stdout is a terminal too -- the handles `SetMode` and
@@ -1835,6 +1860,60 @@ fn input_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
     Ok(())
 }
 
+/// Whether the `dos.library` function `name` takes a `FileHandle` `BPTR`
+/// in `D1` that it does something to: [`resolve_file_handle_arg`] gives it
+/// the handle a copy stands for (see [`DosState::resolve_copied_handle`]).
+/// Not `Close`, which a copy's owner does by `FreeDosObject`, nor
+/// `SelectInput`/`SelectOutput`, which store the handle as given, nor
+/// `OpenFromLock` and `ChangeMode`, whose argument is a lock or depends on
+/// its type. From the NDK 3.2 `dos.library` autodocs. The list is kept by
+/// hand, as the LVO tables don't say which argument is a handle: a new
+/// handler that takes one in `D1` is added here, and the test beside it
+/// checks that each name is such a function.
+pub(crate) fn takes_file_handle_in_d1(name: &str) -> bool {
+    matches!(
+        name,
+        "Read"
+            | "Write"
+            | "Seek"
+            | "SetFileSize"
+            | "LockRecord"
+            | "UnLockRecord"
+            | "IsInteractive"
+            | "WaitForChar"
+            | "Flush"
+            | "SetVBuf"
+            | "FGetC"
+            | "FPutC"
+            | "UnGetC"
+            | "FRead"
+            | "FWrite"
+            | "FGets"
+            | "FPuts"
+            | "VFWritef"
+            | "VFPrintf"
+            | "NameFromFH"
+            | "ExamineFH"
+            | "DupLockFromFH"
+            | "ParentOfFH"
+            | "SetMode"
+    )
+}
+
+/// Replaces the `FileHandle` `BPTR` in `D1` with the handle it is a copy
+/// of, for the functions [`takes_file_handle_in_d1`] names. `D1` is a
+/// scratch register, so the caller doesn't see the change.
+pub(crate) fn resolve_file_handle_arg<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
+    let bptr = ctx.cpu.data_register(DataRegister(1));
+    let resolved = bptr_from_addr(
+        ctx.dos
+            .resolve_copied_handle(&*ctx.mem, addr_from_bptr(bptr)),
+    );
+    if resolved != bptr {
+        ctx.cpu.set_data_register(DataRegister(1), resolved);
+    }
+}
+
 /// The current process's output handle, as a `FileHandle` address --
 /// what `Output()` returns, for the calls that write to it directly
 /// (`PutStr`, `Printf`, `WriteChars`, `PrintFault`). The main task's is
@@ -1843,16 +1922,20 @@ fn input_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
 /// say) -- using the default there would send its output to the
 /// caller's stdout instead.
 pub(crate) fn current_output_addr<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<u32, i32> {
-    if ctx.tasks.is_main(ctx.current_task) {
-        return ctx.dos.output_addr(ctx.heap, ctx.mem);
-    }
-    let bptr = ctx
-        .mem
-        .read_u32(ctx.current_task + crate::exectask::PR_COS_OFFSET);
-    if bptr == 0 {
-        return Err(ERROR_INVALID_LOCK);
-    }
-    Ok(addr_from_bptr(bptr))
+    let addr = if ctx.tasks.is_main(ctx.current_task) {
+        ctx.dos.output_addr(ctx.heap, ctx.mem)?
+    } else {
+        let bptr = ctx
+            .mem
+            .read_u32(ctx.current_task + crate::exectask::PR_COS_OFFSET);
+        if bptr == 0 {
+            return Err(ERROR_INVALID_LOCK);
+        }
+        addr_from_bptr(bptr)
+    };
+    // A `pr_COS` or `SelectOutput` that is a copy of a handle (as
+    // `posix_spawn()` sets for its child) writes where the original does.
+    Ok(ctx.dos.resolve_copied_handle(&*ctx.mem, addr))
 }
 
 /// `Output()`. As [`input_handler`], for the default output handle and
@@ -3288,6 +3371,91 @@ mod tests {
         let mut dos = DosState::new(None);
         let addr = dos.output_addr(&mut heap, &mut mem).unwrap();
         assert_eq!(dos.name_from_fh(addr), Err(ERROR_ACTION_NOT_KNOWN));
+    }
+
+    #[test]
+    fn a_copied_handle_resolves_to_the_handle_its_fh_arg1_names_571() {
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(None);
+        let output = dos.output_addr(&mut heap, &mut mem).unwrap();
+        let copy = heap.alloc(&mut mem, FILE_HANDLE_SIZE).unwrap();
+        for i in 0..FILE_HANDLE_SIZE {
+            mem.write_u8(copy + i, 0);
+        }
+        mem.write_u32(copy + FH_ARG1_OFFSET, output);
+        assert_eq!(dos.resolve_copied_handle(&mem, copy), output);
+        // The handle itself, and no handle at all, are as they were.
+        assert_eq!(dos.resolve_copied_handle(&mem, output), output);
+        assert_eq!(dos.resolve_copied_handle(&mem, 0), 0);
+    }
+
+    #[test]
+    fn a_struct_whose_fh_arg1_names_no_handle_resolves_to_itself_571() {
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(None);
+        dos.output_addr(&mut heap, &mut mem).unwrap();
+        let other = heap.alloc(&mut mem, FILE_HANDLE_SIZE).unwrap();
+        for i in 0..FILE_HANDLE_SIZE {
+            mem.write_u8(other + i, 0);
+        }
+        // Arg1 of 0 (nothing), and of an address that is not a handle.
+        assert_eq!(dos.resolve_copied_handle(&mem, other), other);
+        mem.write_u32(other + FH_ARG1_OFFSET, 0x1234);
+        assert_eq!(dos.resolve_copied_handle(&mem, other), other);
+        // And its own address, as a handle the runtime has not seen has.
+        mem.write_u32(other + FH_ARG1_OFFSET, other);
+        assert_eq!(dos.resolve_copied_handle(&mem, other), other);
+    }
+
+    #[test]
+    fn a_handle_address_outside_guest_memory_is_not_read_571() {
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(None);
+        dos.output_addr(&mut heap, &mut mem).unwrap();
+        for addr in [0xFFFF_FFF0, 0x3FF0, u32::MAX] {
+            assert_eq!(dos.resolve_copied_handle(&mem, addr), addr);
+        }
+    }
+
+    #[test]
+    fn the_calls_that_resolve_a_copied_handle_are_the_ones_that_take_one_571() {
+        for name in [
+            "Read",
+            "Write",
+            "Seek",
+            "FPuts",
+            "FGetC",
+            "VFPrintf",
+            "NameFromFH",
+        ] {
+            assert!(takes_file_handle_in_d1(name), "{name}");
+        }
+        // A lock, a name, or a handle stored as given.
+        for name in [
+            "Close",
+            "Lock",
+            "SelectOutput",
+            "SelectInput",
+            "OpenFromLock",
+            "Open",
+        ] {
+            assert!(!takes_file_handle_in_d1(name), "{name}");
+        }
+        // And every one named is a function the table has, taking D1 first.
+        use crate::lvos::{ArgReg, dos::DOS_LVOS};
+        for entry in DOS_LVOS {
+            if takes_file_handle_in_d1(entry.name) {
+                assert_eq!(
+                    entry.args.first(),
+                    Some(&ArgReg::D(DataRegister(1))),
+                    "{}",
+                    entry.name
+                );
+            }
+        }
     }
 
     #[test]

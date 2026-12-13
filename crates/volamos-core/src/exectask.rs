@@ -9178,6 +9178,8 @@ mod tests {
         /// Asserts the guest heap has as much free space after the run as
         /// before it: what the children allocated, they freed.
         heap_must_come_back: bool,
+        /// Asserts what the program wrote to its output.
+        expected_output: Option<&'static [u8]>,
     }
 
     /// The value of a [`ProcCase::tags`] tag.
@@ -9370,6 +9372,9 @@ mod tests {
         let free_before = rt.heap_mut().free_bytes();
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
+        if let Some(expected) = case.expected_output {
+            assert_eq!(out, expected, "what the program wrote");
+        }
         if case.heap_must_come_back {
             assert_eq!(
                 free_before,
@@ -9564,6 +9569,57 @@ mod tests {
             tags: all,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_child_whose_pr_cos_is_a_copy_of_the_parents_output_writes_it_571() {
+        // What libnix's posix_spawn() does for its child (`copy()` and
+        // `run()` in sources/nix20/extra/posix_spawn.c): a new FileHandle
+        // with the parent's fh_Port, fh_Type and fh_Arg1, set as pr_COS,
+        // and a program then writes with PutStr. It wrote nowhere.
+        let case = ProcCase {
+            strings: vec![(0, b"posix\n")],
+            expected_output: Some(b"posix\n"),
+            ..Default::default()
+        };
+        let code = run_case(
+            case,
+            // The parent's Output(), for the child to copy.
+            &|marker| {
+                let mut w = jsr_disp16_a6(-60).to_vec();
+                w.extend_from_slice(&store_d0_at(marker + 8));
+                w
+            },
+            &|marker| {
+                let mut w = imm_to_d(1, 0).to_vec(); // DOS_FILEHANDLE
+                w.extend_from_slice(&imm_to_d(2, 0));
+                w.extend_from_slice(&jsr_disp16_a6(-228)); // AllocDosObject
+                w.push(0x2A00); // move.l d0,d5: the copy
+                w.extend_from_slice(&load_d0_from(marker + 8)); // the parent's BPTR
+                w.extend_from_slice(&[
+                    0xE588, // lsl.l #2,d0
+                    0x2040, // movea.l d0,a0
+                    0x2245, // movea.l d5,a1
+                    0x2368, 8, 8, // fh_Type
+                    0x2368, 4, 4, // fh_Port
+                    0x2368, 36, 36,     // fh_Arg1
+                    0x2805, // move.l d5,d4
+                    0xE48C, // lsr.l #2,d4: the copy's BPTR
+                ]);
+                // pr_COS of this process
+                w.extend_from_slice(&movea_exec_base_to_a6());
+                w.extend_from_slice(&[0x93C9]); // suba.l a1,a1
+                w.extend_from_slice(&jsr_disp16_a6(-294)); // FindTask(NULL)
+                w.extend_from_slice(&[0x2040, 0x2144, PR_COS_OFFSET as u16]); // movea.l d0,a0; move.l d4,pr_COS(a0)
+                w.extend_from_slice(&movea_dos_base_to_a6());
+                w.extend_from_slice(&imm_to_d(1, str_addr(marker, 0)));
+                w.extend_from_slice(&jsr_disp16_a6(-948)); // PutStr
+                w.extend_from_slice(&store_d0_at(marker));
+                w
+            },
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_eq!(code, 0, "PutStr in the child succeeded");
     }
 
     #[test]

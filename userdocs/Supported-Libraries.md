@@ -156,6 +156,18 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   code's `A0` points at)/`AllocDosObject`/`FreeDosObject`
   (`DOS_RDARGS`, `DOS_EXALLCONTROL`, `DOS_FIB`, and `DOS_FILEHANDLE` —
   a real `FileHandle`, the same allocation `Open` itself uses).
+- A `FileHandle` a program builds from another's fields -- a new one from
+  `AllocDosObject(DOS_FILEHANDLE)` with `fh_Port`, `fh_Type` and `fh_Arg1`
+  copied, as libnix's `posix_spawn()` makes for its child's standard
+  handles -- is the file it copies, as on AmigaOS, where a handler knows
+  a file by its `fh_Arg1`. `Read`, `Write`, `Seek`, `FPuts`, `FGetC`,
+  `VFPrintf` and the other calls that take a handle use the original, so a
+  copy shares its position, and `PutStr`, `VPrintf`, `WriteChars` and
+  `PrintFault` write to a copy that is the process's `Output()`
+  (`pr_COS` or `SelectOutput`). A struct whose `fh_Arg1` names no open
+  handle is still no handle. `Close` is not forwarded: a copy is freed with
+  `FreeDosObject`, as `posix_spawn()` does, and closing the original is its
+  owner's call.
 - `StartNotify`/`EndNotify`: `StartNotify` always fails cleanly with
   `ERROR_ACTION_NOT_KNOWN` (no filesystem-change notification
   machinery exists in this runtime at all) rather than crashing the

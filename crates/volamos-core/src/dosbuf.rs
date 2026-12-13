@@ -628,6 +628,212 @@ mod tests {
         assert_eq!(code, ENDSTREAMCH);
     }
 
+    // --- A FileHandle a program copies field by field (issue #571).
+
+    /// `D1` = a copy of the `FileHandle` whose `BPTR` is in `D6`, built as
+    /// libnix's `posix_spawn()` builds one (`copy()` in `sources/nix20/
+    /// extra/posix_spawn.c`, AmigaPorts/libnix): `AllocDosObject
+    /// (DOS_FILEHANDLE, NULL)`, then `fh_Port` (4), `fh_Type` (8) and
+    /// `fh_Arg1` (36) copied. Clobbers `D0`, `D2`, `D5`, `A0`, `A1`; the
+    /// copy's address is left in `D5`. `with_arg1` false leaves `fh_Arg1`
+    /// clear, which names no handle.
+    fn push_copy_of_d6_into_d1(words: &mut Vec<u16>, with_arg1: bool) {
+        push_move_imm_to_d(words, 1, 0); // DOS_FILEHANDLE
+        push_move_imm_to_d(words, 2, 0); // no tags
+        push_jsr(words, 6, -228); // AllocDosObject(a6): D0 = the new struct
+        words.extend_from_slice(&[
+            0x2A00, // move.l d0,d5
+            0x2006, // move.l d6,d0
+            0xE588, // lsl.l #2,d0
+            0x2040, // movea.l d0,a0
+            0x2245, // movea.l d5,a1
+            0x2368, 8, 8, // move.l 8(a0),8(a1)   fh_Type
+            0x2368, 4, 4, // move.l 4(a0),4(a1)   fh_Port
+        ]);
+        if with_arg1 {
+            words.extend_from_slice(&[0x2368, 36, 36]); // fh_Arg1
+        }
+        words.extend_from_slice(&[
+            0x2205, // move.l d5,d1
+            0xE489, // lsr.l #2,d1
+        ]);
+    }
+
+    /// A runtime for `words` with `extra` at `extra_addr` and, if given, a
+    /// `Vfs` over `root`; the program is run and its exit code and output
+    /// returned.
+    fn run_words(
+        words: &[u16],
+        extra_addr: u32,
+        extra: &[u8],
+        root: Option<&Path>,
+    ) -> (i32, Vec<u8>) {
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, TRAP_TABLE_END, words);
+        for (i, &b) in extra.iter().enumerate() {
+            mem.write_u8(extra_addr + i as u32, b);
+        }
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry: TRAP_TABLE_END,
+                load_end: TRAP_TABLE_END + 0x400,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        if let Some(root) = root {
+            rt.set_vfs(vfs_over(root));
+        }
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        (code, out)
+    }
+
+    #[test]
+    fn a_copy_of_the_output_handle_writes_to_the_output_571() {
+        let mut words = Vec::new();
+        push_jsr(&mut words, 6, -60); // Output(a6)
+        words.push(0x2C00); // move.l d0,d6
+        push_copy_of_d6_into_d1(&mut words, true);
+        push_move_imm_to_d(&mut words, 2, u32::from(b'X'));
+        push_jsr(&mut words, 6, -312); // FPutC(copy, 'X')
+        words.push(RTS);
+        let (code, out) = run_words(&words, 0, &[], None);
+        assert_eq!(code, i32::from(b'X'), "FPutC to the copy succeeded");
+        assert_eq!(out, b"X");
+    }
+
+    #[test]
+    fn write_to_a_copy_of_the_output_handle_counts_its_bytes_571() {
+        let mut words = Vec::new();
+        push_jsr(&mut words, 6, -60); // Output(a6)
+        words.push(0x2C00); // move.l d0,d6
+        push_copy_of_d6_into_d1(&mut words, true);
+        let buf_idx = push_move_imm_to_d(&mut words, 2, 0); // D2 = buffer
+        push_move_imm_to_d(&mut words, 3, 5);
+        push_jsr(&mut words, 6, -48); // Write(copy, buffer, 5)
+        words.push(RTS);
+        let buf_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, buf_idx, buf_addr);
+        let (code, out) = run_words(&words, buf_addr, b"hello", None);
+        assert_eq!(code, 5);
+        assert_eq!(out, b"hello");
+    }
+
+    #[test]
+    fn putstr_writes_to_a_selected_copy_of_the_output_handle_571() {
+        // SelectOutput(copy), then PutStr, which writes to the current
+        // Output(): libnix's child does this with pr_COS.
+        let mut words = Vec::new();
+        push_jsr(&mut words, 6, -60); // Output(a6)
+        words.push(0x2C00); // move.l d0,d6
+        push_copy_of_d6_into_d1(&mut words, true);
+        push_jsr(&mut words, 6, -300); // SelectOutput(copy)
+        let str_idx = push_move_imm_to_d(&mut words, 1, 0); // D1 = string
+        push_jsr(&mut words, 6, -948); // PutStr
+        words.push(RTS);
+        let str_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, str_idx, str_addr);
+        let (code, out) = run_words(&words, str_addr, b"through the copy\n\0", None);
+        assert_eq!(code, 0, "PutStr succeeded");
+        assert_eq!(out, b"through the copy\n");
+    }
+
+    #[test]
+    fn a_copy_of_a_file_handle_shares_its_position_571() {
+        let tmp = TempDir::new("copy-read");
+        fs::write(tmp.path().join("f.txt"), b"hello").unwrap();
+        let name = b"SYS:f.txt\0";
+
+        let mut words = Vec::new();
+        let name_idx = push_move_imm_to_d(&mut words, 1, 0);
+        push_move_imm_to_d(&mut words, 2, MODE_OLDFILE as u32);
+        push_jsr(&mut words, 6, -30); // Open(a6)
+        words.push(0x2C00); // move.l d0,d6
+        words.push(0x2206); // move.l d6,d1
+        push_jsr(&mut words, 6, -306); // FGetC(original) = 'h'
+        push_copy_of_d6_into_d1(&mut words, true);
+        push_jsr(&mut words, 6, -306); // FGetC(copy): the next byte
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+        let (code, _) = run_words(&words, name_addr, name, Some(tmp.path()));
+        assert_eq!(code, i32::from(b'e'), "the copy reads on from the original");
+    }
+
+    #[test]
+    fn writes_through_a_copy_and_its_original_interleave_in_order_571() {
+        let tmp = TempDir::new("copy-write");
+        let name = b"SYS:out.txt\0";
+
+        let mut words = Vec::new();
+        let name_idx = push_move_imm_to_d(&mut words, 1, 0);
+        push_move_imm_to_d(&mut words, 2, MODE_NEWFILE as u32);
+        push_jsr(&mut words, 6, -30); // Open(a6)
+        words.push(0x2C00); // move.l d0,d6
+        for (through_copy, ch) in [(false, b'a'), (true, b'b'), (false, b'c')] {
+            if through_copy {
+                push_copy_of_d6_into_d1(&mut words, true);
+            } else {
+                words.push(0x2206); // move.l d6,d1
+            }
+            push_move_imm_to_d(&mut words, 2, u32::from(ch));
+            push_jsr(&mut words, 6, -312); // FPutC
+        }
+        words.push(0x2206); // move.l d6,d1
+        push_jsr(&mut words, 6, -36); // Close(original)
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+        run_words(&words, name_addr, name, Some(tmp.path()));
+        assert_eq!(fs::read(tmp.path().join("out.txt")).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn readitem_reads_a_selected_copy_of_a_file_handle_571() {
+        // SelectInput(copy), then ReadItem(buffer, 16, NULL), which reads
+        // the current Input(): "hi" is an unquoted item (ITEM_UNQUOTED = 1).
+        let tmp = TempDir::new("copy-readitem");
+        fs::write(tmp.path().join("f.txt"), b"hi there\n").unwrap();
+        let name = b"SYS:f.txt\0";
+
+        let mut words = Vec::new();
+        let name_idx = push_move_imm_to_d(&mut words, 1, 0);
+        push_move_imm_to_d(&mut words, 2, MODE_OLDFILE as u32);
+        push_jsr(&mut words, 6, -30); // Open(a6)
+        words.push(0x2C00); // move.l d0,d6
+        push_copy_of_d6_into_d1(&mut words, true);
+        push_jsr(&mut words, 6, -294); // SelectInput(copy)
+        let buf_idx = push_move_imm_to_d(&mut words, 1, 0); // D1 = buffer
+        push_move_imm_to_d(&mut words, 2, 16);
+        push_move_imm_to_d(&mut words, 3, 0); // no CSource: Input()
+        push_jsr(&mut words, 6, -810); // ReadItem
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        let buf_addr = name_addr + name.len() as u32;
+        patch_imm32(&mut words, name_idx, name_addr);
+        patch_imm32(&mut words, buf_idx, buf_addr);
+        let (code, _) = run_words(&words, name_addr, name, Some(tmp.path()));
+        assert_eq!(code, 1, "an unquoted item, not ITEM_ERROR");
+    }
+
+    #[test]
+    fn a_file_handle_that_names_no_handle_is_still_an_error_571() {
+        // The same copy, without fh_Arg1: nothing says which file it is.
+        let mut words = Vec::new();
+        push_jsr(&mut words, 6, -60); // Output(a6)
+        words.push(0x2C00); // move.l d0,d6
+        push_copy_of_d6_into_d1(&mut words, false);
+        push_move_imm_to_d(&mut words, 2, u32::from(b'X'));
+        push_jsr(&mut words, 6, -312); // FPutC
+        words.push(RTS);
+        let (code, out) = run_words(&words, 0, &[], None);
+        assert_eq!(code, ENDSTREAMCH);
+        assert!(out.is_empty());
+    }
+
     #[test]
     fn end_to_end_fputc_writes_to_output_default() {
         let tmp = TempDir::new("fputc");

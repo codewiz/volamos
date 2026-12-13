@@ -704,7 +704,8 @@ fn read_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
         item
     } else {
         let input = match ctx.dos.input_addr(ctx.heap, ctx.mem) {
-            Ok(addr) => addr,
+            // A `SelectInput` of a copy of a handle reads the handle it copies.
+            Ok(addr) => ctx.dos.resolve_copied_handle(&*ctx.mem, addr),
             Err(code) => {
                 ctx.dos.set_io_err(code);
                 ctx.cpu

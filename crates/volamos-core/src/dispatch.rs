@@ -1216,6 +1216,19 @@ where
     }
 }
 
+/// Wraps the handler of a `dos.library` function that takes a `FileHandle`
+/// in `D1`, so that a handle a program copied field by field is the handle
+/// it copies by the time the handler runs: see
+/// [`crate::dosfile::DosState::resolve_copied_handle`], issue #571.
+struct ResolveCopiedHandle<H>(H);
+
+impl<C: Cpu, H: LibraryHandler<C>> LibraryHandler<C> for ResolveCopiedHandle<H> {
+    fn call(&mut self, ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+        crate::dosfile::resolve_file_handle_arg(ctx);
+        self.0.call(ctx)
+    }
+}
+
 /// One registered library-call slot: enough metadata to log it (for
 /// `--verbose`) plus the handler itself.
 struct Slot<C: Cpu> {
@@ -1520,13 +1533,19 @@ impl<C: Cpu> LibraryTable<C> {
         mem.write_u16(addr, opcode);
 
         self.bases.insert(library.to_string(), base);
+        let handler: Box<dyn LibraryHandler<C>> =
+            if library == "dos.library" && crate::dosfile::takes_file_handle_in_d1(handler_name) {
+                Box::new(ResolveCopiedHandle(handler))
+            } else {
+                Box::new(handler)
+            };
         self.slots.insert(
             slot,
             Slot {
                 library: library.to_string(),
                 lvo,
                 handler_name: handler_name.to_string(),
-                handler: Box::new(handler),
+                handler,
             },
         );
         slot
