@@ -1540,6 +1540,26 @@ impl DosState {
         Ok(addr)
     }
 
+    /// The handle for the process's console output, whatever `SelectOutput`
+    /// has made `Output()` since (created like `Output()`'s default when it
+    /// is not there yet): what a command started in the background writes to
+    /// when nothing redirects it.
+    pub(crate) fn console_output_addr(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+    ) -> Result<u32, i32> {
+        if let Some(addr) = self.output_handle {
+            return Ok(addr);
+        }
+        let selected = self.current_output.take();
+        let result = self.output_addr(heap, mem);
+        if selected.is_some() {
+            self.current_output = selected;
+        }
+        result
+    }
+
     /// `Output()`: as [`Self::input_addr`], for the current output
     /// handle.
     pub fn output_addr(

@@ -108,6 +108,20 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `smake`), up to 8 levels deep; past that `System()` fails with `-1`, so a
   program that runs itself ends rather than overflowing the host's stack. The
   command path ([`--path`](CLI-Reference.md#-path-dir)) is passed down each level.
+- `Run`, in a `System()`, `SystemTagList()` or `Execute()` command line:
+  `Run >NIL: <NIL: OPELIM:Master` starts the command as a process of its own
+  inside the run (as `SYS_Asynch` does) and returns 0 at once, with no
+  `C:Run` needed: a real Kickstart 3.1 and 3.2 have `Run` in ROM, and it
+  comes before any `Run` on disk here too. The line's redirections are taken
+  off (`>file`, `>>file`, `<file` and `NIL:`, in any order, in any case of
+  `Run`, split as the Shell splits a line), the command gets the rest as its
+  arguments, its input is `NIL:` unless `<file` says otherwise and its output
+  is the `SYS_Output` (or `Execute`'s output) it was given, the console
+  without one, unless `>` says otherwise.
+  Not there: the `[CLI n]` a real `Run` prints (nothing here numbers
+  CLIs), and a command that can't be found is a note on stderr, not the new
+  process's message; `System()` is 0 either way, as on Kickstart. Other
+  command lines still get no redirection of their own.
 - Locks and directory traversal: `Lock`/`UnLock`/`DupLock`/
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/
   `ExAllEnd`/`CurrentDir`/`ParentDir`/`ParentOfFH`/`SameLock`/
