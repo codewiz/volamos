@@ -427,6 +427,19 @@ mirroring real AmigaOS's own stack-size clamp behavior rather than
 erroring. See [Getting Started](Getting-Started.md#4-see-a-runtime-safety-check-in-action)
 for what happens when a guest program actually overflows its stack.
 
+**A stack of the program's own is not an overflow.** Many programs
+`AllocMem` a block and `exg d0,sp` to it, and a real Kickstart 3.1 or 3.2
+objects to nothing of the kind (a call, `Forbid()` and a `Delay()` that
+switches the task out, all on such a stack, in Copperline). So a stack
+pointer found outside the task's stack but inside a live allocation of at
+least 512 bytes is taken to be that, the block is its bounds until it is back
+on the task's stack, and running off the end of the *block* is reported as an
+overflow of the stack the program switched to (`--stack` doesn't help with
+that one). The check only sees the stack pointer when a library is called,
+so a runaway recursion that overshoots into another live block between two
+calls is let through; the block directly below the task's stack, which a
+descent reaches first, is not taken.
+
 If `--stack` is close to or exceeds `--ram` (below), leaving no room
 for the loaded program and the runtime's own guest heap, volamos fails
 with a clear error rather than running at all:

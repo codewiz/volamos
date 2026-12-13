@@ -1306,7 +1306,7 @@ pub enum DispatchError {
     UnknownLibraryFunction { library: String, name: String },
     /// The current task's stack pointer (`A7`) is outside its
     /// `tc_SPLower`/`tc_SPUpper` bounds (read fresh from guest memory --
-    /// see [`crate::exectask::check_stack_bounds`], which is
+    /// see `Runtime::check_stack`, which is
     /// `StackSwap`-aware). This is the "stack-overflow bug class vamos
     /// is known to hit" (`docs/plan.md`'s Phase 3 scope): a guest
     /// program that recurses or allocates a large stack frame runs off
@@ -1327,7 +1327,16 @@ pub enum DispatchError {
     /// them, recognizable when they read back inverted (`lower >
     /// upper`), a state no code path in this runtime ever writes. The
     /// overflow itself is still real; only the bounds are garbage.
-    StackOverflow { a7: u32, lower: u32, upper: u32 },
+    ///
+    /// `private` says the bounds are those of a stack the program gave
+    /// itself in a block of its own (see [`Runtime::check_stack`]) and has
+    /// run off the end of, not the task's: `--stack` would not help.
+    StackOverflow {
+        a7: u32,
+        lower: u32,
+        upper: u32,
+        private: bool,
+    },
     /// The guest reached [`CONTINUATION_STUB_ADDR`] with nothing on
     /// [`ContinuationStack`]'s pending list to run -- see
     /// [`continuation_stub_handler`]. Always a bug (either this
@@ -1347,6 +1356,10 @@ pub enum DispatchError {
     /// a fixed-stub condition rather than a library call.
     TaskDeadlock,
 }
+
+/// The smallest block [`Runtime::check_stack`] will take a program's stack
+/// to be in.
+const PRIVATE_STACK_MIN: u32 = 512;
 
 impl fmt::Display for DispatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1390,7 +1403,21 @@ impl fmt::Display for DispatchError {
             DispatchError::UnknownLibraryFunction { library, name } => {
                 write!(f, "{library}: no LVO metadata for function {name:?}")
             }
-            DispatchError::StackOverflow { a7, lower, upper } => {
+            DispatchError::StackOverflow {
+                a7,
+                lower,
+                upper,
+                private: true,
+            } => write!(
+                f,
+                "stack overflow: A7 {a7:#010x} is outside the stack the program switched to, \
+                 the block [{lower:#010x}, {upper:#010x}] it allocated for it -- the stack \
+                 has run past the end of its own block (--stack sizes the task's own stack, \
+                 not this one)"
+            ),
+            DispatchError::StackOverflow {
+                a7, lower, upper, ..
+            } => {
                 if lower > upper {
                     // Inverted bounds can't have come from this runtime
                     // (Runtime::new's layout arithmetic always yields
@@ -1402,7 +1429,7 @@ impl fmt::Display for DispatchError {
                     // recursion ran A7 down through the entire guest
                     // heap without a single intervening library call
                     // (the only point this check runs -- see
-                    // check_stack_bounds's granularity caveat), trampled
+                    // `Runtime::check_stack`'s granularity caveat), trampled
                     // the task struct, and the next trap then read stack
                     // debris back as "bounds". Suggesting --stack for
                     // that case sends the user chasing a knob that can't
@@ -2999,6 +3026,10 @@ pub struct Runtime<C: Cpu> {
     /// default: it costs a `BTreeMap` lookup per dispatched library call,
     /// which every run that doesn't want the report shouldn't pay for.
     stack_report_enabled: bool,
+    /// Stacks programs have switched themselves to, by task: the block
+    /// (`lo`, `hi`) that `A7` was found in outside the task's own stack. See
+    /// [`Self::check_stack`].
+    private_stacks: HashMap<u32, (u32, u32)>,
     /// The address of the [`DebugStop::Breakpoint`] the last
     /// [`Self::run_debug`] returned, if any: resuming from it executes
     /// the instruction under the breakpoint.
@@ -3025,7 +3056,7 @@ pub struct Runtime<C: Cpu> {
     /// can run on more than one distinct stack over its lifetime
     /// (`StackSwap`); keying by task would conflate usage across
     /// unrelated stacks into one misleading number. Updated at the exact
-    /// point [`exectask::check_stack_bounds`] already reads `A7` and the
+    /// point `Runtime::check_stack` already reads `A7` and the
     /// current task's `tc_SPLower`/`tc_SPUpper` fresh from guest memory,
     /// so this sees the same real-time picture that check does (including
     /// after a `StackSwap`). Empty unless [`Self::enable_stack_report`]
@@ -3069,7 +3100,7 @@ pub struct StackUsageEntry {
     /// this is constant for the life of this entry in practice.
     pub sp_upper: u32,
     /// The lowest `A7` ever observed on this stack region, at the
-    /// trap-dispatch-boundary granularity [`exectask::check_stack_bounds`]'s
+    /// trap-dispatch-boundary granularity `Runtime::check_stack`'s
     /// own doc already describes (a guest that recurses deep without
     /// ever making a library call won't have its true minimum seen until
     /// its next trap, if any) -- so this is a lower bound on how far the
@@ -3957,6 +3988,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             host_break_poll: None,
             host_break_folding: false,
             stack_report_enabled: false,
+            private_stacks: HashMap::new(),
             stopped_at_breakpoint: None,
             parked_retry: None,
             stub_violation: None,
@@ -4119,10 +4151,74 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.run_limits = limits;
     }
 
+    /// The check of `a7` against the current task's stack that
+    /// [`Self::run`] makes at every dispatched call.
+    ///
+    /// Inside the task's own `tc_SPLower`/`tc_SPUpper` is the ordinary case.
+    /// Outside, it is a stack overflow, **unless the program has moved to a
+    /// stack of its own**, as many do with `exg d0,sp` after an `AllocMem`
+    /// (Dreamsweeper, and others): a real exec objects to nothing of the kind
+    /// (measured on Kickstart 3.1 and 3.2 in Copperline: a call, a `Forbid()`
+    /// and a `Delay()` that switches the task out, all on a private stack, and
+    /// no alert). So an `A7` outside the bounds but inside a live allocation
+    /// of the program's, big enough to be a stack, is taken as that, and the
+    /// block is the bounds until `A7` is back inside the task's own. Running
+    /// off the end of the block is a stack overflow as before.
+    ///
+    /// This lets through a runaway recursion that overshoots into another
+    /// live block between two library calls, as well as the switch, since
+    /// only `A7` is seen; so a block that is the neighbour of the stack just
+    /// left (the one right below it, which a descent reaches first) is not
+    /// taken, and `--sanitize` still watches stack accesses.
+    fn check_stack(&mut self, a7: u32) -> Result<(), DispatchError> {
+        let task = self.task;
+        let lower = self.mem.read_u32(task + exectask::TC_SPLOWER);
+        let upper = self.mem.read_u32(task + exectask::TC_SPUPPER);
+        if a7 >= lower && a7 <= upper {
+            if !self.private_stacks.is_empty() {
+                self.private_stacks.remove(&task);
+            }
+            return Ok(());
+        }
+        let mut current = self.private_stacks.get(&task).copied();
+        if let Some((lo, hi)) = current {
+            // The block has to still be there: a program that has freed it
+            // while on it, or a task that is gone, leaves no stack behind.
+            if self.heap.size_of_live_alloc(lo) != Some(hi - lo) {
+                self.private_stacks.remove(&task);
+                current = None;
+            } else if a7 >= lo && a7 <= hi {
+                return Ok(());
+            }
+        }
+        // A block the program could have moved its stack to: live, big
+        // enough, and not touching the stack that was just left.
+        let (left_lo, left_hi) = current.unwrap_or((lower, upper));
+        if lower <= upper
+            && let Some((start, size)) = self.heap.live_alloc_containing(a7)
+        {
+            let end = start.wrapping_add(size);
+            // Not the stack just left, nor anything touching it: the block
+            // that holds it, or the neighbour a descent reaches first.
+            let touches_left = start <= left_hi && end >= left_lo;
+            if size >= PRIVATE_STACK_MIN && !touches_left {
+                self.private_stacks.insert(task, (start, end));
+                return Ok(());
+            }
+        }
+        let (lower, upper) = current.unwrap_or((lower, upper));
+        Err(DispatchError::StackOverflow {
+            a7,
+            lower,
+            upper,
+            private: current.is_some(),
+        })
+    }
+
     /// Updates [`Self::stack_usage`] for the stack region `task` is
     /// currently on, given its freshly-observed `a7`, `sp_lower`, and
     /// `sp_upper` (the caller already read these for
-    /// [`exectask::check_stack_bounds`], so this takes them rather than
+    /// `Runtime::check_stack`, so this takes them rather than
     /// re-reading guest memory itself).
     fn record_stack_usage(&mut self, task: u32, a7: u32, sp_lower: u32, sp_upper: u32) {
         let entry = self.stack_usage.entry(sp_lower).or_insert(StackUsageEntry {
@@ -4142,7 +4238,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// [`Self::emulated_cycles`] already uses). `Some(&[])` (as opposed
     /// to `None`) is possible for a program that made no library calls
     /// at all -- `--stack-report`'s own granularity limit, same as
-    /// [`exectask::check_stack_bounds`]'s.
+    /// `Runtime::check_stack`'s.
     pub fn stack_usage_report(&self) -> Option<Vec<StackUsageEntry>> {
         if !self.stack_report_enabled {
             return None;
@@ -6205,17 +6301,23 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // overflows its stack and only touches memory
                     // (never calling a library function) won't be
                     // caught until its next library call, if any; see
-                    // crate::exectask::check_stack_bounds's doc.
+                    // `Runtime::check_stack`'s doc.
                     let a7 = self.cpu.address_register(AddressRegister(7));
-                    exectask::check_stack_bounds(&self.mem, self.task, a7)?;
+                    self.check_stack(a7)?;
 
                     // --stack-report (opt-in, see Self::enable_stack_report):
                     // same checkpoint as the overflow check just above, so
                     // this sees the same real-time tc_SPLower/tc_SPUpper
                     // (StackSwap-aware) picture that check already read.
                     if self.stack_report_enabled {
-                        let sp_lower = self.mem.read_u32(self.task + exectask::TC_SPLOWER);
-                        let sp_upper = self.mem.read_u32(self.task + exectask::TC_SPUPPER);
+                        // On a stack of the program's own, that stack's block.
+                        let (sp_lower, sp_upper) = match self.private_stacks.get(&self.task) {
+                            Some(&block) => block,
+                            None => (
+                                self.mem.read_u32(self.task + exectask::TC_SPLOWER),
+                                self.mem.read_u32(self.task + exectask::TC_SPUPPER),
+                            ),
+                        };
                         self.record_stack_usage(self.task, a7, sp_lower, sp_upper);
                     }
 
@@ -8330,7 +8432,9 @@ mod tests {
         let mut out = Vec::new();
         let err = rt.run(&mut out, None).unwrap_err();
         match err {
-            RuntimeError::Dispatch(DispatchError::StackOverflow { a7, lower, upper }) => {
+            RuntimeError::Dispatch(DispatchError::StackOverflow {
+                a7, lower, upper, ..
+            }) => {
                 assert_eq!(a7, 0u32.wrapping_sub(4));
                 assert!(lower > 0 && upper > lower);
             }
@@ -8344,13 +8448,180 @@ mod tests {
         );
     }
 
+    // --- a stack of the program's own (issue #592) ---
+
+    /// A runtime whose program saves `A7`, moves it to each of `a7s` in turn
+    /// calling `PutStr` (so the dispatch loop checks it) after each, then puts
+    /// `A7` back, calls once more and returns. The code is written over the default program's.
+    fn runtime_that_moves_a7_through(a7s: &[u32]) -> Runtime<M68kCpu> {
+        let mut rt = runtime_with_program(&[0x4E75]);
+        let entry = TRAP_TABLE_END;
+        let string = entry + 0x80; // an empty string, in zeroed memory
+        let mut words = vec![
+            0x2A4F, // movea.l a7,a5
+            0x223C,
+            (string >> 16) as u16,
+            string as u16, // move.l #string,d1
+        ];
+        for &a7 in a7s {
+            words.extend_from_slice(&[0x2E7C, (a7 >> 16) as u16, a7 as u16]); // movea.l #a7,a7
+            words.extend_from_slice(&[0x4EAE, 0xFC4C]); // jsr -948(a6)  (PutStr)
+        }
+        // movea.l a5,a7 ; jsr PutStr (back on the task's stack) ; rts
+        words.extend_from_slice(&[0x2E4D, 0x4EAE, 0xFC4C, 0x4E75]);
+        load_words(&mut rt.mem, entry, &words);
+        rt
+    }
+
+    fn overflow_of(err: RuntimeError) -> (u32, u32, u32, bool) {
+        match err {
+            RuntimeError::Dispatch(DispatchError::StackOverflow {
+                a7,
+                lower,
+                upper,
+                private,
+            }) => (a7, lower, upper, private),
+            other => panic!("expected StackOverflow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_program_on_a_stack_of_its_own_is_not_a_stack_overflow() {
+        // `exg d0,sp` after an AllocMem, as Dreamsweeper does: Kickstart 3.1
+        // and 3.2 object to nothing of it (a call, a Forbid() and a Delay()
+        // that switches the task out, all on such a stack, in Copperline).
+        let mut rt = runtime_that_moves_a7_through(&[]);
+        let block = rt.heap.alloc(&mut rt.mem, 4096).expect("a block");
+        let top = block + 4096;
+        let mut rt2 = runtime_that_moves_a7_through(&[top - 16, top - 64]);
+        let block2 = rt2.heap.alloc(&mut rt2.mem, 4096).expect("a block");
+        assert_eq!(block2, block, "the same heap, the same first block");
+        let mut out = Vec::new();
+        rt2.run(&mut out, None)
+            .expect("a stack of its own is no overflow");
+        assert!(
+            rt2.private_stacks.is_empty(),
+            "back on the task's own stack at the end"
+        );
+    }
+
+    #[test]
+    fn running_off_the_end_of_a_stack_of_its_own_is_a_stack_overflow() {
+        let probe = runtime_that_moves_a7_through(&[]);
+        let mut heap = probe.heap;
+        let mut mem = probe.mem;
+        let block = heap.alloc(&mut mem, 4096).expect("a block");
+        let off_the_end = block + 4096 + 0x2000;
+        assert!(
+            heap.live_alloc_containing(off_the_end).is_none(),
+            "nothing live there"
+        );
+        let mut rt = runtime_that_moves_a7_through(&[block + 4000, off_the_end]);
+        assert_eq!(rt.heap.alloc(&mut rt.mem, 4096).expect("a block"), block);
+        let mut out = Vec::new();
+        let (a7, lower, upper, private) =
+            overflow_of(rt.run(&mut out, None).expect_err("past the block"));
+        assert_eq!((lower, upper, private), (block, block + 4096, true));
+        assert!(a7 > upper);
+        let message = DispatchError::StackOverflow {
+            a7,
+            lower,
+            upper,
+            private,
+        }
+        .to_string();
+        assert!(message.contains("switched to"), "{message}");
+        assert!(!message.contains("try running"), "{message}");
+    }
+
+    #[test]
+    fn stack_report_follows_the_stack_the_program_is_on() {
+        let probe = runtime_that_moves_a7_through(&[]);
+        let (mut heap, mut mem) = (probe.heap, probe.mem);
+        let block = heap.alloc(&mut mem, 4096).expect("a block");
+        let mut rt = runtime_that_moves_a7_through(&[block + 4000]);
+        assert_eq!(rt.heap.alloc(&mut rt.mem, 4096).expect("a block"), block);
+        rt.enable_stack_report();
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run");
+        let report = rt.stack_usage_report().expect("enabled");
+        let private = report
+            .iter()
+            .find(|e| e.sp_lower == block)
+            .expect("an entry for the block the program switched to");
+        assert_eq!(private.sp_upper, block + 4096);
+        assert!(
+            private.min_a7_seen < block + 4000 && private.min_a7_seen >= block,
+            "the deepest A7 seen in the block, {:#x}",
+            private.min_a7_seen
+        );
+        assert!(report.len() >= 2, "and the task's own stack's");
+    }
+
+    #[test]
+    fn a_stack_in_a_block_that_has_been_freed_is_an_overflow() {
+        // On a stack of its own, the program frees the block (FreeMem, exec
+        // -210 with A1 = block, D0 = size) and carries on in it.
+        let probe = runtime_that_moves_a7_through(&[]);
+        let (mut heap, mut mem) = (probe.heap, probe.mem);
+        let block = heap.alloc(&mut mem, 4096).expect("a block");
+        let mut rt = runtime_that_moves_a7_through(&[block + 4000]);
+        assert_eq!(rt.heap.alloc(&mut rt.mem, 4096).expect("a block"), block);
+        rt.heap
+            .free(block)
+            .expect("free it behind the program's back");
+        let mut out = Vec::new();
+        let err = rt.run(&mut out, None).expect_err("not a live block");
+        let (_, _, _, private) = overflow_of(err);
+        assert!(!private);
+    }
+
+    #[test]
+    fn a_small_allocation_is_not_taken_for_a_stack() {
+        let probe = runtime_that_moves_a7_through(&[]);
+        let (mut heap, mut mem) = (probe.heap, probe.mem);
+        let small = heap.alloc(&mut mem, 64).expect("a block");
+        let mut rt = runtime_that_moves_a7_through(&[small + 32]);
+        assert_eq!(rt.heap.alloc(&mut rt.mem, 64).expect("a block"), small);
+        let mut out = Vec::new();
+        let (_, _, _, private) = overflow_of(rt.run(&mut out, None).expect_err("too small"));
+        assert!(!private);
+    }
+
+    #[test]
+    fn the_block_below_the_stack_just_left_is_an_overflow_not_a_switch() {
+        // A descent off the bottom of the task's stack reaches the block
+        // right below it first: that one is never taken for a stack of the
+        // program's own.
+        let mut rt = runtime_that_moves_a7_through(&[]);
+        let task = rt.current_task();
+        let lower = rt.mem.read_u32(task + crate::exectask::TC_SPLOWER);
+        let below = lower - 0x1000;
+        if rt
+            .heap
+            .alloc_abs(&mut rt.mem, below, 0x1000, 0x1000)
+            .is_none()
+        {
+            // The heap does not cover that address in this layout: the
+            // neighbour question does not arise.
+            return;
+        }
+        let mut rt2 = runtime_that_moves_a7_through(&[below + 0x800]);
+        rt2.heap
+            .alloc_abs(&mut rt2.mem, below, 0x1000, 0x1000)
+            .expect("the same block");
+        let mut out = Vec::new();
+        let (_, _, _, private) = overflow_of(rt2.run(&mut out, None).expect_err("the neighbour"));
+        assert!(!private);
+    }
+
     #[test]
     fn stack_overflow_with_inverted_bounds_reports_task_corruption_not_stack_size() {
         // A guest that overflows and keeps running without any library
         // call (seen in the wild: a panic handler that re-panicked
         // forever while formatting its own message) pushes A7 down
         // through the guest heap and overwrites the task struct itself
-        // before the next trap lets check_stack_bounds fire. The bounds
+        // before the next trap lets check_stack fire. The bounds
         // it then reads are stack debris, recognizable when inverted
         // (lower > upper -- a state no runtime code path ever writes).
         // Suggesting --stack for that case is actively misleading (the
@@ -8360,6 +8631,7 @@ mod tests {
             a7: 0x0001_6D20,
             lower: 0x2190_0001,
             upper: 0x2190_0000,
+            private: false,
         };
         let msg = err.to_string();
         assert!(

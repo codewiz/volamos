@@ -154,7 +154,7 @@
 //!
 //! # Stack-overflow detection
 //!
-//! [`check_stack_bounds`] is `Runtime::run`'s guard against the "stack-
+//! `Runtime::check_stack` is `Runtime::run`'s guard against the "stack-
 //! overflow bug class vamos is known to hit" (`docs/plan.md`'s Phase 3
 //! scope): it compares `A7` against the current task's `tc_SPLower`/
 //! `tc_SPUpper`, read fresh from guest memory (so it sees whatever
@@ -959,7 +959,7 @@ pub fn fold_pending_host_break<M: AddressSpace>(mem: &mut M, tasks: &mut TaskSch
 /// (`[sp_lower, sp_upper)`, per [`crate::dispatch::Runtime::new`]'s
 /// `StartConfig::stack_size`-derived layout), written into `tc_SPLower`/
 /// `tc_SPUpper` (Phase 3 stage 6) so [`stack_swap_handler`] and
-/// [`check_stack_bounds`] have real bounds to work with from the start.
+/// `Runtime::check_stack` have real bounds to work with from the start.
 ///
 /// `input_addr`/`output_addr` are the guest addresses of the handles
 /// `Input()`/`Output()` return, stored in `pr_CIS`/`pr_COS` as BPTRs.
@@ -2943,26 +2943,6 @@ fn disable_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
 /// count can't go below "enabled".
 fn enable_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     ctx.tasks.softints.enable();
-    Ok(())
-}
-
-/// Checks `a7` against the current task's `tc_SPLower`/`tc_SPUpper`
-/// bounds, read fresh from guest memory (so this sees whatever
-/// [`stack_swap_handler`] last set them to). Called once per dispatched
-/// trap by [`crate::dispatch::Runtime::run`], at the same point as
-/// [`fold_pending_host_break`] -- see the module docs' "Stack-overflow
-/// detection" section for the full rationale and its granularity/
-/// `StackSwap`-safety caveats.
-pub fn check_stack_bounds<M: AddressSpace>(
-    mem: &M,
-    task: u32,
-    a7: u32,
-) -> Result<(), DispatchError> {
-    let lower = mem.read_u32(task + TC_SPLOWER);
-    let upper = mem.read_u32(task + TC_SPUPPER);
-    if a7 < lower || a7 > upper {
-        return Err(DispatchError::StackOverflow { a7, lower, upper });
-    }
     Ok(())
 }
 

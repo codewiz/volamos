@@ -1348,6 +1348,27 @@ impl GuestHeap {
         })
     }
 
+    /// The live allocation whose user bytes hold `addr`, as `(start, size)`
+    /// -- `addr` may be one past the end, where a stack that grows down from
+    /// the top of its block begins. A scan of every live allocation, so for
+    /// the rare question, not a per-access one.
+    pub fn live_alloc_containing(&self, addr: u32) -> Option<(u32, u32)> {
+        let found = |inclusive_end: bool| {
+            self.live
+                .iter()
+                .find(|&(&start, live)| {
+                    let end = u64::from(start) + u64::from(live.user_size);
+                    addr >= start
+                        && (u64::from(addr) < end || (inclusive_end && u64::from(addr) == end))
+                })
+                .map(|(&start, live)| (start, live.user_size))
+        };
+        // A byte inside one block before the address one past the end of
+        // another, which could be the start of a third, whatever order the
+        // map is walked in.
+        found(false).or_else(|| found(true))
+    }
+
     /// Total free bytes remaining across all free blocks (not
     /// necessarily allocatable as one contiguous chunk). Mostly useful
     /// for tests/diagnostics.
@@ -2008,6 +2029,24 @@ mod layout_heap_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_alloc_containing_finds_the_block_an_address_is_in() {
+        let mut mem = FlatMemory::new(0x1_0000);
+        let mut heap = GuestHeap::new(0x1000, 0x1_0000);
+        let a = heap.alloc(&mut mem, 256).unwrap();
+        let b = heap.alloc(&mut mem, 256).unwrap();
+        assert_eq!(heap.live_alloc_containing(a + 10), Some((a, 256)));
+        assert_eq!(heap.live_alloc_containing(b + 255), Some((b, 256)));
+        assert_eq!(heap.live_alloc_containing(0x8000), None);
+        // One past the end of the last block counts, as the top of a stack
+        // in it; and where one block ends another starts, the later is it
+        // (the same whatever order the allocations are walked in).
+        assert_eq!(heap.live_alloc_containing(b + 256), Some((b, 256)));
+        if b == a + 256 {
+            assert_eq!(heap.live_alloc_containing(b), Some((b, 256)));
+        }
+    }
+
     use super::*;
 
     use crate::memory::FlatMemory;
