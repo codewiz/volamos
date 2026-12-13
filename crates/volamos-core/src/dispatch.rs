@@ -1843,6 +1843,10 @@ pub struct LibraryRegistry {
     /// library: the bases a [`LibraryKind::Loaded`] library's Open
     /// returned other than its own, as libnix4.library's does.
     opener_bases: HashMap<u32, String>,
+    /// The `--cpu-library` open name ([`Runtime::prepare_cpu_library`]):
+    /// if it fails to load, `OpenLibrary` returns `NULL` rather than a
+    /// stand-in, so the run stops instead of going on without handlers.
+    cpu_library: Option<String>,
 }
 
 impl LibraryRegistry {
@@ -1855,6 +1859,11 @@ impl LibraryRegistry {
     pub fn register_real(&mut self, name: &str, base: u32) {
         self.known
             .insert(name.to_string(), (base, LibraryKind::Real));
+    }
+
+    /// Whether `name` is the `--cpu-library` file, which must load for real.
+    fn is_cpu_library(&self, name: &str) -> bool {
+        self.cpu_library.as_deref() == Some(name)
     }
 
     /// Looks up a previously-registered (real or fake) library base by
@@ -2489,6 +2498,16 @@ fn open_library_common<C: Cpu>(
     if resolves_on_disk {
         match crate::execlib::begin_open(ctx, name, &search_path, requested_version)? {
             crate::execlib::LoadAttempt::Started => return Ok(()),
+            crate::execlib::LoadAttempt::StructuralFailure(reason)
+                if ctx.registry.is_cpu_library(name) =>
+            {
+                // A stand-in has no handlers to install: the prologue's
+                // open fails, and the run stops with that.
+                eprintln!("volamos: OpenLibrary {name:?} ({search_path}): {reason}");
+                *ctx.call_detail = Some(format!("library {name:?} -> NULL ({reason})"));
+                ctx.cpu.set_data_register(DataRegister(0), 0);
+                return Ok(());
+            }
             crate::execlib::LoadAttempt::StructuralFailure(reason) => {
                 // Loud, unconditional stderr note -- same posture as
                 // crate::intuition's Alert diagnostic -- naming exactly
@@ -4586,6 +4605,7 @@ impl<C: Cpu + 'static> Runtime<C> {
 
         self.cpu_library_cell = cell;
         self.cpu_library_name = Some(open_name.to_string());
+        self.registry.cpu_library = Some(open_name.to_string());
         self.cpu.set_pc(block);
         Ok(())
     }
@@ -4718,6 +4738,23 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// needs, `mmu.library` for the real ones, could not be opened).
     pub fn cpu_library_open_failed(&self) -> bool {
         self.cpu_library_cell != 0 && self.mem.read_u32(self.cpu_library_cell) == 0
+    }
+
+    /// After a [`Self::prepare_cpu_library`] run whose open succeeded:
+    /// whether `ExecBase.AttnFlags` still has `AFF_FPU40` without
+    /// `AFF_68881`. A 68040/68060 library sets `AFF_68881 | AFF_68882` once
+    /// its handlers are in; one that does not leaves programs that test
+    /// `AFF_68881` for an FPU (ixemul.library's init, for one) seeing none.
+    pub fn cpu_library_left_fpu_flags_clear(&self) -> bool {
+        const AFF_68881: u16 = 1 << 4;
+        const AFF_FPU40: u16 = 1 << 6;
+        if self.cpu_library_cell == 0 || self.cpu_library_open_failed() {
+            return false;
+        }
+        let flags = self
+            .mem
+            .read_u16(EXEC_LIBRARY_BASE + EXEC_BASE_ATTNFLAGS_OFFSET);
+        flags & AFF_FPU40 != 0 && flags & AFF_68881 == 0
     }
 
     /// For a [`Self::start_as_shell`] run: the return code the Shell
