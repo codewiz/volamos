@@ -1234,15 +1234,18 @@ struct Cli {
                       either a preset measured on a real A4000 with a 25 MHz A3640 by \
                       Copperline's accelprobe -- a3640 (motherboard RAM: 1304 ns per read \
                       line fill, 368 ns per write), zorro3 (2132/524) or chip (3416/856) -- or \
-                      your own clocks as READ or READ,WRITE (e.g. 32.6,9.2). A preset is a \
-                      time, so it is converted to clocks at --clock-mhz (at 25 MHz: 32.6 and \
-                      9.2 clocks for a3640); your own numbers are clocks and are used as given. Classes of RAM that \
-                      differ are costed after it as CLASS=COST (CLASS chip, slow, fast, accel \
-                      or z3; COST a read figure or READ/WRITE, clocks or with an ns suffix \
-                      nanoseconds; fast, accel and z3 also take a preset), e.g. \
-                      a3640,z3=zorro3,chip=1130ns. Chip and slow RAM are cache-inhibited on \
+                      your own costs as READ or READ,WRITE (e.g. 32.6,9.2 clocks, or 1304ns,368ns \
+                      in nanoseconds). A preset is a time, so it is converted to clocks at \
+                      --clock-mhz (at 25 MHz: 32.6 and 9.2 clocks for a3640); your own numbers \
+                      are clocks, or nanoseconds with an ns suffix, which convert the same way. \
+                      Classes of RAM that differ are costed after it as CLASS=COST (CLASS chip, \
+                      slow, fast, accel or z3; COST a read figure or READ/WRITE, clocks or with \
+                      an ns suffix nanoseconds; fast, accel and z3 also take a line-fill preset), \
+                      e.g. a3640,z3=zorro3,chip=1130ns. Chip and slow RAM are cache-inhibited on \
                       real hardware, so a cost given for them is per access and goes round the \
-                      data cache, and a preset is refused for them. The data cache models \
+                      data cache; chip also takes a per-access preset (a4000-030-chip, or \
+                      a3640-chip-est, whose read is an estimate), and the line-fill presets are \
+                      refused for both. The data cache models \
                       each part's real organization: 256 bytes direct-mapped and write-through \
                       on the 68030, 4 KiB 4-way copyback on the 68040, 8 KiB 4-way copyback on \
                       the 68060, and none at all on the 68000/68010/68020, where every data \
@@ -1981,9 +1984,22 @@ fn cpu_model_name(cpu_type: CpuType) -> &'static str {
 /// instead.
 struct MemWaitPreset {
     name: &'static str,
+    /// What the read figure is the cost of: one cache line fill, or (for
+    /// the presets meant for `chip=` and `slow=`) one access.
+    per: MemWaitPer,
     read_line_ns: f64,
     write_ns: f64,
     what: &'static str,
+}
+
+/// What a [`MemWaitPreset`]'s figures are the cost of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemWaitPer {
+    /// A 16-byte line fill and a write, through the data cache: the cost
+    /// of all memory, or of `fast=`, `accel=` and `z3=`.
+    Line,
+    /// One bus access, for a cache-inhibited class: `chip=` and `slow=`.
+    Access,
 }
 
 /// The clock the `a3640` presets were measured at, which is what turns
@@ -1995,21 +2011,44 @@ const MEM_WAIT_PRESET_MHZ: f64 = 25.0;
 const MEM_WAIT_PRESETS: &[MemWaitPreset] = &[
     MemWaitPreset {
         name: "a3640",
+        per: MemWaitPer::Line,
         read_line_ns: 1304.0,
         write_ns: 368.0,
         what: "A4000 motherboard RAM through a 25 MHz A3640",
     },
     MemWaitPreset {
         name: "zorro3",
+        per: MemWaitPer::Line,
         read_line_ns: 2132.0,
         write_ns: 524.0,
         what: "Zorro III RAM on the same machine",
     },
     MemWaitPreset {
         name: "chip",
+        per: MemWaitPer::Line,
         read_line_ns: 3416.0,
         write_ns: 856.0,
         what: "chip RAM through the same card",
+    },
+    // The per-access presets (issue #581). Chip RAM is cache-inhibited, so
+    // what a program pays is one bus access, which is not the line fill
+    // above. See userdocs/Memory-Timing.md for where each figure is from.
+    // Chip RAM only: slow RAM (the trapdoor expansion) is behind Gary on
+    // a different bus, and nothing has been measured for it.
+    MemWaitPreset {
+        name: "a4000-030-chip",
+        per: MemWaitPer::Access,
+        read_line_ns: 1134.0,
+        write_ns: 568.0,
+        what: "chip RAM, one longword access, from a 25 MHz 68030 board in an A4000 (measured)",
+    },
+    MemWaitPreset {
+        name: "a3640-chip-est",
+        per: MemWaitPer::Access,
+        read_line_ns: 1422.0,
+        write_ns: 856.0,
+        what: "chip RAM, one longword access, through a 68040/68060 card's bridge in an A4000 \
+               (write measured, read an ESTIMATE)",
     },
 ];
 
@@ -2106,15 +2145,17 @@ const MEM_WAIT_REGIONS: [RegionKind; 5] = [
 ///
 /// - The cost of all memory is a preset name from [`MEM_WAIT_PRESETS`]
 ///   (a time, converted at `--clock-mhz` by [`MemWaitSpec::in_clocks`]),
-///   or clocks as `READ` (writes cost the same) or `READ,WRITE`. It can
-///   be left out, when everything not given a class costs nothing.
+///   or `READ` (writes cost the same) or `READ,WRITE`, each in clocks or,
+///   with an `ns` suffix, nanoseconds. It can be left out, when
+///   everything not given a class costs nothing.
 /// - A class is `CLASS=COST`, with `CLASS` one of `chip`, `slow`, `fast`,
 ///   `accel` or `z3`, and `COST` a read figure, or `READ/WRITE`, each
 ///   clocks or (with an `ns` suffix) nanoseconds. For `fast`, `accel` and
 ///   `z3` it can also be a preset name, and the costs are per line, as
 ///   the cost of all memory is. For `chip` and `slow`, which are
-///   cache-inhibited, they are per access and a preset is refused: the
-///   presets are line fills, which is not what an access to them costs.
+///   cache-inhibited, they are per access, so only a per-access preset
+///   ([`MemWaitPer::Access`]) will do: a line fill is not what an access
+///   to them costs. Each kind of preset is refused where the other goes.
 ///
 /// Rejects negatives and non-finite values -- a negative charge would
 /// run the cycle counter backwards -- and accepts `0` so
@@ -2146,8 +2187,9 @@ fn parse_mem_wait(raw: &str) -> Result<MemWaitSpec, String> {
             // doesn't tell anyone whether it's the one they want.
             format!(
                 "invalid --mem-wait value '{raw}': expected clocks as READ or READ,WRITE \
-                 (e.g. 32.6,9.2), or one of these presets, which are times converted to \
-                 clocks at --clock-mhz, not numbers to type: {}",
+                 (e.g. 32.6,9.2), nanoseconds with an ns suffix (e.g. 1304ns,368ns), or one \
+                 of these presets, which are times converted to clocks at --clock-mhz, not \
+                 numbers to type: {}",
                 presets()
             )
         })?;
@@ -2168,13 +2210,15 @@ fn parse_mem_wait(raw: &str) -> Result<MemWaitSpec, String> {
         })
     };
     let preset_spec = |name: &str| {
-        MEM_WAIT_PRESETS
-            .iter()
-            .find(|p| p.name == name)
-            .map(|p| MemWaitCostSpec {
-                read: MemWaitAmount::Nanos(p.read_line_ns),
-                write: MemWaitAmount::Nanos(p.write_ns),
-            })
+        MEM_WAIT_PRESETS.iter().find(|p| p.name == name).map(|p| {
+            (
+                p.per,
+                MemWaitCostSpec {
+                    read: MemWaitAmount::Nanos(p.read_line_ns),
+                    write: MemWaitAmount::Nanos(p.write_ns),
+                },
+            )
+        })
     };
 
     let tokens: Vec<&str> = raw.split(',').map(str::trim).collect();
@@ -2187,9 +2231,15 @@ fn parse_mem_wait(raw: &str) -> Result<MemWaitSpec, String> {
     let base = match base_tokens {
         [] => MemWaitCostSpec::clocks(0.0, 0.0),
         [one] => match preset_spec(one) {
-            Some(preset) => preset,
+            Some((MemWaitPer::Line, preset)) => preset,
+            Some((MemWaitPer::Access, _)) => {
+                return Err(format!(
+                    "--mem-wait {one}: that preset is the cost of one chip or slow RAM access, \
+                     not of all memory -- give it to a class, e.g. a3640,chip={one}"
+                ));
+            }
             None => {
-                let value = amount(one, false, "read cost")?;
+                let value = amount(one, true, "read cost")?;
                 MemWaitCostSpec {
                     read: value,
                     write: value,
@@ -2197,8 +2247,8 @@ fn parse_mem_wait(raw: &str) -> Result<MemWaitSpec, String> {
             }
         },
         [read, write] => MemWaitCostSpec {
-            read: amount(read, false, "read cost")?,
-            write: amount(write, false, "write cost")?,
+            read: amount(read, true, "read cost")?,
+            write: amount(write, true, "write cost")?,
         },
         _ => {
             return Err(format!(
@@ -2231,15 +2281,32 @@ fn parse_mem_wait(raw: &str) -> Result<MemWaitSpec, String> {
             return Err(format!("--mem-wait gives {class} a cost twice"));
         }
         let cost = cost.trim();
-        let spec = if let Some(preset) = preset_spec(cost) {
-            if !mem_wait_region_is_cached(kind) {
-                return Err(format!(
-                    "--mem-wait {class}={cost}: a preset is a cost per cache line fill, and \
-                     {class} RAM is cache-inhibited, so what it costs is per access -- give \
-                     the figure itself, e.g. {class}=1130ns or {class}=28/28"
-                ));
+        let spec = if let Some((per, preset)) = preset_spec(cost) {
+            match (mem_wait_region_is_cached(kind), per) {
+                (false, MemWaitPer::Access) if kind != RegionKind::Chip => {
+                    return Err(format!(
+                        "--mem-wait {class}={cost}: that preset is a chip RAM figure, and \
+                         nothing has been measured for {class} RAM (it sits behind a different \
+                         bus), so give the figure itself, e.g. {class}=1134ns"
+                    ));
+                }
+                (false, MemWaitPer::Line) => {
+                    return Err(format!(
+                        "--mem-wait {class}={cost}: that preset is a cost per cache line fill, \
+                         and {class} RAM is cache-inhibited, so what it costs is per access -- \
+                         use a per-access preset (a4000-030-chip, a3640-chip-est) or give the \
+                         figure itself, e.g. {class}=1130ns or {class}=28/28"
+                    ));
+                }
+                (true, MemWaitPer::Access) => {
+                    return Err(format!(
+                        "--mem-wait {class}={cost}: that preset is the cost of one chip or slow \
+                         RAM access, and {class} RAM is cached, so its cost is per line fill -- \
+                         use a3640 or zorro3, or give the figures yourself"
+                    ));
+                }
+                _ => preset,
             }
-            preset
         } else {
             let (read, write) = match cost.split_once('/') {
                 Some((read, write)) => (read, Some(write)),
@@ -6299,6 +6366,27 @@ mod tests {
     }
 
     #[test]
+    fn mem_wait_accepts_nanoseconds_for_all_memory_too_581() {
+        // What the probe prints is nanoseconds, so it can be pasted as it is.
+        let m = model("1304ns,368ns,chip=1134ns/568ns", 50.0);
+        assert_eq!((m.base.read_line_clocks, m.base.write_clocks), (65.2, 18.4));
+        assert_eq!(
+            m.region(RegionKind::Chip).map(|r| r.costs.read_line_clocks),
+            Some(56.7)
+        );
+        let one = model("1304ns", 25.0);
+        assert_eq!(
+            (one.base.read_line_clocks, one.base.write_clocks),
+            (32.6, 32.6)
+        );
+        assert!(
+            parse_mem_wait("1304 ns,368ns").is_ok(),
+            "space before the suffix"
+        );
+        assert!(parse_mem_wait("-5ns").is_err());
+    }
+
+    #[test]
     fn mem_wait_accepts_explicit_clocks() {
         let clocks = |read, write| Ok(clocks_spec(read, write));
         assert_eq!(parse_mem_wait("32.6,9.2"), clocks(32.6, 9.2));
@@ -6375,14 +6463,71 @@ mod tests {
     }
 
     #[test]
-    fn mem_wait_refuses_a_preset_for_a_cache_inhibited_class_580() {
-        // The presets are line fills, and nobody has measured what an
-        // access to chip costs: using the line fill as that would be the
-        // plausible wrong number this model was built to avoid.
+    fn mem_wait_refuses_a_line_fill_preset_for_a_cache_inhibited_class_580() {
+        // The line-fill presets are not what an access to chip costs:
+        // using the line fill as that would be the plausible wrong number
+        // this model was built to avoid.
         for bad in ["a3640,chip=chip", "chip=a3640", "a3640,slow=zorro3"] {
             let err = parse_mem_wait(bad).expect_err(bad);
             assert!(err.contains("cache-inhibited"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn mem_wait_per_access_presets_go_to_the_cache_inhibited_classes_581() {
+        // Measured on the 030 board; an estimate on the 040/060 cards.
+        let m = model("a3640,chip=a4000-030-chip", 25.0);
+        let at = |kind| {
+            let r = m.region(kind).expect("given");
+            (r.costs.read_line_clocks, r.costs.write_clocks, r.cached)
+        };
+        assert_eq!(
+            at(RegionKind::Chip),
+            (28.35, 14.2, false),
+            "1134 and 568 ns"
+        );
+        let est = model("chip=a3640-chip-est", 25.0);
+        let r = est.region(RegionKind::Chip).expect("given");
+        assert_eq!(
+            (r.costs.read_line_clocks, r.costs.write_clocks),
+            (35.55, 21.4),
+            "1422 and 856 ns"
+        );
+        // And they are for those classes only.
+        for bad in [
+            "a4000-030-chip",
+            "a3640-chip-est",
+            "a3640,fast=a4000-030-chip",
+            "a3640,z3=a3640-chip-est",
+            "a3640,slow=a3640-chip-est", // nothing measured for slow RAM
+            "a3640,slow=a4000-030-chip",
+        ] {
+            assert!(parse_mem_wait(bad).is_err(), "--mem-wait {bad}");
+        }
+        assert!(
+            parse_mem_wait("a3640-chip-est")
+                .expect_err("not for all memory")
+                .contains("give it to a class"),
+        );
+    }
+
+    #[test]
+    fn the_estimate_is_the_030_read_plus_the_bridges_extra_write_time_581() {
+        // The one figure here that was not measured, so check how it is
+        // made: the 68030 board's longword read (1134 ns), plus what the
+        // 040/060 card's bridge adds to a store (856 - 568 ns).
+        let preset = |name| {
+            MEM_WAIT_PRESETS
+                .iter()
+                .find(|p| p.name == name)
+                .expect(name)
+        };
+        let (board, card) = (preset("a4000-030-chip"), preset("a3640-chip-est"));
+        assert_eq!(card.write_ns, 856.0, "the write is a measured store");
+        assert_eq!(
+            card.read_line_ns,
+            board.read_line_ns + (card.write_ns - board.write_ns)
+        );
     }
 
     #[test]

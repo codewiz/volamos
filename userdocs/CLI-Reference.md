@@ -1196,8 +1196,19 @@ rather than silently modeling nothing.
 | `a3640` | 1304 ns | 368 ns | 32.6 / 9.2 | A4000 motherboard RAM through a 25 MHz A3640 |
 | `zorro3` | 2132 ns | 524 ns | 53.3 / 13.1 | Zorro III RAM on the same machine |
 | `chip` | 3416 ns | 856 ns | 85.4 / 21.4 | Chip RAM through the same card |
-| `READ` | `READ` | `READ` | | Both costs the same, in clocks |
-| `READ,WRITE` | `READ` | `WRITE` | | e.g. `32.6,9.2`, in clocks |
+| `READ` | `READ` | `READ` | | Both costs the same, in clocks (or ns with a suffix) |
+| `READ,WRITE` | `READ` | `WRITE` | | e.g. `32.6,9.2` clocks, or `1304ns,368ns` |
+
+Two more presets are for the `chip=` class
+([below](#costing-a-class-of-ram)) and cost **one access**, not a line:
+
+| `SPEC` | Read | Write | What it measures |
+| --- | ---: | ---: | --- |
+| `a4000-030-chip` | 1134 ns | 568 ns | Chip RAM, one longword access, from a 25 MHz 68030 board in an A4000 (measured) |
+| `a3640-chip-est` | 1422 ns | 856 ns | Chip RAM through a 68040/68060 card's bridge: the write is measured, **the read is an estimate** |
+
+[Memory timing figures](Memory-Timing.md) says where every figure comes from,
+how the estimate is made, and how to measure your own machine and send it in.
 
 A preset is a time, and volamos turns it into CPU clocks at
 [`--clock-mhz`](#-clock-mhz-n): motherboard, Zorro III and chip RAM are
@@ -1238,11 +1249,11 @@ volamos --cpu 68040 --clock-mhz 25 --mem-wait a3640,z3=zorro3,chip=1130ns ./benc
 - **`chip` and `slow` bypass the cache.** Their figure is *per access*, for
   reads and writes alike, so four longwords from one chip line cost four
   accesses and a store is never free, whatever the part's write policy.
-  A preset is refused for them: the presets are the cost of filling a
-  16-byte line, which is not what one access costs, and no per-access
-  figure has been measured on a 68040 or 68060 yet
-  ([issue #581](https://github.com/sidick/volamos/issues/581)). The one
-  real per-access chip figure is the 68030 board's, about 1.13 µs.
+  The line-fill presets are refused for them, because filling a 16-byte
+  line is not what one access costs; use `a4000-030-chip` (measured on a
+  68030 board), `a3640-chip-est` (the read is an estimate for a 68040 or
+  68060 card, see [Memory timing figures](Memory-Timing.md)), or a figure
+  of your own: `memprobe` in `tools/` measures it on a real machine.
 - **Without `CLASS=COST` nothing changes**: chip RAM is cached like the
   rest, and every number recorded before this existed is the same.
 - The cost of all memory can be left out (`--mem-wait chip=1130ns`), in
