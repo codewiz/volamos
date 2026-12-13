@@ -1766,6 +1766,30 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     Ok(())
 }
 
+/// `D2-D7` and `A2-A5`, the registers a library call keeps for its caller.
+struct KeptRegisters {
+    data: [u32; 6],
+    address: [u32; 4],
+}
+
+impl KeptRegisters {
+    fn save<C: Cpu>(cpu: &C) -> Self {
+        Self {
+            data: std::array::from_fn(|i| cpu.data_register(DataRegister(2 + i as u8))),
+            address: std::array::from_fn(|i| cpu.address_register(AddressRegister(2 + i as u8))),
+        }
+    }
+
+    fn restore<C: Cpu>(&self, cpu: &mut C) {
+        for (i, &value) in self.data.iter().enumerate() {
+            cpu.set_data_register(DataRegister(2 + i as u8), value);
+        }
+        for (i, &value) in self.address.iter().enumerate() {
+            cpu.set_address_register(AddressRegister(2 + i as u8), value);
+        }
+    }
+}
+
 /// `RunCommand` (`D1` = seglist `BPTR` from a prior `LoadSeg`, `D2` =
 /// requested stack size, `D3` = param buffer, `D4` = param buffer
 /// length). `D0` = the invoked command's exit code, or `-1` with
@@ -1825,6 +1849,19 @@ fn run_command_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let task = ctx.current_task;
     let old_a7 = ctx.cpu.address_register(AddressRegister(7));
     let old_a6 = ctx.cpu.address_register(AddressRegister(6));
+    // A library call keeps D2-D7 and A2-A5 for its caller, and a command is a
+    // program that clobbers what it likes, so RunCommand keeps them for it
+    // (issue #575). Real Kickstart 3.1 (40.68) and 3.2 do: a program that
+    // set them, ran a command that cleared them all with `RunCommand()` and
+    // summed them afterwards got all ten back, in Copperline on an A4000 with a
+    // 68030 and a 68040. AROS's `AOS_CallEntry`, which starts a command
+    // on m68k, does `movem.l d2-d7/a2-a6,-(sp)` first and restores them on the
+    // way out (`arch/m68k-all/dos/callentry.S`). The caller's own D2-D4 are
+    // RunCommand's arguments, so they come back as they were passed. The other
+    // handlers that call guest code through the trampoline (hooks, `RawDoFmt`'s
+    // put-char procedure, library vectors) call routines that keep these
+    // registers themselves, by the same convention: a command is not one.
+    let kept = KeptRegisters::save(ctx.cpu);
     let old_sp_lower = ctx.mem.read_u32(task + TC_SPLOWER);
     let old_sp_upper = ctx.mem.read_u32(task + TC_SPUPPER);
     let old_pr_arguments = ctx.mem.read_u32(task + PR_ARGUMENTS_OFFSET);
@@ -1891,6 +1928,7 @@ fn run_command_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 
             ctx.cpu.set_address_register(AddressRegister(7), old_a7);
             ctx.cpu.set_address_register(AddressRegister(6), old_a6);
+            kept.restore(ctx.cpu);
             ctx.mem.write_u32(task + TC_SPLOWER, old_sp_lower);
             ctx.mem.write_u32(task + TC_SPUPPER, old_sp_upper);
             ctx.mem
@@ -3206,6 +3244,86 @@ mod tests {
         assert_eq!(
             code, -1,
             "RunCommand should refuse the length, not run the child"
+        );
+    }
+
+    #[test]
+    fn run_command_keeps_the_callers_registers_when_the_command_clobbers_them() {
+        // A library call keeps D2-D7 and A2-A5; only D0, D1, A0 and A1 are
+        // scratch. AROS's `AOS_CallEntry`, which RunCommand runs a command
+        // through on m68k, does `movem.l d2-d7/a2-a6,-(sp)` and back, and real
+        // Kickstart 3.1 and 3.2 return all of them. Child: clears all ten.
+        // Parent: puts 1, 2, 4 in D5-D7 and 8, 16, 32, 64 in A2-A5, calls
+        // RunCommand (with D2-D4 as its arguments), and exits with the sum of
+        // D5-D7 and A2-A5 plus 128 if D2-D4 are what it passed.
+        let mut child_words = vec![
+            0x7400, // moveq #0,d2
+            0x7600, // moveq #0,d3
+            0x7800, // moveq #0,d4
+            0x7A00, // moveq #0,d5
+            0x7C00, // moveq #0,d6
+            0x7E00, // moveq #0,d7
+            0x95CA, // suba.l a2,a2
+            0x97CB, // suba.l a3,a3
+            0x99CC, // suba.l a4,a4
+            0x9BCD, // suba.l a5,a5
+        ];
+        child_words.push(RTS);
+        let tmp = TempDir::new("runcommand-registers");
+        fs::write(tmp.path().join("child"), hunk_file_from_words(&child_words)).unwrap();
+        let name = b"SYS:child\0";
+
+        let mut words = vec![
+            0x7A01, // moveq #1,d5
+            0x7C02, // moveq #2,d6
+            0x7E04, // moveq #4,d7
+            0x347C, 8, // movea.w #8,a2
+            0x367C, 16, // movea.w #16,a3
+            0x387C, 32, // movea.w #32,a4
+            0x3A7C, 64, // movea.w #64,a5
+        ];
+        let name_idx = words.len();
+        words.extend_from_slice(&[move_imm_to_d(1), 0, 0]); // D1 = name (patched below)
+        push_jsr(&mut words, 6, -150); // LoadSeg(a6): D0 = BPTR
+        words.push(move_d0_to_d(1)); // D1 = seglist
+        words.extend_from_slice(&[move_imm_to_d(2), 0, 8192]); // D2 = stack size
+        let param_idx = words.len();
+        words.extend_from_slice(&[move_imm_to_d(3), 0, 0]); // D3 = paramptr (patched below)
+        words.extend_from_slice(&[move_imm_to_d(4), 0, 3]); // D4 = paramlen
+        push_jsr(&mut words, 6, -504); // RunCommand(a6)
+        words.extend_from_slice(&[
+            0x7000, // moveq #0,d0
+            0xD085, // add.l d5,d0
+            0xD086, // add.l d6,d0
+            0xD087, // add.l d7,d0
+            0xD08A, // add.l a2,d0
+            0xD08B, // add.l a3,d0
+            0xD08C, // add.l a4,d0
+            0xD08D, // add.l a5,d0
+            0x0C82, 0, 8192,   // cmpi.l #8192,d2
+            0x6616, // bne.s done
+        ]);
+        let cmp_d3_idx = words.len();
+        words.extend_from_slice(&[
+            0x0C83, 0, 0,      // cmpi.l #paramptr,d3 (patched below)
+            0x660E, // bne.s done
+            0x0C84, 0, 3,      // cmpi.l #3,d4
+            0x6606, // bne.s done
+            0x0680, 0, 128, // addi.l #128,d0
+        ]);
+        words.push(RTS); // done:
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+        patch_imm32(&mut words, param_idx, name_addr);
+        patch_imm32(&mut words, cmp_d3_idx, name_addr);
+
+        let mut rt = runtime_with_program_and_extra(&words, name_addr, name, Some(tmp.path()));
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(
+            code,
+            (1 + 2 + 4 + 8 + 16 + 32 + 64) + 128,
+            "D5-D7 and A2-A5 as the caller left them, and D2-D4 as it passed them"
         );
     }
 

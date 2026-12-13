@@ -253,6 +253,10 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `System()`/`Execute()` too, from a host directory or a volume mounted from a
   [disk image](Volumes-and-Assigns.md#disk-image-volumes) (a nested command
   used to be loaded flat, so its overlay manager found no file handle).
+  `RunCommand` returns with the caller's `D2-D7` and `A2-A5` as they were,
+  whatever the command did to them, as a library call keeps them and as
+  Kickstart 3.1 and 3.2 do (checked in Copperline); compiled code, such as
+  libnix's `posix_spawn()`, holds its variables there across the call.
 - Hunk memory flags: `LoadSeg` and overlay programs place each hunk in
   the kind of memory its size longword asks for. A `HUNKF_CHIP` hunk (data
   for the custom chips) is in chip RAM, so `TypeOfMem` on it reports a
