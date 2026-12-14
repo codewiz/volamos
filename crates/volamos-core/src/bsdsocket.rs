@@ -1650,20 +1650,30 @@ fn fd_set_test(mem: &dyn AddressSpace, addr: u32, fd: i32) -> bool {
     word & (1 << (fd as u32 % 32)) != 0
 }
 
-/// Zeroes an `fd_set` at `addr` (`FD_ZERO`).
+/// The number of longwords of an `fd_set` that hold the descriptors below
+/// `nfds`, the only ones `WaitSelect()` may write: a program's `fd_set` is
+/// as large as its `FD_SETSIZE`, which can be smaller than this library's
+/// (newlib's is 64, 2 longwords), and its other variables follow it.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn fd_set_zero(mem: &mut dyn AddressSpace, addr: u32) {
-    for i in 0..FD_SET_BYTES {
-        mem.write_u8(addr.wrapping_add(i), 0);
-    }
+fn fd_set_words(nfds: i32) -> usize {
+    (nfds.max(0) as u32).div_ceil(32).min(FD_SET_BYTES / 4) as usize
 }
 
-/// Adds `fd` to the `fd_set` at `addr` (`FD_SET`).
+/// Stores `set` as the `fd_set` at `addr`, unless `addr` is NULL, writing
+/// only the longwords that change, as AmiNetXDuo does: a program that
+/// passes a larger `nfds` than its `FD_SETSIZE` allows, such as
+/// `getdtablesize()`, keeps the memory past its set.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn fd_set_add(mem: &mut dyn AddressSpace, addr: u32, fd: i32) {
-    let word_addr = addr.wrapping_add((fd as u32 / 32) * 4);
-    let word = mem.read_u32(word_addr);
-    mem.write_u32(word_addr, word | (1 << (fd as u32 % 32)));
+fn fd_set_store(mem: &mut dyn AddressSpace, addr: u32, set: &[u32]) {
+    if addr == 0 {
+        return;
+    }
+    for (i, &word) in set.iter().enumerate() {
+        let word_addr = addr.wrapping_add(i as u32 * 4);
+        if mem.read_u32(word_addr) != word {
+            mem.write_u32(word_addr, word);
+        }
+    }
 }
 
 /// `WaitSelect(nfds, readfds, writefds, exceptfds, timeout, signals)`.
@@ -1902,10 +1912,9 @@ fn wait_select_poll<C: Cpu>(
                 ctx.mem
                     .write_u32(task + exectask::TC_SIGRECVD, recvd & !matched);
                 ctx.mem.write_u32(signals_ptr, matched);
+                let empty = vec![0; fd_set_words(nfds)];
                 for ptr in [readfds_ptr, writefds_ptr, exceptfds_ptr] {
-                    if ptr != 0 {
-                        fd_set_zero(ctx.mem, ptr);
-                    }
+                    fd_set_store(ctx.mem, ptr, &empty);
                 }
                 ctx.bsdsocket.set_errno(ctx.mem, 0);
                 ctx.cpu.set_data_register(DataRegister(0), 0);
@@ -1928,32 +1937,31 @@ fn wait_select_poll<C: Cpu>(
         return Ok(());
     }
 
-    if readfds_ptr != 0 {
-        fd_set_zero(ctx.mem, readfds_ptr);
-    }
-    if writefds_ptr != 0 {
-        fd_set_zero(ctx.mem, writefds_ptr);
-    }
-    if exceptfds_ptr != 0 {
-        fd_set_zero(ctx.mem, exceptfds_ptr);
-    }
-
+    // The interests are all below nfds, so their bits are in these words.
+    let words = fd_set_words(nfds);
+    let mut read_set = vec![0u32; words];
+    let mut write_set = vec![0u32; words];
+    let mut except_set = vec![0u32; words];
+    let add = |set: &mut Vec<u32>, fd: i32| set[fd as usize / 32] |= 1 << (fd % 32);
     let mut count = 0u32;
     for (interest, pfd) in interests.iter().zip(pollfds.iter()) {
         let revents = pfd.revents;
         if interest.read && revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            fd_set_add(ctx.mem, readfds_ptr, interest.fd);
+            add(&mut read_set, interest.fd);
             count += 1;
         }
         if interest.write && revents & (libc::POLLOUT | libc::POLLERR) != 0 {
-            fd_set_add(ctx.mem, writefds_ptr, interest.fd);
+            add(&mut write_set, interest.fd);
             count += 1;
         }
         if interest.except && revents & libc::POLLPRI != 0 {
-            fd_set_add(ctx.mem, exceptfds_ptr, interest.fd);
+            add(&mut except_set, interest.fd);
             count += 1;
         }
     }
+    fd_set_store(ctx.mem, readfds_ptr, &read_set);
+    fd_set_store(ctx.mem, writefds_ptr, &write_set);
+    fd_set_store(ctx.mem, exceptfds_ptr, &except_set);
 
     // Classify each event-armed socket's real poll(2) result into FD_*
     // bits (see the module docs' "SO_EVENTMASK/GetSocketEvents" section
@@ -5324,9 +5332,7 @@ mod tests {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         );
         mem.write_u32(readfds, 0b10); // FD_SET(1, &readfds)
-        for i in 4..FD_SET_BYTES {
-            mem.write_u8(readfds.wrapping_add(i), 0);
-        }
+        write_past_small_fd_set(&mut mem, readfds);
         write_timeval(
             &mut mem,
             timeout_buf,
@@ -5356,6 +5362,24 @@ mod tests {
             fd_set_test(rt.memory(), readfds, 1),
             "fd 1 should be marked ready in readfds"
         );
+        check_past_small_fd_set(rt.memory(), readfds);
+    }
+
+    /// What a program with newlib's `FD_SETSIZE` of 64 has after its
+    /// 8-byte `fd_set`, up to this library's 32 bytes: other variables.
+    fn write_past_small_fd_set(mem: &mut FlatMemory, fd_set: u32) {
+        mem.write_u32(fd_set + 4, 0);
+        for i in 8..FD_SET_BYTES {
+            mem.write_u8(fd_set + i, 0xA5);
+        }
+    }
+
+    /// `WaitSelect()` with `nfds` 2 must leave the memory past the first
+    /// longword of the set alone.
+    fn check_past_small_fd_set(mem: &dyn AddressSpace, fd_set: u32) {
+        for i in 8..FD_SET_BYTES {
+            assert_eq!(mem.read_u8(fd_set + i), 0xA5, "byte {i} past the fd_set");
+        }
     }
 
     #[test]
@@ -5401,9 +5425,7 @@ mod tests {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
         );
         mem.write_u32(readfds, 0b10);
-        for i in 4..FD_SET_BYTES {
-            mem.write_u8(readfds.wrapping_add(i), 0);
-        }
+        write_past_small_fd_set(&mut mem, readfds);
         // A short, real timeout -- nothing will ever connect, so this
         // should genuinely elapse and return 0 (not hang the test).
         write_timeval(
@@ -5426,6 +5448,8 @@ mod tests {
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0, "idle listener should time out with 0 ready");
+        assert!(!fd_set_test(rt.memory(), readfds, 1), "fd 1 cleared");
+        check_past_small_fd_set(rt.memory(), readfds);
     }
 
     #[test]
@@ -6724,9 +6748,7 @@ mod tests {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         );
         mem.write_u32(readfds, 0b10); // FD_SET(1, &readfds)
-        for i in 4..FD_SET_BYTES {
-            mem.write_u8(readfds.wrapping_add(i), 0);
-        }
+        write_past_small_fd_set(&mut mem, readfds);
         write_timeval(
             &mut mem,
             timeout_buf,
