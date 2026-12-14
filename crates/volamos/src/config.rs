@@ -118,15 +118,16 @@ pub(crate) struct Overrides {
     /// in order, so merged like [`Self::vars`] (a higher source's come
     /// later and win).
     pub(crate) keys: Vec<String>,
-    /// `--net`: enables `bsdsocket.library` (real host network access for
-    /// the guest). Deliberately **not** a recognized `~/.volamos`/
+    /// `--net[=MODE]`: enables `bsdsocket.library` (real host network
+    /// access for the guest, or only to its loopback interface).
+    /// Deliberately **not** a recognized `~/.volamos`/
     /// `.volamos` config key (see `crate::config`'s module doc and
     /// `volamos_core::bsdsocket`'s "Opt-in, not always-on" section) --
     /// granting real network access is a different trust boundary than
     /// every other config-file-controllable setting, so it must be typed
     /// explicitly on the command line every time, not silently inherited
     /// from a config file the invoker may not even remember exists.
-    pub(crate) net: Option<bool>,
+    pub(crate) net: Option<crate::Net>,
     /// `DEFAULTS`/`--defaults`/`--no-defaults`: whether the built-in
     /// standard-volume defaults layer (issue #43 -- `SYS:`/`RAM:` and
     /// the standard assigns onto them, see [`built_in_defaults`])

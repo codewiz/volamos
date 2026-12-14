@@ -287,6 +287,35 @@ enum JitSource {
     ConfigFile,
 }
 
+/// What `--net` gives the guest -- see [`Options::net`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Net {
+    /// No `--net`: no `bsdsocket.library`, as on a system without a
+    /// TCP/IP stack.
+    #[default]
+    #[value(skip)]
+    Off,
+    /// `--net`, `--net=host`: the host's network, through the host's
+    /// sockets.
+    Host,
+    /// `--net=loopback`: only the host's loopback interface -- see
+    /// [`volamos_core::bsdsocket::NetAccess::Loopback`].
+    Loopback,
+}
+
+impl Net {
+    /// What the guest's sockets reach, or `None` for no
+    /// `bsdsocket.library` at all.
+    fn access(self) -> Option<volamos_core::bsdsocket::NetAccess> {
+        use volamos_core::bsdsocket::NetAccess;
+        match self {
+            Self::Off => None,
+            Self::Host => Some(NetAccess::Host),
+            Self::Loopback => Some(NetAccess::Loopback),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Options {
     verbose: bool,
@@ -464,7 +493,9 @@ struct Options {
     /// reason: diagnostic instrumentation, not something a stale
     /// `~/.volamos`/`.volamos` should be able to silently turn on.
     stack_report: bool,
-    net: bool,
+    /// `--net[=MODE]`: whether the guest gets `bsdsocket.library`, and
+    /// what its sockets reach. CLI-only: see `config::Overrides::net`.
+    net: Net,
     /// `--term-escapes`/`TERM_ESCAPES` and `--term-charset`/
     /// `TERM_CHARSET`, still unresolved: [`set_terminal_filter`] decides
     /// what `auto` means once, for every run in the process.
@@ -1521,16 +1552,27 @@ struct Cli {
     )]
     gdbserver_nowait: bool,
 
-    /// Enable bsdsocket.library: real host network access for the guest
+    /// Enable bsdsocket.library: the host's network, or with =loopback only its loopback interface
     #[arg(
         long = "net",
-        action = ArgAction::SetTrue,
+        value_name = "MODE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "host",
+        value_enum,
         help_heading = "Networking",
         long_help = "Enable bsdsocket.library: real host network access for the guest \
                       (socket/connect/send/recv/... via real host sockets). Off by default and \
-                      CLI-only -- not settable via ~/.volamos/.volamos."
+                      CLI-only -- not settable via ~/.volamos/.volamos.\n\n\
+                      --net and --net=host reach the host's network. --net=loopback reaches only \
+                      the host's loopback interface, as a TCP/IP stack with no network interface \
+                      but its loopback: binding to INADDR_ANY binds to 127.0.0.1, an address off \
+                      127.0.0.0/8 fails with EADDRNOTAVAIL as a local address and ENETUNREACH \
+                      as a destination, and names resolve with no name server, from a host table \
+                      that has only localhost and loopback. For tests that must not reach the \
+                      network."
     )]
-    net: bool,
+    net: Option<Net>,
 
     /// Read this config file instead of ./.volamos, <program-dir>/.volamos and ~/.volamos
     #[arg(
@@ -1611,7 +1653,9 @@ struct Cli {
 /// for `<program>` (e.g. `-V SYS:/host/sys prog` -- `/host/sys`'s half
 /// of the `-V` value must not end the scan). Positionals have no flag
 /// spelling and zero-arity flags (`SetTrue`, `Help`, `Version`) take no
-/// value, so neither appears here. Computed once per process.
+/// value, so neither appears here; nor does a flag whose value only comes
+/// after `=` (`--net[=MODE]`), since the next token is never its value.
+/// Computed once per process.
 fn value_flag_spellings() -> &'static [String] {
     use clap::CommandFactory;
     static SPELLINGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -1619,7 +1663,7 @@ fn value_flag_spellings() -> &'static [String] {
         let cmd = Cli::command();
         let mut out = Vec::new();
         for arg in cmd.get_arguments() {
-            if !arg.get_action().takes_values() {
+            if !arg.get_action().takes_values() || arg.is_require_equals_set() {
                 continue;
             }
             if let Some(short) = arg.get_short() {
@@ -1825,7 +1869,7 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
         term_escapes: cli.term_escapes,
         term_charset: cli.term_charset,
         keys: cli.key,
-        net: cli.net.then_some(true),
+        net: cli.net,
         standard_volumes,
         volumes_dir: cli.volumes_dir,
         ..Default::default()
@@ -2841,7 +2885,7 @@ fn resolve(
         mem_wait: mem_wait.as_ref().map(|spec| spec.in_clocks(clock_mhz)),
         fpsp_emulate,
         stack_report,
-        net: overrides.net.unwrap_or(false),
+        net: overrides.net.unwrap_or_default(),
         term_escapes: overrides.term_escapes.unwrap_or_default(),
         term_charset: overrides.term_charset.unwrap_or_default(),
         keys: overrides.keys,
@@ -3961,7 +4005,7 @@ fn build_nested_runtime(
     mem_wait: Option<MemWaitModel>,
     fpsp_emulate: bool,
     stack_report: bool,
-    net: bool,
+    net: Net,
     libs_dir_override: bool,
     cpu_library: Option<&str>,
     mounts: &volamos_core::dispatch::SharedMounts,
@@ -4091,8 +4135,8 @@ fn build_nested_runtime(
             }
         }
     }
-    if net {
-        runtime.enable_bsdsocket();
+    if let Some(access) = net.access() {
+        runtime.enable_bsdsocket(access);
     }
     // `--cpu-library` is system-wide on a real machine, so a nested
     // System()/Execute() run opens it again: its runtime starts with none.
@@ -4138,7 +4182,7 @@ fn run_nested_program(
     mem_wait: Option<MemWaitModel>,
     fpsp_emulate: bool,
     stack_report: bool,
-    net: bool,
+    net: Net,
     libs_dir_override: bool,
     cpu_library: Option<String>,
     run_limits: volamos_core::cpu::RunLimits,
@@ -4320,8 +4364,8 @@ fn build_runtime_with_vfs(
     for dir in runtime.set_command_dirs(&opts.path) {
         eprintln!("volamos: warning: --path/PATH: can't lock {dir}");
     }
-    if opts.net {
-        runtime.enable_bsdsocket();
+    if let Some(access) = opts.net.access() {
+        runtime.enable_bsdsocket(access);
     }
     if opts.sanitize.enabled {
         // Pairs with the `mem.enable_sanitizer()` both of `run`'s
@@ -6958,6 +7002,35 @@ mod tests {
     }
 
     #[test]
+    fn net_is_off_by_default() {
+        let opts = parse_args(args(&["prog"])).unwrap();
+        assert_eq!(opts.net, Net::Off);
+        assert_eq!(opts.net.access(), None);
+    }
+
+    #[test]
+    fn net_flag_reaches_the_host_network() {
+        let opts = parse_args(args(&["--net", "prog"])).unwrap();
+        assert_eq!(opts.net, Net::Host);
+        assert_eq!(opts.program, "prog", "--net took the program as its value");
+        let opts = parse_args(args(&["--net=host", "prog"])).unwrap();
+        assert_eq!(opts.net, Net::Host);
+        // "full" is kept for control of the network interfaces.
+        assert!(parse_args(args(&["--net=full", "prog"])).is_err());
+    }
+
+    #[test]
+    fn net_loopback_reaches_only_the_loopback_interface() {
+        use volamos_core::bsdsocket::NetAccess;
+        let opts = parse_args(args(&["--net=loopback", "prog", "--net"])).unwrap();
+        assert_eq!(opts.net, Net::Loopback);
+        assert_eq!(opts.net.access(), Some(NetAccess::Loopback));
+        assert_eq!(opts.program, "prog");
+        assert_eq!(opts.guest_args, ["--net"]);
+        assert!(parse_args(args(&["--net=off", "prog"])).is_err());
+    }
+
+    #[test]
     fn equals_form_flag_values_parse() {
         // Regression test for a user report: the old hand-rolled parser
         // only matched exact `--flag` tokens followed by a separate value,
@@ -7847,7 +7920,7 @@ mod tests {
             None,                                             // mem_wait
             false,                                            // fpsp_emulate
             false,                                            // stack_report
-            false,                                            // net
+            Net::Off,                                         // net
             false,                                            // libs_dir_override
             None,                                             // cpu_library
             &volamos_core::dispatch::SharedMounts::default(), // no disks
