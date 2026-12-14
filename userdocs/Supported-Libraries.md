@@ -129,6 +129,13 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   On a host directory, `fib_DiskKey` is the host's inode number folded to
   32 bits, different for each file and directory as the header block is
   on FFS, so the `st_ino` a libc `stat()` returns tells files apart.
+  On a host volume, a file that is open with `MODE_NEWFILE`, or with
+  `OpenFromLock` on an exclusive lock, can't be locked, opened, deleted or
+  renamed, nor its protection bits, comment or date set: these fail with
+  `ERROR_OBJECT_IN_USE`, unless `ChangeMode` made the handle's lock shared.
+  This matches FFS on Kickstart 3.1 (tested under Copperline); on
+  `RAM:`, Kickstart 3.1 lets a program rename the file and set its protection
+  bits, comment and date.
   `ExAll` honours both `eac_MatchString` and `eac_MatchFunc`: a guest
   `struct Hook` is called for each entry once it is filled in (`A0` the hook,
   `A1` the `ExAllData`, `A2` a pointer to the `ED_*` type; `D0.W` the answer),

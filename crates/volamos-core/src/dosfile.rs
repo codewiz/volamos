@@ -375,7 +375,15 @@ pub(crate) enum HostHandle {
     /// Amiga path back for `NameFromFH`; `ExamineFH`/`DupLockFromFH`/
     /// `ParentOfFH` (`crate::doslock`) need the host path too, the same
     /// way `Examine`/`Lock` do from a `LockEntry`.
-    HostFile(File, String, std::path::PathBuf),
+    HostFile {
+        file: File,
+        amiga_path: String,
+        host_path: std::path::PathBuf,
+        /// Whether the file is open with an exclusive lock: opened with
+        /// `MODE_NEWFILE`, or changed to it by `ChangeMode` -- see
+        /// [`crate::doslock`]'s module docs.
+        exclusive: bool,
+    },
     /// The `Input()` default handle: reads come from host stdin.
     Stdin,
     /// The `Output()` default handle. Writes to this handle are
@@ -909,12 +917,28 @@ impl DosState {
         amiga_path: String,
         access_mode: i32,
     ) -> Result<u32, i32> {
-        let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
-        let file = open_host_file_for_mode(vfs, &host_path, access_mode)?;
+        let handle = self.open_host_file(host_path, amiga_path, access_mode)?;
         let addr = self.alloc_file_handle(heap, mem, false)?;
-        self.handles
-            .insert(addr, HostHandle::HostFile(file, amiga_path, host_path));
+        self.handles.insert(addr, handle);
         Ok(bptr_from_addr(addr))
+    }
+
+    /// Opens a host file per `access_mode`, unless it is already open with
+    /// an exclusive lock.
+    fn open_host_file(
+        &self,
+        host_path: std::path::PathBuf,
+        amiga_path: String,
+        access_mode: i32,
+    ) -> Result<HostHandle, i32> {
+        let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
+        self.check_not_in_use(&host_path)?;
+        Ok(HostHandle::HostFile {
+            file: open_host_file_for_mode(vfs, &host_path, access_mode)?,
+            amiga_path,
+            host_path,
+            exclusive: access_mode == MODE_NEWFILE,
+        })
     }
 
     /// Resolves a packet-level `(parent lock, relative name)` pair down
@@ -1018,7 +1042,7 @@ impl DosState {
     /// `fh_Arg1`, per [`Self::alloc_file_handle`]). This just resolves
     /// `name` relative to `parent_lock_addr` (via [`Self::combine_lock_path`]),
     /// opens the host file per `access_mode` (via
-    /// [`open_host_file_for_mode`], the same helper [`Self::open_resolved`]
+    /// [`Self::open_host_file`], the same helper [`Self::open_resolved`]
     /// uses), and registers it in `self.handles` keyed by `fh_addr` --
     /// exactly what every other packet/LVO handler already looks up by.
     pub fn open_into_handle(
@@ -1038,11 +1062,8 @@ impl DosState {
         let resolved = vfs
             .resolve_with_amiga_path(&combined, resolve_mode)
             .map_err(|e| map_vfs_error(&e))?;
-        let file = open_host_file_for_mode(vfs, &resolved.host_path, access_mode)?;
-        self.handles.insert(
-            fh_addr,
-            HostHandle::HostFile(file, resolved.amiga_path, resolved.host_path),
-        );
+        let handle = self.open_host_file(resolved.host_path, resolved.amiga_path, access_mode)?;
+        self.handles.insert(fh_addr, handle);
         Ok(())
     }
 
@@ -1078,11 +1099,9 @@ impl DosState {
     /// semantics would destroy data for no reason a real filesystem
     /// would ever have. This always opens the existing file read+write
     /// (falling back to read-only) via [`Self::open_resolved`]'s
-    /// `MODE_OLDFILE` branch, for both access modes -- reading the
-    /// autodoc's "NEWFILE-like" wording as describing the resulting
-    /// handle's nominal access-mode *label* (which this runtime doesn't
-    /// track per-[`HostHandle`] at all -- there's no field to set either
-    /// way), not a license to re-create an already-locked file.
+    /// `MODE_OLDFILE` branch, for both access modes. A handle opened from
+    /// an `EXCLUSIVE_LOCK` is exclusive, as a `MODE_NEWFILE` one is, so
+    /// the file is in use until it is closed.
     pub fn open_from_lock(
         &mut self,
         heap: &mut GuestHeap,
@@ -1094,11 +1113,16 @@ impl DosState {
             .get(&lock_addr)
             .ok_or(ERROR_INVALID_LOCK)?
             .clone();
-        let result = self.open_resolved(heap, mem, entry.host_path, entry.amiga_path, MODE_OLDFILE);
-        if result.is_ok() {
-            self.unlock(heap, lock_addr);
+        let bptr =
+            self.open_resolved(heap, mem, entry.host_path, entry.amiga_path, MODE_OLDFILE)?;
+        if entry.access == crate::doslock::EXCLUSIVE_LOCK
+            && let Some(HostHandle::HostFile { exclusive, .. }) =
+                self.handles.get_mut(&addr_from_bptr(bptr))
+        {
+            *exclusive = true;
         }
-        result
+        self.unlock(heap, lock_addr);
+        Ok(bptr)
     }
 
     /// Opens `host_path` directly (no `Vfs` resolution at all) and
@@ -1140,11 +1164,12 @@ impl DosState {
         let addr = self.alloc_file_handle(heap, mem, false)?;
         self.handles.insert(
             addr,
-            HostHandle::HostFile(
+            HostHandle::HostFile {
                 file,
-                host_path.to_string_lossy().into_owned(),
-                host_path.to_path_buf(),
-            ),
+                amiga_path: host_path.to_string_lossy().into_owned(),
+                host_path: host_path.to_path_buf(),
+                exclusive: false,
+            },
         );
         Ok(bptr_from_addr(addr))
     }
@@ -1286,7 +1311,7 @@ impl DosState {
         match self.handles.get_mut(&addr) {
             Some(HostHandle::Pipe { .. }) => unreachable!("handled above"),
             Some(HostHandle::Device { .. }) => unreachable!("handled above"),
-            Some(HostHandle::HostFile(f, _, _)) => {
+            Some(HostHandle::HostFile { file: f, .. }) => {
                 let mut buf = vec![0u8; len];
                 let n = f.read(&mut buf).map_err(|e| map_io_error(&e))?;
                 buf.truncate(n);
@@ -1335,7 +1360,9 @@ impl DosState {
         match self.handles.get_mut(&addr) {
             Some(HostHandle::Pipe { .. }) => unreachable!("handled above"),
             Some(HostHandle::Device { .. }) => unreachable!("handled above"),
-            Some(HostHandle::HostFile(f, _, host_path)) => f
+            Some(HostHandle::HostFile {
+                file: f, host_path, ..
+            }) => f
                 .write(data)
                 .map_err(|e| write_error(self.vfs.as_ref(), host_path, &e)),
             Some(HostHandle::Stdin) | Some(HostHandle::Stdout) => Err(ERROR_ACTION_NOT_KNOWN),
@@ -1376,7 +1403,7 @@ impl DosState {
             return done;
         }
         match self.handles.get_mut(&addr) {
-            Some(HostHandle::HostFile(f, _, _)) => {
+            Some(HostHandle::HostFile { file: f, .. }) => {
                 let old = f.stream_position().map_err(|_| ERROR_SEEK_ERROR)? as i64;
                 let len = f.metadata().map_err(|_| ERROR_SEEK_ERROR)?.len() as i64;
                 let target = match offset_mode {
@@ -1417,7 +1444,9 @@ impl DosState {
             return done;
         }
         match self.handles.get_mut(&addr) {
-            Some(HostHandle::HostFile(f, _, host_path)) => {
+            Some(HostHandle::HostFile {
+                file: f, host_path, ..
+            }) => {
                 let old_pos = f.stream_position().map_err(|_| ERROR_SEEK_ERROR)? as i64;
                 let len = f.metadata().map_err(|_| ERROR_SEEK_ERROR)?.len() as i64;
                 let target = match offset_mode {
@@ -1503,7 +1532,7 @@ impl DosState {
     /// handles (stdin/stdout aren't Amiga path-backed objects at all).
     pub fn name_from_fh(&self, addr: u32) -> Result<String, i32> {
         match self.handles.get(&addr) {
-            Some(HostHandle::HostFile(_, amiga_path, _)) => Ok(amiga_path.clone()),
+            Some(HostHandle::HostFile { amiga_path, .. }) => Ok(amiga_path.clone()),
             Some(HostHandle::Device { path, .. }) => Ok(path.clone()),
             Some(HostHandle::Stdin)
             | Some(HostHandle::Stdout)
@@ -3764,6 +3793,34 @@ mod tests {
             !dos.locks.contains_key(&lock_addr),
             "a successful OpenFromLock must relinquish the lock"
         );
+    }
+
+    #[test]
+    fn open_from_lock_on_an_exclusive_lock_gives_an_exclusive_handle() {
+        let tmp = TempDir::new("openfromlock_exclusive");
+        fs::write(tmp.path().join("f.txt"), b"hello").unwrap();
+        fs::write(tmp.path().join("g.txt"), b"hello").unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let mut open_from = |dos: &mut DosState, name: &str, access: i32| {
+            let lock = dos.lock(&mut heap, &mut mem, name, access).unwrap();
+            dos.open_from_lock(&mut heap, &mut mem, addr_from_bptr(lock))
+                .expect("open_from_lock should succeed")
+        };
+        let exclusive = open_from(&mut dos, "SYS:f.txt", crate::doslock::EXCLUSIVE_LOCK);
+        open_from(&mut dos, "SYS:g.txt", crate::doslock::SHARED_LOCK);
+
+        assert_eq!(
+            dos.open(&mut heap, &mut mem, "SYS:f.txt", MODE_OLDFILE),
+            Err(ERROR_OBJECT_IN_USE),
+            "the exclusive lock's file is in use"
+        );
+        dos.open(&mut heap, &mut mem, "SYS:g.txt", MODE_OLDFILE)
+            .expect("the shared lock's file is not");
+        assert!(dos.close(&mut heap, addr_from_bptr(exclusive)));
+        dos.open(&mut heap, &mut mem, "SYS:f.txt", MODE_OLDFILE)
+            .expect("a closed file is not in use");
     }
 
     #[test]

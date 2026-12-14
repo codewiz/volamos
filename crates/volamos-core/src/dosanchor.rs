@@ -81,7 +81,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
-use crate::dosfile::{DosState, ERROR_OBJECT_NOT_FOUND, map_io_error};
+use crate::dosfile::{DosState, ERROR_OBJECT_IN_USE, ERROR_OBJECT_NOT_FOUND, map_io_error};
 use crate::doslock::{ERROR_NO_MORE_ENTRIES, FIB_SIZE, SHARED_LOCK, fill_fib};
 use crate::dospattern::{self, Node};
 use crate::guestmem::{GuestHeap, addr_from_bptr, read_c_string};
@@ -386,10 +386,20 @@ fn lock_dir(
 ) -> Result<(u32, u32, PathBuf), i32> {
     let bptr = dos
         .lock(heap, mem, amiga_path, SHARED_LOCK)
-        .map_err(|_| ERROR_OBJECT_NOT_FOUND)?;
+        .map_err(lock_error)?;
     let addr = addr_from_bptr(bptr);
     let host_path = dos.locks.get(&addr).expect("just locked").host_path.clone();
     Ok((bptr, addr, host_path))
+}
+
+/// What `MatchFirst` reports for `code`, the error of a failed `Lock`: that
+/// the object is in use, or else that there is none.
+fn lock_error(code: i32) -> i32 {
+    if code == ERROR_OBJECT_IN_USE {
+        code
+    } else {
+        ERROR_OBJECT_NOT_FOUND
+    }
 }
 
 fn match_first(
@@ -438,7 +448,7 @@ fn match_first(
     if !has_wild {
         let bptr = dos
             .lock(heap, mem, &pat_str, SHARED_LOCK)
-            .map_err(|_| ERROR_OBJECT_NOT_FOUND)?;
+            .map_err(lock_error)?;
         let addr = addr_from_bptr(bptr);
         let entry = dos.locks.get(&addr).expect("just locked").clone();
         let device = dos.is_device_lock(addr);
@@ -1149,6 +1159,33 @@ mod tests {
         let ap = alloc_ap(&mut heap, &mut mem, 0);
         let err = match_first(&mut heap, &mut mem, &mut dos, b"SYS:missing.txt", ap).unwrap_err();
         assert_eq!(err, ERROR_OBJECT_NOT_FOUND);
+    }
+
+    #[test]
+    fn an_object_that_cannot_be_locked_is_in_use_or_not_found() {
+        let tmp = TempDir::new("match-in-use");
+        let (mut heap, mut mem, mut dos) = setup(tmp.path());
+        let ap = alloc_ap(&mut heap, &mut mem, 0);
+        dos.open(
+            &mut heap,
+            &mut mem,
+            "SYS:log.txt",
+            crate::dosfile::MODE_NEWFILE,
+        )
+        .unwrap();
+        for (pattern, error) in [
+            (&b"SYS:log.txt"[..], ERROR_OBJECT_IN_USE),
+            (b"SYS:log.txt/#?", ERROR_OBJECT_IN_USE),
+            (b"SYS:nodir/log.txt", ERROR_OBJECT_NOT_FOUND),
+            (b"SYS:nodir/#?", ERROR_OBJECT_NOT_FOUND),
+        ] {
+            assert_eq!(
+                match_first(&mut heap, &mut mem, &mut dos, pattern, ap),
+                Err(error),
+                "{}",
+                String::from_utf8_lossy(pattern)
+            );
+        }
     }
 
     #[test]
