@@ -476,6 +476,26 @@ pub static BSDSOCKET_LVOS: &[LvoEntry] = &[
         ],
         private: false,
     },
+    // The interface list and query calls, offsets and registers from the
+    // NDK's bsdsocket_lib.sfd.
+    LvoEntry {
+        name: "ReleaseInterfaceList",
+        lvo: -456,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "ObtainInterfaceList",
+        lvo: -462,
+        args: &[],
+        private: false,
+    },
+    LvoEntry {
+        name: "QueryInterfaceTagList",
+        lvo: -468,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
     // The address helpers, offsets and registers from the NDK's
     // bsdsocket_lib.sfd.
     LvoEntry {

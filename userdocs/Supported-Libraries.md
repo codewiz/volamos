@@ -735,8 +735,9 @@ error codes and messages).
   which reads the tags it knows by value (`SBTM_GETVAL`) as well as by
   reference. The `SBTC_HAVE_*` tags, which a program asks before calling an
   extension, say `1` for `SBTC_HAVE_LOCAL_DATABASE_API`,
-  `SBTC_HAVE_GETHOSTADDR_R_API` and `SBTC_HAVE_ADDRESS_CONVERSION_API`, and
-  `0` for the others: the interface and DNS APIs are not implemented.
+  `SBTC_HAVE_GETHOSTADDR_R_API`, `SBTC_HAVE_ADDRESS_CONVERSION_API` and
+  `SBTC_HAVE_INTERFACE_API`, and `0` for the others: the DNS API is not
+  implemented.
 - Addresses: `inet_addr`, `inet_aton` and `inet_network` take the 4.3BSD
   forms (`0x7f.1`, `0177.0.0.1`, `10.1.2`); `inet_network` reads each part as
   a byte of the network number, so `192.168.1` is `0x00C0A801`. `inet_pton`
@@ -772,12 +773,38 @@ error codes and messages).
   again. A line with no name or no `port/proto` is skipped, and a file that
   can't be read is an empty database. `getnetent` returns `NULL`, as there
   is no network database, and `setnetent`/`endnetent` do nothing.
+- Interfaces: `ObtainInterfaceList`, `ReleaseInterfaceList` and
+  `QueryInterfaceTagList`, which the autodoc ties to
+  `SBTC_HAVE_INTERFACE_API`. With `--net` they are the host's interfaces that
+  are up and have an IPv4 address (read with `getifaddrs`), with the
+  hardware address and MTU the host gives them; with `--net=loopback` only
+  `lo0` exists, which the list does not name (as in AmiNetXDuo, where the list
+  is of the interfaces added to the stack: it is empty, "no interfaces added
+  yet") but a query by name answers. An interface that has several IPv4
+  addresses is described by its first, where `In_LocalAddr` knows all of them. `QueryInterfaceTagList` answers
+  `IFQ_Address`, `IFQ_NetMask`, `IFQ_BroadcastAddress`,
+  `IFQ_DestinationAddress`, `IFQ_MTU`, `IFQ_HardwareMTU`, `IFQ_State`,
+  `IFQ_AddressBindType` (`lo0`'s is static; the host does not say for its
+  interfaces), `IFQ_Metric`, the two DNS address tags (none known),
+  `IFQ_GetDebugMode` and, for an interface that has one,
+  `IFQ_HardwareAddress`, `IFQ_HardwareAddressSize` and `IFQ_HardwareType`
+  (Ethernet). Every other tag (the SANA-II device behind an interface, its
+  speed and packet counters) leaves its storage as it was, as the autodoc says
+  a value that is not available does. A name that is `NULL` or over 15
+  characters is `EINVAL`, one that is no interface `ENXIO`. macOS keeps a Wi-Fi
+  interface's real hardware address from programs that are not privileged and
+  gives `02:00:00:00:00:00` in its place, which is no address. When the host
+  gives none (that, or a tunnel), volamos makes one up: locally administered
+  (`02:...`), the same on every run for the same host and interface name, and
+  different between interfaces and hosts. `lo0` has none. The calls that change
+  interfaces (`AddInterfaceTagList`, `ConfigureInterfaceTagList`,
+  `RemoveInterface`) are not implemented.
 - `getnetbyname` and `getnetbyaddr` return `NULL`. `ObtainSocket`,
   `ReleaseSocket` and `ReleaseCopyOfSocket` fail with `EOPNOTSUPP`.
 
 Every other vector is an unknown call, as for any library. That includes
-the interface, route and Roadshow data calls, and the packet-level `bpf_*`
-and `mbuf_*` ones; [#604](https://github.com/sidick/volamos/issues/604)
+the interface-changing, route and Roadshow data calls, and the packet-level
+`bpf_*` and `mbuf_*` ones; [#604](https://github.com/sidick/volamos/issues/604)
 lists what is missing.
 
 ## timer.device

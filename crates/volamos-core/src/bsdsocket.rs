@@ -102,6 +102,42 @@ const NETDB_SUCCESS: i32 = 0;
 /// `ERANGE` (BSD value 34): the buffer given to `gethostbyname_r()` or
 /// `gethostbyaddr_r()` is too small for the answer.
 pub const ERANGE: i32 = 34;
+/// `ENXIO` (BSD value 6): `QueryInterfaceTagList()` was given a name that is no
+/// interface.
+pub const ENXIO: i32 = 6;
+/// `ENOBUFS` (BSD value 55): no memory for the answer.
+pub const ENOBUFS: i32 = 55;
+
+// --- <libraries/bsdsocket.h>'s interface query tags (the Roadshow SDK, NDK
+// 3.2), the ones `QueryInterfaceTagList()` answers here, and the values it
+// answers with. Checked against the SDK's `netinclude/libraries/bsdsocket.h`
+// (`IFQ_BASE` TAG_USER+1900 and each tag's offset, `SM_Up` 3, `IFABT_Unknown`
+// 0, `IFABT_Static` 1), its `include/devices/sana2.h` (`S2WireType_Ethernet`
+// 1) and its `sfd/bsdsocket_lib.sfd` (the registers of the three calls).
+const IFQ_BASE: u32 = TAG_USER + 1900;
+const IFQ_HARDWARE_ADDRESS_SIZE: u32 = IFQ_BASE + 3;
+const IFQ_HARDWARE_ADDRESS: u32 = IFQ_BASE + 4;
+const IFQ_MTU: u32 = IFQ_BASE + 5;
+const IFQ_HARDWARE_TYPE: u32 = IFQ_BASE + 7;
+const IFQ_ADDRESS: u32 = IFQ_BASE + 14;
+const IFQ_DESTINATION_ADDRESS: u32 = IFQ_BASE + 15;
+const IFQ_BROADCAST_ADDRESS: u32 = IFQ_BASE + 16;
+const IFQ_NETMASK: u32 = IFQ_BASE + 17;
+const IFQ_METRIC: u32 = IFQ_BASE + 18;
+const IFQ_STATE: u32 = IFQ_BASE + 19;
+const IFQ_ADDRESS_BIND_TYPE: u32 = IFQ_BASE + 20;
+const IFQ_PRIMARY_DNS_ADDRESS: u32 = IFQ_BASE + 22;
+const IFQ_SECONDARY_DNS_ADDRESS: u32 = IFQ_BASE + 23;
+const IFQ_GET_DEBUG_MODE: u32 = IFQ_BASE + 30;
+const IFQ_HARDWARE_MTU: u32 = IFQ_BASE + 34;
+/// `SM_Up`: the interface is ready to receive and transmit.
+const SM_UP: u32 = 3;
+/// `IFABT_Unknown` and `IFABT_Static`, for `IFQ_AddressBindType`.
+const IFABT_UNKNOWN: u32 = 0;
+const IFABT_STATIC: u32 = 1;
+/// `S2WireType_Ethernet`, the SANA-II hardware type of an interface that has
+/// an Ethernet address.
+const S2WIRETYPE_ETHERNET: u32 = 1;
 
 // --- <netdb.h>'s getaddrinfo()/getnameinfo() error codes, their return
 // values rather than an Errno() code.
@@ -188,12 +224,17 @@ const SBTC_RELEASESTRPTR: u32 = 29;
 /// - `SBTC_HAVE_GETHOSTADDR_R_API`: `gethostbyname_r()`, `gethostbyaddr_r()`.
 /// - `SBTC_HAVE_ADDRESS_CONVERSION_API`: `inet_aton()`, `inet_pton()`,
 ///   `inet_ntop()`, `In_LocalAddr()` and `In_CanForward()`.
+/// - `SBTC_HAVE_INTERFACE_API`: `ObtainInterfaceList()`,
+///   `ReleaseInterfaceList()` and `QueryInterfaceTagList()`, which the
+///   autodoc ties to this tag. The calls that change interfaces
+///   (`AddInterfaceTagList()`, `ConfigureInterfaceTagList()`,
+///   `RemoveInterface()`) are not implemented, and stop the run if called.
 ///
-/// Not yet: the interface and DNS APIs, and the rest, which this library does
-/// not have at all.
+/// Not yet: the DNS API, and the rest, which this library does not have at
+/// all.
 const SBTC_HAVE_TAGS: [(u32, bool); 11] = [
     (41, false), // SBTC_HAVE_ROUTING_API
-    (47, false), // SBTC_HAVE_INTERFACE_API
+    (47, true),  // SBTC_HAVE_INTERFACE_API
     (50, false), // SBTC_HAVE_MONITORING_API
     (53, false), // SBTC_HAVE_STATUS_API
     (54, false), // SBTC_HAVE_DNS_API
@@ -503,6 +544,10 @@ pub struct BsdSocketState {
     /// allocation holding the `struct addrinfo`, its `sockaddr_in` and its
     /// canonical name, so a caller may free a list or any tail of it.
     addrinfo_nodes: HashSet<u32>,
+    /// The `struct List`s [`obtain_interface_list_handler`] handed out and
+    /// [`release_interface_list_handler`] hasn't freed yet: each is one
+    /// guest allocation holding the list, its nodes and their names.
+    interface_lists: HashSet<u32>,
     /// Guest heap address of the `gai_strerror()` messages, allocated on
     /// first use and kept for the library's lifetime.
     gai_messages: Option<u32>,
@@ -558,6 +603,7 @@ impl BsdSocketState {
             event_cursor: -1,
             access: NetAccess::Host,
             addrinfo_nodes: HashSet::new(),
+            interface_lists: HashSet::new(),
             gai_messages: None,
         }
     }
@@ -3507,6 +3553,194 @@ fn setnetent_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
     Ok(())
 }
 
+/// Every interface the guest can ask about by name: `lo0` alone with
+/// [`NetAccess::Loopback`], the host's interfaces that are up and have an
+/// IPv4 address otherwise ([`crate::netif::host_interfaces`]).
+fn guest_interfaces(access: NetAccess) -> Vec<crate::netif::NetInterface> {
+    match access {
+        NetAccess::Loopback => vec![crate::netif::loopback_interface()],
+        NetAccess::Host => crate::netif::host_interfaces(),
+    }
+}
+
+/// The interfaces `ObtainInterfaceList()` names: those of [`guest_interfaces`]
+/// that are not loopback, as the list of AmiNetXDuo, whose source the call
+/// follows, has the interfaces that were added to the stack, and `lo0` is not
+/// added to it; it can still be asked about by name. So with only the loopback
+/// interface the list is empty, "if no interfaces have been added yet" in the
+/// autodoc's words.
+fn listed_interfaces(access: NetAccess) -> Vec<crate::netif::NetInterface> {
+    guest_interfaces(access)
+        .into_iter()
+        .filter(|i| i.address.octets()[0] != 127)
+        .collect()
+}
+
+/// `ObtainInterfaceList()`. `D0` = a `struct List*` whose nodes have the
+/// interfaces' names in `ln_Name`, or `NULL` with `Errno()` `ENOBUFS` if there
+/// is no memory for it; an empty list if there are no interfaces
+/// ([`listed_interfaces`]). One guest block holds the list (16 bytes), the
+/// nodes (16 each) and the names (16 each, the longest a name can be), which
+/// [`release_interface_list_handler`] frees.
+fn obtain_interface_list_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let interfaces = listed_interfaces(ctx.bsdsocket.access);
+    let n = interfaces.len() as u32;
+    let Ok(list) = ctx.heap.alloc(&mut *ctx.mem, 16 + n * 16 + n * 16) else {
+        ctx.bsdsocket.set_errno(ctx.mem, ENOBUFS);
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    };
+    let nodes = list + 16;
+    let names = nodes + n * 16;
+    // struct List: lh_Head, lh_Tail (always 0), lh_TailPred, lh_Type, pad.
+    // An empty list's head points at its own lh_Tail and its tail-pred at its
+    // own lh_Head.
+    ctx.mem
+        .write_u32(list, if n > 0 { nodes } else { list + 4 });
+    ctx.mem.write_u32(list + 4, 0);
+    ctx.mem
+        .write_u32(list + 8, if n > 0 { nodes + (n - 1) * 16 } else { list });
+    ctx.mem.write_u8(list + 12, 0); // NT_UNKNOWN
+    ctx.mem.write_u8(list + 13, 0); // the pad byte
+    for (i, interface) in interfaces.iter().enumerate() {
+        let (i, node) = (i as u32, nodes + i as u32 * 16);
+        let name = names + i * 16;
+        // struct Node: ln_Succ, ln_Pred, ln_Type, ln_Pri, ln_Name.
+        ctx.mem
+            .write_u32(node, if i + 1 < n { node + 16 } else { list + 4 });
+        ctx.mem
+            .write_u32(node + 4, if i > 0 { node - 16 } else { list });
+        ctx.mem.write_u8(node + 8, 0);
+        ctx.mem.write_u8(node + 9, 0);
+        ctx.mem.write_u32(node + 10, name);
+        crate::guestmem::write_c_string(ctx.mem, name, interface.name.as_bytes());
+    }
+    ctx.bsdsocket.interface_lists.insert(list);
+    ctx.cpu.set_data_register(DataRegister(0), list);
+    Ok(())
+}
+
+/// `ReleaseInterfaceList(list)`, `list` in `A0`: frees a list
+/// [`obtain_interface_list_handler`] made. `NULL`, and anything else that is
+/// not such a list, does nothing.
+fn release_interface_list_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let list = ctx.cpu.address_register(AddressRegister(0));
+    if ctx.bsdsocket.interface_lists.remove(&list) {
+        let _ = ctx.heap.free(list);
+    }
+    Ok(())
+}
+
+/// `QueryInterfaceTagList(name, tags)`, `name` in `A0` and `tags` in `A1`.
+/// `D0` = 0, or -1 with `Errno()` `EINVAL` for a `NULL` or longer than 15 byte
+/// name and `ENXIO` for one that is no interface ([`guest_interfaces`]).
+/// Each tag's `ti_Data` is where its answer goes, as the autodoc has it; what
+/// the answer is for the host's interface or `lo0` is [`IFQ_BASE`]'s tags, and
+/// every other tag, and the answers there is nothing to give (the SANA-II
+/// device behind the interface, the packet counters), leave their storage as
+/// it was, as the autodoc says unavailable values do.
+fn query_interface_tag_list_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let name_ptr = ctx.cpu.address_register(AddressRegister(0));
+    let mut tags = ctx.cpu.address_register(AddressRegister(1));
+    let fail = |ctx: &mut HandlerContext<'_, C>, errno: i32| {
+        ctx.bsdsocket.set_errno(ctx.mem, errno);
+        ctx.cpu.set_data_register(DataRegister(0), 0xFFFF_FFFF);
+    };
+    if name_ptr == 0 {
+        fail(ctx, EINVAL);
+        return Ok(());
+    }
+    let name = crate::guestmem::read_c_string(ctx.mem, name_ptr);
+    if name.len() > 15 {
+        fail(ctx, EINVAL);
+        return Ok(());
+    }
+    let Some(interface) = guest_interfaces(ctx.bsdsocket.access)
+        .into_iter()
+        .find(|i| i.name.as_bytes() == name.as_slice())
+    else {
+        fail(ctx, ENXIO);
+        return Ok(());
+    };
+
+    // A bound on the tags walked: a list that loops back on itself (TAG_MORE)
+    // is the guest's error, and not to hang the host.
+    for _ in 0..4096 {
+        if tags == 0 {
+            break;
+        }
+        let tag = ctx.mem.read_u32(tags);
+        let data = ctx.mem.read_u32(tags.wrapping_add(4));
+        match tag {
+            TAG_DONE => break,
+            TAG_IGNORE => tags = tags.wrapping_add(8),
+            TAG_MORE => tags = data,
+            TAG_SKIP => tags = tags.wrapping_add(8).wrapping_add(data.wrapping_mul(8)),
+            _ => {
+                answer_interface_tag(ctx.mem, &interface, tag, data);
+                tags = tags.wrapping_add(8);
+            }
+        }
+    }
+    ctx.cpu.set_data_register(DataRegister(0), 0);
+    Ok(())
+}
+
+/// Stores the answer to the `IFQ_*` tag `tag` for `interface` where `data`
+/// (the tag's `ti_Data`) points, if there is an answer and somewhere to put it.
+fn answer_interface_tag(
+    mem: &mut dyn AddressSpace,
+    interface: &crate::netif::NetInterface,
+    tag: u32,
+    data: u32,
+) {
+    if data == 0 {
+        return;
+    }
+    let sockaddr = |mem: &mut dyn AddressSpace, ip: Ipv4Addr| {
+        write_sockaddr_in(mem, data, SocketAddrV4::new(ip, 0));
+    };
+    match tag {
+        IFQ_HARDWARE_ADDRESS_SIZE if interface.hardware.is_some() => mem.write_u32(data, 48),
+        IFQ_HARDWARE_ADDRESS => {
+            if let Some(mac) = interface.hardware {
+                for (k, &b) in mac.iter().enumerate() {
+                    mem.write_u8(data.wrapping_add(k as u32), b);
+                }
+            }
+        }
+        IFQ_HARDWARE_TYPE if interface.hardware.is_some() => {
+            mem.write_u32(data, S2WIRETYPE_ETHERNET)
+        }
+        IFQ_MTU | IFQ_HARDWARE_MTU => mem.write_u32(data, interface.mtu),
+        IFQ_ADDRESS => sockaddr(mem, interface.address),
+        IFQ_NETMASK => sockaddr(mem, interface.netmask),
+        IFQ_BROADCAST_ADDRESS => sockaddr(mem, interface.broadcast),
+        // No point-to-point partner, and no name server known to the interface.
+        IFQ_DESTINATION_ADDRESS | IFQ_PRIMARY_DNS_ADDRESS | IFQ_SECONDARY_DNS_ADDRESS => {
+            sockaddr(mem, Ipv4Addr::UNSPECIFIED);
+        }
+        IFQ_METRIC | IFQ_GET_DEBUG_MODE => mem.write_u32(data, 0),
+        // Only interfaces that are up are modelled.
+        IFQ_STATE => mem.write_u32(data, SM_UP),
+        IFQ_ADDRESS_BIND_TYPE => mem.write_u32(
+            data,
+            if interface.address_is_static {
+                IFABT_STATIC
+            } else {
+                IFABT_UNKNOWN
+            },
+        ),
+        _ => {}
+    }
+}
+
 /// The IPv4 networks the guest's interfaces are on: `lo0` alone with
 /// [`NetAccess::Loopback`], the host's interfaces otherwise
 /// ([`crate::netif`]).
@@ -4844,6 +5078,12 @@ pub fn register_bsdsocket_handlers<C: Cpu + 'static>(
     reg!("getaddrinfo", getaddrinfo_handler::<C>);
     reg!("gai_strerror", gai_strerror_handler::<C>);
     reg!("getnameinfo", getnameinfo_handler::<C>);
+    reg!("ObtainInterfaceList", obtain_interface_list_handler::<C>);
+    reg!("ReleaseInterfaceList", release_interface_list_handler::<C>);
+    reg!(
+        "QueryInterfaceTagList",
+        query_interface_tag_list_handler::<C>
+    );
     reg!("In_LocalAddr", in_localaddr_handler::<C>);
     reg!("In_CanForward", in_canforward_handler::<C>);
     reg!("getservent", getservent_handler::<C>);
@@ -9106,7 +9346,7 @@ mod tests {
             (59, 1),
             (69, 1),
             (60, 1),
-            (47, 0),
+            (47, 1),
             (54, 0),
             (67, 0),
             (41, 0),
@@ -9246,5 +9486,274 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- ObtainInterfaceList(), ReleaseInterfaceList() and QueryInterfaceTagList() ---
+
+    /// A guest `program` (A6 = the library base) run with `access`; its `D0` and
+    /// the runtime.
+    fn run_guest(
+        words: &[u16],
+        access: NetAccess,
+        setup: impl FnOnce(&mut FlatMemory),
+    ) -> (i32, Runtime<M68kCpu>) {
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load_words(&mut mem, entry, words);
+        setup(&mut mem);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x400,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.enable_bsdsocket(access);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        (code, rt)
+    }
+
+    /// The names in the `struct List` at `list`, walking it forwards and checking
+    /// each node's back pointer.
+    fn interface_list_names(mem: &dyn AddressSpace, list: u32) -> Vec<String> {
+        let mut names = Vec::new();
+        let (mut node, mut prev) = (mem.read_u32(list), list);
+        while mem.read_u32(node) != 0 {
+            assert_eq!(
+                mem.read_u32(node + 4),
+                prev,
+                "ln_Pred of the node at {node:#x}"
+            );
+            names.push(
+                String::from_utf8(crate::guestmem::read_c_string(mem, mem.read_u32(node + 10)))
+                    .unwrap(),
+            );
+            prev = node;
+            node = mem.read_u32(node);
+        }
+        assert_eq!(node, list + 4, "the list ends at its lh_Tail");
+        assert_eq!(mem.read_u32(list + 8), prev, "lh_TailPred is the last node");
+        names
+    }
+
+    fn obtain_interface_list(access: NetAccess) -> (u32, Runtime<M68kCpu>) {
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        words.extend_from_slice(&jsr_disp16_a6(-462)); // ObtainInterfaceList() -> D0
+        words.push(RTS);
+        let (list, rt) = run_guest(&words, access, |_| {});
+        (list as u32, rt)
+    }
+
+    #[test]
+    fn end_to_end_the_interface_list_is_empty_with_only_the_loopback_interface() {
+        let (list, rt) = obtain_interface_list(NetAccess::Loopback);
+        assert_ne!(list, 0);
+        // An empty list: its head is its own lh_Tail, its tail-pred its own head.
+        assert_eq!(rt.memory().read_u32(list), list + 4);
+        assert_eq!(rt.memory().read_u32(list + 8), list);
+        assert_eq!(
+            interface_list_names(rt.memory(), list),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn end_to_end_the_interface_list_names_the_hosts_interfaces_but_not_loopback() {
+        let (list, rt) = obtain_interface_list(NetAccess::Host);
+        let expected: Vec<String> = listed_interfaces(NetAccess::Host)
+            .into_iter()
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(interface_list_names(rt.memory(), list), expected);
+        assert!(
+            !expected.iter().any(|n| n.starts_with("lo")),
+            "{expected:?}"
+        );
+    }
+
+    #[test]
+    fn end_to_end_releaseinterfacelist_frees_a_list_once_and_ignores_the_rest() {
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        words.extend_from_slice(&jsr_disp16_a6(-462)); // ObtainInterfaceList() -> D0
+        words.push(0x2600); // move.l d0,d3
+        for _ in 0..2 {
+            // ReleaseInterfaceList(list), twice: the second finds nothing.
+            words.extend_from_slice(&[0x2043]); // movea.l d3,a0
+            words.extend_from_slice(&jsr_disp16_a6(-456));
+        }
+        push_move_imm_a(&mut words, 0, 0); // and ReleaseInterfaceList(NULL)
+        words.extend_from_slice(&jsr_disp16_a6(-456));
+        push_move_imm_a(&mut words, 0, 0x1_9000); // and a pointer that is no list
+        words.extend_from_slice(&jsr_disp16_a6(-456));
+        words.push(RTS);
+        let (_, mut rt) = run_guest(&words, NetAccess::Loopback, |_| {});
+        assert!(
+            rt.bsdsocket_state_mut().interface_lists.is_empty(),
+            "the list was released"
+        );
+    }
+
+    const IFQ_TEST_TAGS: u32 = 0x1_8000;
+    const IFQ_TEST_OUT: u32 = 0x1_9000;
+    const NOT_ANSWERED: u32 = 0xDEAD_BEEF;
+
+    /// `QueryInterfaceTagList(name, tags)` with the `(tag, slot)` pairs asking
+    /// for their answers in slots of [`IFQ_TEST_OUT`] (16 bytes each, set to
+    /// [`NOT_ANSWERED`] first); `D0`, or `Errno()` after it if `then_errno`,
+    /// and the runtime.
+    fn query_interface(
+        access: NetAccess,
+        name: Option<&[u8]>,
+        asks: &[u32],
+        then_errno: bool,
+    ) -> (i32, Runtime<M68kCpu>) {
+        let name_at = 0x1_8800;
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_a(&mut words, 0, if name.is_some() { name_at } else { 0 });
+        push_move_imm_a(&mut words, 1, IFQ_TEST_TAGS);
+        words.extend_from_slice(&jsr_disp16_a6(-468)); // QueryInterfaceTagList()
+        if then_errno {
+            words.extend_from_slice(&jsr_disp16_a6(-162)); // Errno()
+        }
+        words.push(RTS);
+        run_guest(&words, access, |mem| {
+            for (i, &tag) in asks.iter().enumerate() {
+                let slot = IFQ_TEST_OUT + i as u32 * 16;
+                mem.write_u32(IFQ_TEST_TAGS + i as u32 * 8, tag);
+                mem.write_u32(IFQ_TEST_TAGS + i as u32 * 8 + 4, slot);
+                for w in 0..4 {
+                    mem.write_u32(slot + w * 4, NOT_ANSWERED);
+                }
+            }
+            mem.write_u32(IFQ_TEST_TAGS + asks.len() as u32 * 8, TAG_DONE);
+            if let Some(name) = name {
+                crate::guestmem::write_c_string(mem, name_at, name);
+            }
+        })
+    }
+
+    /// The answer slot of the `i`th tag asked for.
+    fn ifq_slot(i: u32) -> u32 {
+        IFQ_TEST_OUT + i * 16
+    }
+
+    fn sockaddr_in_at(mem: &dyn AddressSpace, at: u32) -> (u8, u8, Ipv4Addr) {
+        (
+            mem.read_u8(at),
+            mem.read_u8(at + 1),
+            Ipv4Addr::from(mem.read_u32(at + 4)),
+        )
+    }
+
+    #[test]
+    fn end_to_end_queryinterfacetaglist_describes_lo0() {
+        let asks = [
+            IFQ_ADDRESS,
+            IFQ_NETMASK,
+            IFQ_BROADCAST_ADDRESS,
+            IFQ_DESTINATION_ADDRESS,
+            IFQ_MTU,
+            IFQ_HARDWARE_MTU,
+            IFQ_STATE,
+            IFQ_ADDRESS_BIND_TYPE,
+            IFQ_METRIC,
+            IFQ_HARDWARE_ADDRESS_SIZE,
+            IFQ_HARDWARE_ADDRESS,
+            IFQ_HARDWARE_TYPE,
+            IFQ_BASE + 8, // IFQ_PacketsReceived: nothing to give
+            IFQ_PRIMARY_DNS_ADDRESS,
+        ];
+        let (code, rt) = query_interface(NetAccess::Loopback, Some(b"lo0"), &asks, false);
+        assert_eq!(code, 0);
+        let mem = rt.memory();
+        let sa = |i| sockaddr_in_at(mem, ifq_slot(i));
+        assert_eq!(
+            sa(0),
+            (16, 2, Ipv4Addr::LOCALHOST),
+            "IFQ_Address: sin_len, AF_INET, 127.0.0.1"
+        );
+        assert_eq!(sa(1).2, Ipv4Addr::new(255, 0, 0, 0), "IFQ_NetMask");
+        assert_eq!(sa(2).2, Ipv4Addr::UNSPECIFIED, "no broadcast address");
+        assert_eq!(sa(3).2, Ipv4Addr::UNSPECIFIED, "no point-to-point partner");
+        assert_eq!(mem.read_u32(ifq_slot(4)), 16384, "IFQ_MTU");
+        assert_eq!(mem.read_u32(ifq_slot(5)), 16384, "IFQ_HardwareMTU");
+        assert_eq!(mem.read_u32(ifq_slot(6)), SM_UP, "IFQ_State");
+        assert_eq!(
+            mem.read_u32(ifq_slot(7)),
+            IFABT_STATIC,
+            "lo0's address does not change"
+        );
+        assert_eq!(mem.read_u32(ifq_slot(8)), 0, "IFQ_Metric");
+        // lo0 has no hardware address: the answers to those are left as they were.
+        for i in [9, 10, 11, 12] {
+            assert_eq!(mem.read_u32(ifq_slot(i)), NOT_ANSWERED, "tag {i}");
+        }
+        assert_eq!(sa(13).2, Ipv4Addr::UNSPECIFIED, "no name server known");
+    }
+
+    #[test]
+    fn end_to_end_queryinterfacetaglist_answers_for_the_hosts_own_interface() {
+        // The first interface the list names, if the host has one up with an
+        // IPv4 address that is not loopback: what the model says is what the
+        // guest is told, hardware address included.
+        let Some(own) = listed_interfaces(NetAccess::Host).into_iter().next() else {
+            return;
+        };
+        let asks = [
+            IFQ_ADDRESS,
+            IFQ_NETMASK,
+            IFQ_MTU,
+            IFQ_HARDWARE_ADDRESS_SIZE,
+            IFQ_HARDWARE_ADDRESS,
+            IFQ_HARDWARE_TYPE,
+        ];
+        let (code, rt) = query_interface(NetAccess::Host, Some(own.name.as_bytes()), &asks, false);
+        assert_eq!(code, 0, "{own:?}");
+        let mem = rt.memory();
+        assert_eq!(sockaddr_in_at(mem, ifq_slot(0)).2, own.address);
+        assert_eq!(sockaddr_in_at(mem, ifq_slot(1)).2, own.netmask);
+        assert_eq!(mem.read_u32(ifq_slot(2)), own.mtu);
+        match own.hardware {
+            Some(mac) => {
+                assert_eq!(
+                    mem.read_u32(ifq_slot(3)),
+                    48,
+                    "an Ethernet address is 48 bits"
+                );
+                let got: Vec<u8> = (0..6).map(|k| mem.read_u8(ifq_slot(4) + k)).collect();
+                assert_eq!(got, mac);
+                assert_eq!(mem.read_u32(ifq_slot(5)), S2WIRETYPE_ETHERNET);
+            }
+            None => {
+                for i in [3, 4, 5] {
+                    assert_eq!(mem.read_u32(ifq_slot(i)), NOT_ANSWERED, "tag {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn end_to_end_queryinterfacetaglist_fails_for_a_bad_name() {
+        // NULL and a name longer than 15 characters can name nothing: EINVAL;
+        // another name is ENXIO. The result is -1 each time.
+        let long = vec![b'x'; 16];
+        for (name, errno) in [
+            (None, EINVAL),
+            (Some(long.as_slice()), EINVAL),
+            (Some(b"nosuch0".as_slice()), ENXIO),
+        ] {
+            let (code, _) = query_interface(NetAccess::Loopback, name, &[IFQ_MTU], false);
+            assert_eq!(code, -1, "{name:?}");
+            let (e, _) = query_interface(NetAccess::Loopback, name, &[IFQ_MTU], true);
+            assert_eq!(e, errno, "{name:?}");
+        }
+        // And a name that is an interface of the host, only in host mode: lo0
+        // is the one interface a loopback-only guest has.
+        let (code, _) = query_interface(NetAccess::Loopback, Some(b"en0"), &[IFQ_MTU], false);
+        assert_eq!(code, -1);
     }
 }
