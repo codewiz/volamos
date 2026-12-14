@@ -2108,31 +2108,38 @@ fn inet_ntoa_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 
 /// `inet_addr(cp)`. `D0` = the parsed IPv4 address as a big-endian
 /// `ULONG` (network byte order, matching `struct in_addr`'s own
-/// `s_addr`), or `0xFFFFFFFF` (`INADDR_NONE`) if `cp` doesn't parse as a
-/// dotted-decimal address.
+/// `s_addr`), or `0xFFFFFFFF` (`INADDR_NONE`) if `cp` is `NULL` or no
+/// address in [`parse_inet_aton`]'s 4.3BSD forms (`"0x7f.1"`, `"0177.0.0.1"`,
+/// `"10.1.2"`), as AmiNetXDuo's `inet_addr()` reads it.
 fn inet_addr_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let cp_ptr = ctx.cpu.address_register(AddressRegister(0));
-    let bytes = crate::guestmem::read_c_string(ctx.mem, cp_ptr);
-    let text = String::from_utf8_lossy(&bytes);
-    let result = match text.parse::<Ipv4Addr>() {
-        Ok(addr) => u32::from(addr),
-        Err(_) => 0xFFFF_FFFF,
-    };
-    ctx.cpu.set_data_register(DataRegister(0), result);
+    let parsed = (cp_ptr != 0)
+        .then(|| parse_inet_aton(&crate::guestmem::read_c_string(ctx.mem, cp_ptr)))
+        .flatten();
+    ctx.cpu
+        .set_data_register(DataRegister(0), parsed.unwrap_or(0xFFFF_FFFF));
     Ok(())
 }
 
-/// `inet_network(cp)`. `D0` = the parsed dotted-decimal address, or
-/// `-1` (`INADDR_NONE`) if `cp` doesn't parse. Real BSD documents
-/// `inet_network`'s result as host byte order (as opposed to
-/// `inet_addr`'s network byte order) -- on a little-endian host those
-/// would genuinely differ, but `m68k` is big-endian, so host order and
-/// network order are the same bit pattern here: this is exactly
-/// [`inet_addr_handler`]'s own parse, confirmed identical against
-/// `bsdsocktest`'s own worked example (`"10.0.0.0"` -> `0x0a000000`,
-/// the same value `inet_addr` would also produce for it).
+/// `inet_network(cp)`. `D0` = the network number `cp` names
+/// ([`parse_inet_network`]: each part a byte, right-aligned, so
+/// `"192.168.1"` is `0x00C0A801`), or `-1` (`INADDR_NONE`) if `cp` is
+/// `NULL` or no such number. Real BSD documents `inet_network`'s result as
+/// host byte order, which on big-endian m68k is the same bit pattern as
+/// network order. A full four-part address reads as [`inet_addr_handler`]'s
+/// does, confirmed against `bsdsocktest`'s own worked example (`"10.0.0.0"`
+/// -> `0x0a000000`).
+/// `"255.255.255.255"` is the valid network number `0xFFFFFFFF`, which is
+/// also the `INADDR_NONE` error return: a caller can't tell them apart, as
+/// with BSD's and AmiNetXDuo's.
 fn inet_network_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    inet_addr_handler(ctx)
+    let cp_ptr = ctx.cpu.address_register(AddressRegister(0));
+    let parsed = (cp_ptr != 0)
+        .then(|| parse_inet_network(&crate::guestmem::read_c_string(ctx.mem, cp_ptr)))
+        .flatten();
+    ctx.cpu
+        .set_data_register(DataRegister(0), parsed.unwrap_or(0xFFFF_FFFF));
+    Ok(())
 }
 
 // --- Inet_LnaOf/Inet_NetOf/Inet_MakeAddr: classic 4.3BSD classful
@@ -2223,11 +2230,14 @@ fn byte_at(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
 }
 
-/// `inet_aton()`'s 4.3BSD parser (AmiNetXDuo's `bsd_inet_parse()`): up
-/// to four dot-separated parts, each decimal, octal (leading `0`) or
-/// hexadecimal (leading `0x`). In the `a`, `a.b` and `a.b.c` short forms
-/// the last part fills the remaining bytes.
-fn parse_inet_aton(s: &[u8]) -> Option<u32> {
+/// The 4.3BSD parser behind `inet_addr()`, `inet_aton()` and
+/// `inet_network()` (AmiNetXDuo's `bsd_inet_parse()`): up to four
+/// dot-separated parts, each decimal, octal (leading `0`) or hexadecimal
+/// (leading `0x`), with the number of parts and the parts themselves. All
+/// but the last part must fit a byte, and the last the bytes the others
+/// leave (32, 24, 16 or 8 bits for one to four parts). `None` for anything
+/// malformed, a value past 32 bits included.
+fn parse_inet_parts(s: &[u8]) -> Option<(usize, [u32; 4])> {
     let mut parts = [0u32; 4];
     let mut n = 0;
     let mut i = 0;
@@ -2268,14 +2278,34 @@ fn parse_inet_aton(s: &[u8]) -> Option<u32> {
     if byte_at(s, i) != 0 || parts[n - 1] > u32::MAX >> ((n - 1) * 8) {
         return None;
     }
+    if parts[..n - 1].iter().any(|&part| part > 0xFF) {
+        return None;
+    }
+    Some((n, parts))
+}
+
+/// The address `inet_addr()` and `inet_aton()` read (see
+/// [`parse_inet_parts`]): in the `a`, `a.b` and `a.b.c` short forms the
+/// last part fills the remaining bytes.
+fn parse_inet_aton(s: &[u8]) -> Option<u32> {
+    let (n, parts) = parse_inet_parts(s)?;
     let mut packed = parts[n - 1];
     for (k, &part) in parts[..n - 1].iter().enumerate() {
-        if part > 0xFF {
-            return None;
-        }
         packed |= part << (24 - k * 8);
     }
     Some(packed)
+}
+
+/// The network number `inet_network()` reads (AmiNetXDuo's
+/// `bsd_inet_network()`): each part is one byte of it, packed left to right
+/// and right-aligned, so `"192.168.1"` is `0x00C0A801`, where
+/// [`parse_inet_aton`] reads an address with a zero host part. A part past
+/// a byte is no network number, though the last may be bigger as an address.
+fn parse_inet_network(s: &[u8]) -> Option<u32> {
+    let (n, parts) = parse_inet_parts(s)?;
+    parts[..n].iter().try_fold(0u32, |net, &part| {
+        (part <= 0xFF).then_some((net << 8) | part)
+    })
 }
 
 /// `inet_pton(AF_INET)`'s parser (AmiNetXDuo's `bsd_inet_pton4()`):
@@ -6497,6 +6527,96 @@ mod tests {
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed") as u32;
         assert_eq!(code, 0x0a00_0000);
+    }
+
+    /// Runs `inet_addr` (`-180`) or `inet_network` (`-204`) on `text` in a
+    /// guest and returns `D0`; with `None`, on a `NULL` pointer.
+    fn inet_text_call(lvo: i32, text: Option<&[u8]>) -> u32 {
+        let cp_addr: u32 = 0x1_8000;
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_a(&mut words, 0, if text.is_some() { cp_addr } else { 0 });
+        words.extend_from_slice(&jsr_disp16_a6(lvo));
+        words.push(RTS);
+
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load_words(&mut mem, entry, &words);
+        if let Some(text) = text {
+            crate::guestmem::write_c_string(&mut mem, cp_addr, text);
+        }
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x400,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.enable_bsdsocket(NetAccess::Host);
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed") as u32
+    }
+
+    #[test]
+    fn end_to_end_inet_addr_takes_the_4_3bsd_forms() {
+        // AmiNetXDuo's inet_addr() reads what inet_aton() does.
+        for (text, expected) in [
+            ("127.0.0.1", 0x7F00_0001),
+            ("0x7f.1", 0x7F00_0001),
+            ("0177.0.0.1", 0x7F00_0001),
+            ("10.1.2", 0x0A01_0002),
+            ("4294967295", 0xFFFF_FFFF),
+            ("1.2.3.256", 0xFFFF_FFFF),
+            ("4294967296", 0xFFFF_FFFF),
+            ("localhost", 0xFFFF_FFFF),
+            ("", 0xFFFF_FFFF),
+        ] {
+            assert_eq!(
+                inet_text_call(-180, Some(text.as_bytes())),
+                expected,
+                "inet_addr({text:?})"
+            );
+        }
+        assert_eq!(inet_text_call(-180, None), 0xFFFF_FFFF, "a NULL string");
+    }
+
+    #[test]
+    fn end_to_end_inet_network_packs_each_part_as_a_byte() {
+        // 4.3BSD: the parts are the bytes of the network number,
+        // right-aligned, where inet_addr() would fill the host part.
+        for (text, expected) in [
+            ("10.0.0.0", 0x0A00_0000),
+            ("192.168.1", 0x00C0_A801),
+            ("10.1", 0x0000_0A01),
+            ("10", 0x0000_000A),
+            ("0x7f.1", 0x0000_7F01),
+            ("10.511", 0xFFFF_FFFF),
+            ("256", 0xFFFF_FFFF),
+            ("1.2.3.4.5", 0xFFFF_FFFF),
+            ("net", 0xFFFF_FFFF),
+        ] {
+            assert_eq!(
+                inet_text_call(-204, Some(text.as_bytes())),
+                expected,
+                "inet_network({text:?})"
+            );
+        }
+        assert_eq!(inet_text_call(-204, None), 0xFFFF_FFFF, "a NULL string");
+    }
+
+    #[test]
+    fn inet_network_parser_rejects_a_part_wider_than_a_byte() {
+        // Where inet_aton() lets the last part be as wide as the bytes the
+        // others leave: "10.511" is the address 10.0.1.255, no network.
+        assert_eq!(parse_inet_aton(b"10.511"), Some(0x0A00_01FF));
+        assert_eq!(parse_inet_network(b"10.511"), None);
+        assert_eq!(parse_inet_aton(b"256"), Some(0x100));
+        assert_eq!(parse_inet_network(b"256"), None);
+        assert_eq!(parse_inet_network(b"255.255.255.255"), Some(0xFFFF_FFFF));
+        assert_eq!(parse_inet_network(b"1.2.3.4.5"), None);
+        assert_eq!(parse_inet_network(b""), None);
     }
 
     #[test]

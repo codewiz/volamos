@@ -701,6 +701,52 @@ reversed from what their names suggest (`SPSub(left, right)` actually
 returns `right - left`) — this matches real `mathffp.library`, not a
 bug in volamos.
 
+## bsdsocket.library
+
+Off unless asked for: [`--net`](CLI-Reference.md#-nethostloopback) gives
+the guest `bsdsocket.library`, and without it `OpenLibrary` fails, as on a
+system with no TCP/IP stack running. Its sockets are the host's TCP and UDP
+sockets, IPv4 only, so there is no stack of volamos's own: a guest reaches
+the host's network, or with `--net=loopback` only its loopback interface.
+The vectors are the AmiTCP/Roadshow ones, and the newer calls behave as
+[AmiNetXDuo](https://github.com/tinic/AmiNetXDuo)'s do (its text parsers,
+error codes and messages).
+
+- Sockets: `socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`,
+  `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `shutdown`, `CloseSocket`,
+  `Dup2Socket`, `getsockname`, `getpeername`, `getdtablesize`. Sockets block
+  unless `IoctlSocket(FIONBIO)` says otherwise; `IoctlSocket` also takes
+  `FIONREAD`.
+- Options: `setsockopt` takes `SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_SNDBUF`,
+  `SO_RCVBUF`, `SO_LINGER`, `SO_RCVTIMEO`, `SO_SNDTIMEO` and `TCP_NODELAY`;
+  `getsockopt` those and `SO_ERROR` and `SO_TYPE`. Any other option fails
+  with `EOPNOTSUPP`. `SO_EVENTMASK` arms `FD_*` events that
+  `GetSocketEvents` drains (`FD_CONNECT` is not detected); `SetSocketSignals`
+  sets the break and event signal masks, and accepts the urgent-data mask
+  without acting on it, as no out-of-band data is detected.
+- Waiting: `WaitSelect`, on `poll(2)` (Unix hosts only).
+- Errors: `Errno`, `SetErrnoPtr`, `SocketBaseTagList`, `vsyslog`.
+- Addresses: `inet_addr`, `inet_aton` and `inet_network` take the 4.3BSD
+  forms (`0x7f.1`, `0177.0.0.1`, `10.1.2`); `inet_network` reads each part as
+  a byte of the network number, so `192.168.1` is `0x00C0A801`. `inet_pton`
+  takes only a dotted quad with no leading zeros, and `inet_pton` and
+  `inet_ntop` convert IPv6 addresses too (`AF_INET6` as 28 or 23). Also
+  `Inet_NtoA`, `Inet_LnaOf`, `Inet_NetOf`, `Inet_MakeAddr`.
+- Lookups: `gethostbyname`, `gethostbyaddr`, `gethostname`, `gethostid`,
+  `getservbyname`, `getservbyport`, `getprotobyname`, `getprotobynumber`,
+  `getaddrinfo`, `freeaddrinfo`, `gai_strerror`, `getnameinfo`. Names resolve
+  through the host's resolver, or with `--net=loopback` from a host table of
+  `localhost` and `loopback` only. `getaddrinfo` and `getnameinfo` answer IPv4
+  addresses only, and `getaddrinfo` gives one result.
+- `getnetbyname` and `getnetbyaddr` return `NULL`. `ObtainSocket`,
+  `ReleaseSocket` and `ReleaseCopyOfSocket` fail with `EOPNOTSUPP`.
+
+Every other vector is an unknown call, as for any library. That includes
+the reentrant `gethostbyname_r`/`gethostbyaddr_r`, the `get*ent` database
+iterators, the interface, route and Roadshow data calls, and the packet-level
+`bpf_*` and `mbuf_*` ones; [#604](https://github.com/sidick/volamos/issues/604)
+lists what is missing.
+
 ## timer.device
 
 Real time-arithmetic (`AddTime`/`SubTime`/`CmpTime`/`ReadEClock`/
