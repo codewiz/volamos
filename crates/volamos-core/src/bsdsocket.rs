@@ -513,13 +513,18 @@ pub struct BsdSocketState {
 const SIGBREAKF_CTRL_C: u32 = 1 << 12;
 
 impl BsdSocketState {
-    /// The lowest unused descriptor number (from 1), like BSD's lowest
-    /// free fd. Numbers are reused after `CloseSocket`, so they stay
+    /// The lowest unused descriptor number (from 0), like BSD's lowest
+    /// free fd. The Roadshow autodoc for `getdtablesize()` has the
+    /// descriptor table "numbered with small integers starting at 0", and
+    /// AmiNetXDuo's `bsd_fd_alloc()` hands out the lowest free slot from 0
+    /// too: a program such as `bebbosshd`, whose listening socket is the
+    /// first, passes `nfds` 1 to `WaitSelect()` and would never see a socket
+    /// numbered 1. Numbers are reused after `CloseSocket`, so they stay
     /// small instead of counting up for the life of the process.
     ///
     /// `None` when every number below [`Self::fd_limit`] is taken.
     fn lowest_free_fd(&self) -> Option<i32> {
-        (1..self.fd_limit() as i32).find(|fd| !self.sockets.contains_key(fd))
+        (0..self.fd_limit() as i32).find(|fd| !self.sockets.contains_key(fd))
     }
 
     /// One past the highest descriptor number this runtime hands out:
@@ -1730,6 +1735,31 @@ fn fd_set_store(mem: &mut dyn AddressSpace, addr: u32, set: &[u32]) {
     }
 }
 
+/// Ends `WaitSelect()` for a signal in the caller's mask that is pending,
+/// whether it was at the call or arrived while waiting: the matched bits
+/// are consumed from `tc_SigRecvd` (`recvd` is its value) and reported in
+/// `*signals_ptr`, the call returns 0, and the descriptor sets are emptied.
+/// No socket is ready, and the autodoc has the sets replaced by the ready
+/// subset: a program that tests its sets after a return of 0 must not find
+/// the bits it passed in (`bebbosshd` called a blocking `accept()` on a
+/// listener whose bit was still set).
+fn finish_wait_select_on_signal<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    (recvd, matched, signals_ptr): (u32, u32, u32),
+    nfds: i32,
+    sets: [u32; 3],
+) {
+    ctx.mem
+        .write_u32(ctx.current_task + exectask::TC_SIGRECVD, recvd & !matched);
+    ctx.mem.write_u32(signals_ptr, matched);
+    let empty = vec![0; fd_set_words(nfds)];
+    for ptr in sets {
+        fd_set_store(ctx.mem, ptr, &empty);
+    }
+    ctx.bsdsocket.set_errno(ctx.mem, 0);
+    ctx.cpu.set_data_register(DataRegister(0), 0);
+}
+
 /// `WaitSelect(nfds, readfds, writefds, exceptfds, timeout, signals)`.
 /// `D0` = the number of ready descriptors (summed across all three
 /// sets -- a descriptor ready for both reading and writing counts
@@ -1769,11 +1799,12 @@ fn wait_select_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
             let recvd = ctx.mem.read_u32(ctx.current_task + exectask::TC_SIGRECVD);
             let matched = recvd & requested;
             if matched != 0 {
-                ctx.mem
-                    .write_u32(ctx.current_task + exectask::TC_SIGRECVD, recvd & !matched);
-                ctx.mem.write_u32(signals_ptr, matched);
-                ctx.bsdsocket.set_errno(ctx.mem, 0);
-                ctx.cpu.set_data_register(DataRegister(0), 0);
+                finish_wait_select_on_signal(
+                    ctx,
+                    (recvd, matched, signals_ptr),
+                    nfds,
+                    [readfds_ptr, writefds_ptr, exceptfds_ptr],
+                );
                 return Ok(());
             }
         }
@@ -1963,15 +1994,12 @@ fn wait_select_poll<C: Cpu>(
             let recvd = ctx.mem.read_u32(task + exectask::TC_SIGRECVD);
             let matched = recvd & signals_requested;
             if matched != 0 {
-                ctx.mem
-                    .write_u32(task + exectask::TC_SIGRECVD, recvd & !matched);
-                ctx.mem.write_u32(signals_ptr, matched);
-                let empty = vec![0; fd_set_words(nfds)];
-                for ptr in [readfds_ptr, writefds_ptr, exceptfds_ptr] {
-                    fd_set_store(ctx.mem, ptr, &empty);
-                }
-                ctx.bsdsocket.set_errno(ctx.mem, 0);
-                ctx.cpu.set_data_register(DataRegister(0), 0);
+                finish_wait_select_on_signal(
+                    ctx,
+                    (recvd, matched, signals_ptr),
+                    nfds,
+                    [readfds_ptr, writefds_ptr, exceptfds_ptr],
+                );
                 return Ok(());
             }
         }
@@ -5693,12 +5721,12 @@ mod tests {
         push_move_imm_d(&mut words, 0, AF_INET as u32);
         push_move_imm_d(&mut words, 1, SOCK_DGRAM as u32);
         push_move_imm_d(&mut words, 2, 0);
-        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (always 1, first socket)
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (always 0, first socket)
         push_move_imm_a(&mut words, 0, sockaddr_buf);
         push_move_imm_d(&mut words, 1, 16);
         words.extend_from_slice(&jsr_disp16_a6(-36)); // bind(fd, 127.0.0.1:port, 16)
 
-        push_move_imm_d(&mut words, 0, 2); // nfds = fd(1) + 1
+        push_move_imm_d(&mut words, 0, 1); // nfds = fd(0) + 1
         push_move_imm_a(&mut words, 0, readfds);
         push_move_imm_a(&mut words, 1, 0); // writefds = NULL
         push_move_imm_a(&mut words, 2, 0); // exceptfds = NULL
@@ -5715,7 +5743,7 @@ mod tests {
             sockaddr_buf,
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         );
-        mem.write_u32(readfds, 0b10); // FD_SET(1, &readfds)
+        mem.write_u32(readfds, 0b1); // FD_SET(0, &readfds)
         write_past_small_fd_set(&mut mem, readfds);
         write_timeval(
             &mut mem,
@@ -5743,8 +5771,8 @@ mod tests {
             "expected at least one ready descriptor, got {code}"
         );
         assert!(
-            fd_set_test(rt.memory(), readfds, 1),
-            "fd 1 should be marked ready in readfds"
+            fd_set_test(rt.memory(), readfds, 0),
+            "fd 0 should be marked ready in readfds"
         );
         check_past_small_fd_set(rt.memory(), readfds);
     }
@@ -5781,17 +5809,17 @@ mod tests {
         push_move_imm_d(&mut words, 1, 16);
         words.extend_from_slice(&jsr_disp16_a6(-36)); // bind(fd, 127.0.0.1:0, 16)
         // bind() returned 0 in D0, clobbering the fd -- reload it (the
-        // first socket of a fresh runtime is always fd 1) so listen()
+        // first socket of a fresh runtime is always fd 0) so listen()
         // targets the real socket. Without this the socket stays
         // bound-but-not-listening, which Linux's poll(2) reports as
         // POLLHUP ("unconnected TCP socket") and macOS reports as
         // nothing -- a latent bug this test had that only CI's Linux
         // runners caught.
-        push_move_imm_d(&mut words, 0, 1);
+        push_move_imm_d(&mut words, 0, 0);
         push_move_imm_d(&mut words, 1, 1);
         words.extend_from_slice(&jsr_disp16_a6(-42)); // listen(fd, 1)
 
-        push_move_imm_d(&mut words, 0, 2);
+        push_move_imm_d(&mut words, 0, 1);
         push_move_imm_a(&mut words, 0, readfds);
         push_move_imm_a(&mut words, 1, 0);
         push_move_imm_a(&mut words, 2, 0);
@@ -5808,7 +5836,7 @@ mod tests {
             sockaddr_buf,
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
         );
-        mem.write_u32(readfds, 0b10);
+        mem.write_u32(readfds, 0b1);
         write_past_small_fd_set(&mut mem, readfds);
         // A short, real timeout -- nothing will ever connect, so this
         // should genuinely elapse and return 0 (not hang the test).
@@ -5832,7 +5860,7 @@ mod tests {
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0, "idle listener should time out with 0 ready");
-        assert!(!fd_set_test(rt.memory(), readfds, 1), "fd 1 cleared");
+        assert!(!fd_set_test(rt.memory(), readfds, 0), "fd 0 cleared");
         check_past_small_fd_set(rt.memory(), readfds);
     }
 
@@ -5899,6 +5927,99 @@ mod tests {
     }
 
     #[test]
+    fn end_to_end_waitselect_cut_short_by_a_pending_signal_clears_its_fd_sets() {
+        // The autodoc has WaitSelect() replace the sets with the subset of
+        // descriptors that are ready, and a user signal with no socket ready
+        // return 0: so a program that tests its sets after that return, as
+        // bebbosshd's accept loop does, must not find the bits it passed in.
+        use crate::dispatch::EXEC_LIBRARY_BASE;
+        let signals_buf: u32 = 0x1_8000;
+        let readfds: u32 = 0x1_8100;
+        const USER_SIGNAL_BIT: u32 = 0x0001_0000;
+
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_d(&mut words, 0, AF_INET as u32);
+        push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
+        push_move_imm_d(&mut words, 2, 0);
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> fd 0
+        words.push(move_imm_to_a(6));
+        words.push((EXEC_LIBRARY_BASE >> 16) as u16);
+        words.push(EXEC_LIBRARY_BASE as u16);
+        push_move_imm_d(&mut words, 0, USER_SIGNAL_BIT);
+        push_move_imm_d(&mut words, 1, USER_SIGNAL_BIT);
+        words.extend_from_slice(&jsr_disp16_a6(-306)); // SetSignal(): pending
+
+        words.extend_from_slice(&movea_bsdsocket_base_to_a6());
+        push_move_imm_d(&mut words, 0, 1); // nfds = fd(0) + 1
+        push_move_imm_a(&mut words, 0, readfds);
+        push_move_imm_a(&mut words, 1, 0);
+        push_move_imm_a(&mut words, 2, 0);
+        push_move_imm_a(&mut words, 3, 0);
+        push_move_imm_d(&mut words, 1, signals_buf);
+        words.extend_from_slice(&jsr_disp16_a6(-126)); // WaitSelect() -> 0
+        words.push(RTS);
+
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load_words(&mut mem, entry, &words);
+        mem.write_u32(signals_buf, USER_SIGNAL_BIT);
+        mem.write_u32(readfds, 0b1); // FD_SET(0, &readfds)
+        write_past_small_fd_set(&mut mem, readfds);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x400,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.enable_bsdsocket(NetAccess::Host);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, 0, "the pending signal ends the wait with 0");
+        assert!(
+            !fd_set_test(rt.memory(), readfds, 0),
+            "no socket is ready, so its bit is not left in the set"
+        );
+        check_past_small_fd_set(rt.memory(), readfds);
+    }
+
+    /// Runs `socket()` `n` times, then `CloseSocket(close)` if given, then
+    /// once more, and returns the last `socket()`'s `D0`.
+    fn last_socket_fd(sockets_before: usize, close: Option<u32>) -> i32 {
+        let socket = |words: &mut Vec<u16>| {
+            push_move_imm_d(words, 0, AF_INET as u32);
+            push_move_imm_d(words, 1, SOCK_STREAM as u32);
+            push_move_imm_d(words, 2, 0);
+            words.extend_from_slice(&jsr_disp16_a6(-30));
+        };
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        for _ in 0..sockets_before {
+            socket(&mut words);
+        }
+        if let Some(fd) = close {
+            push_move_imm_d(&mut words, 0, fd);
+            words.extend_from_slice(&jsr_disp16_a6(-120)); // CloseSocket()
+        }
+        socket(&mut words);
+        words.push(RTS);
+        let (code, _) = run_loopback_program(&words, |_| {});
+        code
+    }
+
+    #[test]
+    fn end_to_end_descriptors_are_numbered_from_0_and_reused() {
+        // The Roadshow autodoc for getdtablesize(): the table is "numbered
+        // with small integers starting at 0".
+        assert_eq!(last_socket_fd(0, None), 0, "the first socket is 0");
+        assert_eq!(last_socket_fd(1, None), 1, "the second is 1");
+        assert_eq!(last_socket_fd(2, Some(0)), 0, "a closed number is reused");
+        assert_eq!(last_socket_fd(2, Some(1)), 1);
+    }
+
+    #[test]
     fn end_to_end_dup2socket_new_descriptor_can_send_and_recv() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a real listener");
         let port = listener.local_addr().unwrap().port();
@@ -5918,7 +6039,7 @@ mod tests {
         push_move_imm_d(&mut words, 1, 16);
         words.extend_from_slice(&jsr_disp16_a6(-54)); // connect() -> D0 (== 0, ok)
 
-        push_move_imm_d(&mut words, 0, 1); // old_socket = fd(1), the only socket
+        push_move_imm_d(&mut words, 0, 0); // old_socket = fd(0), the only socket
         push_move_imm_d(&mut words, 1, 0xFFFF_FFFF); // new_socket = -1 (pick any free fd)
         words.extend_from_slice(&jsr_disp16_a6(-264)); // Dup2Socket() -> D0 = dup fd
         words.push(move_d0_to_d(3)); // D3 = dup fd
@@ -5969,9 +6090,9 @@ mod tests {
         push_move_imm_d(&mut words, 0, AF_INET as u32);
         push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
         push_move_imm_d(&mut words, 2, 0);
-        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (1)
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (0)
 
-        push_move_imm_d(&mut words, 0, 1); // old_socket = fd(1)
+        push_move_imm_d(&mut words, 0, 0); // old_socket = fd(0)
         push_move_imm_d(&mut words, 1, 50); // new_socket = 50 (explicit target)
         words.extend_from_slice(&jsr_disp16_a6(-264)); // Dup2Socket() -> D0
         words.push(RTS);
@@ -6238,12 +6359,12 @@ mod tests {
         push_move_imm_d(&mut words, 0, AF_INET as u32);
         push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
         push_move_imm_d(&mut words, 2, 0);
-        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (1)
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (0)
         push_move_imm_a(&mut words, 0, sockaddr_buf);
         push_move_imm_d(&mut words, 1, 16);
         words.extend_from_slice(&jsr_disp16_a6(-54)); // connect() -> D0
 
-        push_move_imm_d(&mut words, 0, 1); // fd
+        push_move_imm_d(&mut words, 0, 0); // fd
         push_move_imm_d(&mut words, 1, SOL_SOCKET as u32);
         push_move_imm_d(&mut words, 2, SO_EVENTMASK as u32);
         push_move_imm_a(&mut words, 0, eventmask_buf);
@@ -6339,15 +6460,15 @@ mod tests {
         push_move_imm_d(&mut words, 0, AF_INET as u32);
         push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
         push_move_imm_d(&mut words, 2, 0);
-        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (1)
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (0)
         push_move_imm_a(&mut words, 0, sockaddr_buf);
         push_move_imm_d(&mut words, 1, 16);
         words.extend_from_slice(&jsr_disp16_a6(-36)); // bind() -- overwrites D0 with 0
-        push_move_imm_d(&mut words, 0, 1); // D0 = fd (1, the only socket) -- reload after bind()
+        push_move_imm_d(&mut words, 0, 0); // D0 = fd (0, the only socket) -- reload after bind()
         push_move_imm_d(&mut words, 1, 1);
         words.extend_from_slice(&jsr_disp16_a6(-42)); // listen()
 
-        push_move_imm_d(&mut words, 0, 1);
+        push_move_imm_d(&mut words, 0, 0);
         push_move_imm_d(&mut words, 1, SOL_SOCKET as u32);
         push_move_imm_d(&mut words, 2, SO_EVENTMASK as u32);
         push_move_imm_a(&mut words, 0, eventmask_buf);
@@ -6401,7 +6522,7 @@ mod tests {
         let _ = connect_thread.join().unwrap();
 
         assert_eq!(
-            code, 1,
+            code, 0,
             "GetSocketEvents should report the listener's own fd"
         );
         assert_ne!(
@@ -6427,9 +6548,9 @@ mod tests {
         push_move_imm_d(&mut words, 0, AF_INET as u32);
         push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
         push_move_imm_d(&mut words, 2, 0);
-        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (1), never connected
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (0), never connected
 
-        push_move_imm_d(&mut words, 0, 1);
+        push_move_imm_d(&mut words, 0, 0);
         push_move_imm_d(&mut words, 1, SOL_SOCKET as u32);
         push_move_imm_d(&mut words, 2, SO_EVENTMASK as u32);
         push_move_imm_a(&mut words, 0, eventmask_buf);
@@ -6476,6 +6597,16 @@ mod tests {
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
 
+        // The mask was armed on the socket (descriptor 0): "no events" is
+        // only a result if there was something to report them.
+        assert_eq!(
+            rt.bsdsocket_state_mut()
+                .sockets
+                .get(&0)
+                .map(|e| e.event_mask),
+            Some(FD_READ | FD_WRITE | FD_CONNECT),
+            "SO_EVENTMASK armed on the only socket"
+        );
         assert_eq!(
             code, -1,
             "no event should ever fire on a never-connected socket"
@@ -6760,12 +6891,12 @@ mod tests {
         push_move_imm_d(&mut words, 0, AF_INET as u32);
         push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
         push_move_imm_d(&mut words, 2, 0);
-        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (1)
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (0)
         push_move_imm_a(&mut words, 0, sockaddr_buf);
         push_move_imm_d(&mut words, 1, 16);
         words.extend_from_slice(&jsr_disp16_a6(-54)); // connect() -> D0
 
-        push_move_imm_d(&mut words, 0, 1); // fd
+        push_move_imm_d(&mut words, 0, 0); // fd
         push_move_imm_a(&mut words, 0, send_msg);
         push_move_imm_d(&mut words, 1, 0); // flags
         words.extend_from_slice(&jsr_disp16_a6(-270)); // sendmsg() -> D0
@@ -6844,12 +6975,12 @@ mod tests {
         push_move_imm_d(&mut words, 0, AF_INET as u32);
         push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
         push_move_imm_d(&mut words, 2, 0);
-        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (1)
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (0)
         push_move_imm_a(&mut words, 0, sockaddr_buf);
         push_move_imm_d(&mut words, 1, 16);
         words.extend_from_slice(&jsr_disp16_a6(-54)); // connect() -> D0
 
-        push_move_imm_d(&mut words, 0, 1); // fd
+        push_move_imm_d(&mut words, 0, 0); // fd
         push_move_imm_a(&mut words, 0, recv_msg);
         push_move_imm_d(&mut words, 1, 0); // flags
         words.extend_from_slice(&jsr_disp16_a6(-276)); // recvmsg() -> D0
@@ -7097,7 +7228,7 @@ mod tests {
         push_move_imm_d(&mut words, 0, AF_INET as u32);
         push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
         push_move_imm_d(&mut words, 2, 0);
-        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (1)
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (0)
         push_move_imm_a(&mut words, 0, sockaddr_buf);
         push_move_imm_d(&mut words, 1, 16);
         words.extend_from_slice(&jsr_disp16_a6(-54)); // connect() -> D0
@@ -7109,7 +7240,7 @@ mod tests {
         // only delays *building* the guest program, not the guest's own
         // execution, since the whole program runs as a single atomic
         // rt.run() call).
-        push_move_imm_d(&mut words, 0, 2); // nfds = fd(1) + 1
+        push_move_imm_d(&mut words, 0, 1); // nfds = fd(0) + 1
         push_move_imm_a(&mut words, 0, readfds);
         push_move_imm_a(&mut words, 1, 0);
         push_move_imm_a(&mut words, 2, 0);
@@ -7117,7 +7248,7 @@ mod tests {
         push_move_imm_d(&mut words, 1, 0);
         words.extend_from_slice(&jsr_disp16_a6(-126)); // WaitSelect()
 
-        push_move_imm_d(&mut words, 0, 1); // fd
+        push_move_imm_d(&mut words, 0, 0); // fd
         push_move_imm_d(&mut words, 1, FIONREAD);
         push_move_imm_a(&mut words, 0, nbytes_buf);
         words.extend_from_slice(&jsr_disp16_a6(-114)); // IoctlSocket() -> D0
@@ -7131,7 +7262,7 @@ mod tests {
             sockaddr_buf,
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         );
-        mem.write_u32(readfds, 0b10); // FD_SET(1, &readfds)
+        mem.write_u32(readfds, 0b1); // FD_SET(0, &readfds)
         write_past_small_fd_set(&mut mem, readfds);
         write_timeval(
             &mut mem,
@@ -7180,18 +7311,18 @@ mod tests {
         push_move_imm_d(&mut words, 0, AF_INET as u32);
         push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
         push_move_imm_d(&mut words, 2, 0);
-        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (1)
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (0)
         push_move_imm_a(&mut words, 0, sockaddr_buf);
         push_move_imm_d(&mut words, 1, 16);
         words.extend_from_slice(&jsr_disp16_a6(-54)); // connect() -> D0
 
-        push_move_imm_d(&mut words, 0, 1); // fd
+        push_move_imm_d(&mut words, 0, 0); // fd
         push_move_imm_a(&mut words, 0, peek_buf);
         push_move_imm_d(&mut words, 1, 2); // len
         push_move_imm_d(&mut words, 2, MSG_PEEK as u32); // flags
         words.extend_from_slice(&jsr_disp16_a6(-78)); // recv(MSG_PEEK) -> D0
 
-        push_move_imm_d(&mut words, 0, 1);
+        push_move_imm_d(&mut words, 0, 0);
         push_move_imm_a(&mut words, 0, recv_buf);
         push_move_imm_d(&mut words, 1, 2);
         push_move_imm_d(&mut words, 2, 0); // flags = 0 (ordinary consuming recv)
@@ -7279,18 +7410,18 @@ mod tests {
     fn lowest_free_fd_reuses_closed_descriptor_numbers_363() {
         let mut state = BsdSocketState::new();
         let sock = || Socket::new(Domain::IPV4, Type::STREAM, None).expect("socket");
-        for fd in 1..=3 {
+        for fd in 0..=2 {
             state.sockets.insert(fd, SocketEntry::new(sock()));
         }
-        assert_eq!(state.lowest_free_fd(), Some(4));
-        state.sockets.remove(&2);
+        assert_eq!(state.lowest_free_fd(), Some(3));
+        state.sockets.remove(&1);
         assert_eq!(
             state.lowest_free_fd(),
-            Some(2),
+            Some(1),
             "a closed fd number is reused"
         );
         state.sockets.clear();
-        assert_eq!(state.lowest_free_fd(), Some(1));
+        assert_eq!(state.lowest_free_fd(), Some(0));
     }
 
     fn run_waitselect_program(words: &[u16], mem: FlatMemory) -> Result<i32, String> {
@@ -7337,8 +7468,8 @@ mod tests {
         push_move_imm_d(&mut words, 0, AF_INET as u32);
         push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
         push_move_imm_d(&mut words, 2, 0);
-        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> fd 1
-        push_move_imm_d(&mut words, 0, 1);
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> fd 0
+        push_move_imm_d(&mut words, 0, 0);
         push_move_imm_d(&mut words, 1, 0x7FFF_FFFF);
         words.extend_from_slice(&jsr_disp16_a6(-264)); // Dup2Socket
         words.push(RTS);
@@ -7349,10 +7480,10 @@ mod tests {
     #[test]
     fn descriptor_numbers_stay_below_the_table_and_the_fd_set_size_363() {
         let sock = || Socket::new(Domain::IPV4, Type::STREAM, None).expect("socket");
-        // Fds 1..=63 fill a 64-entry table: the next must be EMFILE, not
+        // Fds 0..=63 fill a 64-entry table: the next must be EMFILE, not
         // fd 64 (which Dup2Socket would then refuse as EBADF).
         let mut state = BsdSocketState::new();
-        for fd in 1..64 {
+        for fd in 0..64 {
             state.sockets.insert(fd, SocketEntry::new(sock()));
         }
         assert_eq!(state.lowest_free_fd(), None);

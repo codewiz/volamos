@@ -724,7 +724,13 @@ error codes and messages).
   `GetSocketEvents` drains (`FD_CONNECT` is not detected); `SetSocketSignals`
   sets the break and event signal masks, and accepts the urgent-data mask
   without acting on it, as no out-of-band data is detected.
-- Waiting: `WaitSelect`, on `poll(2)` (Unix hosts only).
+- Descriptors are numbered from 0, as the stack's descriptor table is
+  (the first socket a program opens is 0, the next 1, and a closed number is
+  reused), so a program that passes `nfds` 1 for its one socket sees it.
+- Waiting: `WaitSelect`, on `poll(2)` (Unix hosts only). It replaces the sets
+  it is given with the descriptors that are ready, and when a signal in the
+  mask it was given ends the wait with no socket ready it returns 0 and leaves
+  the sets empty.
 - Errors and state: `Errno`, `SetErrnoPtr`, `vsyslog`, and `SocketBaseTagList`,
   which reads the tags it knows by value (`SBTM_GETVAL`) as well as by
   reference. The `SBTC_HAVE_*` tags, which a program asks before calling an
