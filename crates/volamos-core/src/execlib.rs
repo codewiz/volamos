@@ -1265,10 +1265,12 @@ pub(crate) fn refresh_lib_sum(mem: &mut dyn AddressSpace, base: u32) {
 /// compares it with the stored value. A mismatch on a library not marked
 /// `LIBF_CHANGED` raises `Alert(AN_LibChkSum)` -- a recovery alert, so,
 /// like [`crate::exectask`]'s `Alert`, it is reported on `stderr` and the
-/// call returns.
+/// call returns. A built-in library passes: its vectors are this
+/// runtime's trap words, whose jump tables interleave in the reserved
+/// region, so a checksum of one would cover parts of others.
 fn sum_library_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let lib = ctx.cpu.address_register(AddressRegister(1));
-    if !sum_library_impl(ctx.mem, lib) {
+    if lib >= crate::backend::TRAP_TABLE_END && !sum_library_impl(ctx.mem, lib) {
         eprintln!(
             "volamos: Alert({AN_LIB_CHK_SUM:#010x}): AT_Recovery -- library {lib:#010x} \
              failed its SumLibrary checksum (GeneralError=0x00 SpecificError=0x0003)"

@@ -614,6 +614,9 @@ pub const ABS_EXEC_BASE_ADDR: u32 = 4;
 /// [`write_library_node`]) -- `struct Node` is `ln_Succ`/`ln_Pred` (4
 /// bytes each) then `ln_Type`.
 pub(crate) const LIB_NODE_TYPE_OFFSET: u32 = 8;
+/// `lib_NegSize`'s byte offset within `struct Library`: `struct Node`
+/// (14 bytes) + `lib_Flags`/`lib_pad` (1 each) = 16.
+const LIB_NEGSIZE_OFFSET: u32 = 16;
 /// `lib_Version`'s byte offset within `struct Library`: `struct Node`
 /// (14 bytes) + `lib_Flags`/`lib_pad` (1 each) + `lib_NegSize`/
 /// `lib_PosSize` (2 each) = 20.
@@ -1485,6 +1488,10 @@ pub struct LibraryTable<C: Cpu> {
     /// no table to record). Used to resolve unknown-call diagnostics for
     /// that base down to a function name instead of a raw offset.
     tables: HashMap<u32, &'static [LvoEntry]>,
+    /// The size of each base's jump table: the magnitude of the deepest
+    /// LVO registered on it. [`LibraryTable::write_jump_table_size`]
+    /// stores it as the base's `lib_NegSize`.
+    jump_table_sizes: HashMap<u32, u16>,
     /// How many times each slot's handler has been dispatched, keyed by
     /// slot number so the per-call cost is one integer hashmap bump (the
     /// `library`/`handler_name` strings are resolved from [`Self::slots`]
@@ -1520,6 +1527,7 @@ impl<C: Cpu> LibraryTable<C> {
             copy_mem_bytes: 0,
             bases: HashMap::new(),
             tables: HashMap::new(),
+            jump_table_sizes: HashMap::new(),
         }
     }
 
@@ -1559,6 +1567,8 @@ impl<C: Cpu> LibraryTable<C> {
         let opcode = 0xA000 | slot;
         mem.write_u16(addr, opcode);
 
+        let size = self.jump_table_sizes.entry(base).or_default();
+        *size = (*size).max(lvo.unsigned_abs() as u16);
         self.bases.insert(library.to_string(), base);
         let handler: Box<dyn LibraryHandler<C>> =
             if library == "dos.library" && crate::dosfile::takes_file_handle_in_d1(handler_name) {
@@ -1610,6 +1620,22 @@ impl<C: Cpu> LibraryTable<C> {
         let entry_name = entry.name;
         self.tables.insert(base, table);
         Ok(self.register(mem, base, lvo, library, entry_name, handler))
+    }
+
+    /// Stores the size of the jump table registered at `base` as its
+    /// `lib_NegSize`, as `MakeLibrary` does. Programs read it to tell
+    /// whether a library has a call before making it, e.g. libnix's
+    /// libsocket for the bsdsocket.library calls that AmiTCP 3 lacks.
+    pub(crate) fn write_jump_table_size(&self, mem: &mut C::Memory, base: u32) {
+        let size = self.jump_table_sizes.get(&base).copied().unwrap_or(0);
+        mem.write_u16(base.wrapping_add(LIB_NEGSIZE_OFFSET), size);
+    }
+
+    /// [`Self::write_jump_table_size`] for every base with a handler.
+    fn write_jump_table_sizes(&self, mem: &mut C::Memory) {
+        for &base in self.jump_table_sizes.keys() {
+            self.write_jump_table_size(mem, base);
+        }
     }
 
     /// Binds `slot` directly to `handler` without writing any jump-table
@@ -3626,6 +3652,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         write_library_node(&mut mem, MATHFFP_LIBRARY_BASE);
         write_library_node(&mut mem, LOCALE_LIBRARY_BASE);
         write_library_node(&mut mem, INTUITION_LIBRARY_BASE);
+        write_library_node(&mut mem, GRAPHICS_LIBRARY_BASE);
         write_library_node(&mut mem, ICON_LIBRARY_BASE);
         write_library_node(&mut mem, KEYMAP_LIBRARY_BASE);
         // A device's node type is NT_DEVICE, not write_library_node's
@@ -3969,6 +3996,9 @@ impl<C: Cpu + 'static> Runtime<C> {
         // as RunCommand puts it there on AmigaOS: see DosState::input_buf.
         dos.input_buf = line.clone();
 
+        // Every built-in library has its handlers and its header by now.
+        table.write_jump_table_sizes(&mut mem);
+
         Self {
             cpu,
             mem,
@@ -4105,6 +4135,8 @@ impl<C: Cpu + 'static> Runtime<C> {
             BSDSOCKET_LIBRARY_BASE,
         );
         write_library_node(&mut self.mem, BSDSOCKET_LIBRARY_BASE);
+        self.table
+            .write_jump_table_size(&mut self.mem, BSDSOCKET_LIBRARY_BASE);
         self.registry
             .register_real("bsdsocket.library", BSDSOCKET_LIBRARY_BASE);
     }
@@ -9305,6 +9337,52 @@ mod tests {
             rt.mem.read_u16(base.wrapping_add(LIB_REVISION_OFFSET)),
             LIBRARY_REVISION
         );
+    }
+
+    #[test]
+    fn lib_negsize_reaches_the_deepest_handler() {
+        let mut rt = runtime_with_program(&[RTS]);
+        rt.enable_bsdsocket(crate::bsdsocket::NetAccess::Host);
+        let negsize = |rt: &Runtime<M68kCpu>, base: u32| {
+            rt.mem.read_u16(base.wrapping_add(LIB_NEGSIZE_OFFSET))
+        };
+        assert!(negsize(&rt, DOS_LIBRARY_BASE) >= LVO_PUTSTR.unsigned_abs() as u16);
+        assert!(
+            negsize(&rt, EXEC_LIBRARY_BASE) >= 552,
+            "OpenLibrary is -552"
+        );
+        let deepest = crate::lvos::bsdsocket::BSDSOCKET_LVOS
+            .iter()
+            .map(|entry| entry.lvo.unsigned_abs() as u16)
+            .max();
+        assert_eq!(Some(negsize(&rt, BSDSOCKET_LIBRARY_BASE)), deepest);
+    }
+
+    #[test]
+    fn vectors_stay_clear_of_each_other_and_of_library_headers() {
+        // The built-in libraries' jump tables interleave, so each vector
+        // must have a word of its own, and none may sit in a struct
+        // Library, as graphics.library's once did in bsdsocket.library's.
+        let mut rt = runtime_with_program(&[RTS]);
+        rt.enable_bsdsocket(crate::bsdsocket::NetAccess::Host);
+        let table = &rt.table;
+        let mut vectors: HashMap<u32, String> = HashMap::new();
+        for slot in table.slots.values().filter(|slot| slot.lvo != 0) {
+            let base = table.bases[&slot.library];
+            let addr = base.wrapping_add(slot.lvo as u32);
+            let name = format!("{} {}", slot.library, slot.handler_name);
+            if let Some(previous) = vectors.insert(addr, name.clone()) {
+                panic!("{name} and {previous} share the vector at {addr:#06x}");
+            }
+        }
+        for (&addr, name) in &vectors {
+            for (library, &base) in &table.bases {
+                assert!(
+                    !(base..base + LIB_STRUCT_SIZE).contains(&addr),
+                    "{name}'s vector at {addr:#06x} is inside {library}'s header"
+                );
+            }
+        }
     }
 
     #[test]
