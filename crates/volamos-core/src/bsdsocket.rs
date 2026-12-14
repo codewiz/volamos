@@ -6,10 +6,16 @@
 //! The library is registered only when
 //! [`crate::dispatch::Runtime::enable_bsdsocket`] is enabled, keeping
 //! host network access opt-in. Implemented calls cover IPv4 TCP/UDP,
-//! socket options, `WaitSelect`, socket events, DNS, and service/protocol
-//! lookups. `ObtainSocket` and its release variants return
+//! socket options, `WaitSelect`, socket events, DNS, service/protocol
+//! lookups, the address conversions (`inet_aton`, `inet_pton`,
+//! `inet_ntop`, which also convert IPv6 addresses), and `getaddrinfo`,
+//! `freeaddrinfo`, `gai_strerror` and `getnameinfo`, which answer IPv4
+//! addresses only. `ObtainSocket` and its release variants return
 //! `EOPNOTSUPP`; network database lookups return `NULL`. Other
 //! unimplemented LVOs remain unknown calls.
+//!
+//! The newer calls behave as AmiNetXDuo's `bsdsocket.library` does in a
+//! build without IPv6, down to its parsers, error codes and messages.
 //!
 //! With [`NetAccess::Loopback`], the sockets reach only the host's
 //! loopback interface, and name lookups use no name server: the library
@@ -40,7 +46,7 @@
 //! `connect` and `accept` outcomes populate `call_detail` for
 //! `--snoop`; routine `EAGAIN` results from accept polling are omitted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, ToSocketAddrs};
 
@@ -62,11 +68,13 @@ pub const EINVAL: i32 = 22;
 /// `EMSGSIZE` (BSD value 40): a message too large to send.
 pub const EMSGSIZE: i32 = 40;
 pub const EMFILE: i32 = 24;
+pub const ENOSPC: i32 = 28;
 pub const EAGAIN: i32 = 35;
 pub const EINPROGRESS: i32 = 36;
 pub const EALREADY: i32 = 37;
 pub const ENOTSOCK: i32 = 38;
 pub const EOPNOTSUPP: i32 = 45;
+pub const EAFNOSUPPORT: i32 = 47;
 pub const EADDRINUSE: i32 = 48;
 pub const EADDRNOTAVAIL: i32 = 49;
 pub const ENETUNREACH: i32 = 51;
@@ -82,6 +90,39 @@ pub const EIO_: i32 = 5;
 // as ordinary errno values instead of a separate mechanism.
 pub const HOST_NOT_FOUND: i32 = 1;
 pub const TRY_AGAIN: i32 = 2;
+
+// --- <netdb.h>'s getaddrinfo()/getnameinfo() error codes, their return
+// values rather than an Errno() code.
+pub const EAI_BADFLAGS: i32 = -1;
+pub const EAI_NONAME: i32 = -2;
+pub const EAI_AGAIN: i32 = -3;
+pub const EAI_FAIL: i32 = -4;
+pub const EAI_NODATA: i32 = -5;
+pub const EAI_FAMILY: i32 = -6;
+pub const EAI_SOCKTYPE: i32 = -7;
+pub const EAI_SERVICE: i32 = -8;
+pub const EAI_ADDRFAMILY: i32 = -9;
+pub const EAI_MEMORY: i32 = -10;
+pub const EAI_SYSTEM: i32 = -11;
+pub const EAI_BADHINTS: i32 = -12;
+pub const EAI_PROTOCOL: i32 = -13;
+
+// --- getaddrinfo()'s ai_flags: <netdb.h>, plus AmiNetXDuo's
+// AI_ADDRCONFIG (<aminetxduo/addrinfo.h>).
+const AI_PASSIVE: i32 = 1;
+const AI_CANONNAME: i32 = 2;
+const AI_NUMERICHOST: i32 = 4;
+const AI_EXT: i32 = 8;
+const AI_NUMERICSERV: i32 = 16;
+const AI_ADDRCONFIG: i32 = 0x400;
+
+// --- getnameinfo()'s flags: <netdb.h>.
+const NI_NUMERICHOST: u32 = 1;
+const NI_NUMERICSERV: u32 = 2;
+const NI_NOFQDN: u32 = 4;
+const NI_NAMEREQD: u32 = 8;
+const NI_DGRAM: u32 = 16;
+const NI_WITHSCOPEID: u32 = 32;
 
 /// `FIONBIO` -- `_IOW('f', 126, LONG)` per a real Roadshow
 /// `<sys/filio.h>`/`<sys/ioccom.h>` (re-derived: `IOC_IN (0x80000000) |
@@ -201,11 +242,20 @@ const AF_INET: i32 = 2;
 const SOCK_STREAM: i32 = 1;
 const SOCK_DGRAM: i32 = 2;
 
+/// Families only the address conversions and `getaddrinfo()`'s hints
+/// see: `AF_INET6` is 28 in AmiNetXDuo and AROS, and 23 in the NDK headers
+/// the toolchain uses. AmiNetXDuo takes both as `AF_INET6`
+/// (`bsd_af_in()`), and so does this library.
+const AF_UNSPEC: i32 = 0;
+const AF_INET6: i32 = 28;
+const AF_INET6_23: i32 = 23;
+
 // --- setsockopt/getsockopt levels and option names -- real
 // <sys/socket.h>/<netinet/tcp.h> values from a real Roadshow NDK, not
 // invented. See [`setsockopt_handler`]/[`getsockopt_handler`].
 const SOL_SOCKET: i32 = 0xFFFF;
 const IPPROTO_TCP: i32 = 6;
+const IPPROTO_UDP: i32 = 17;
 const SO_REUSEADDR: i32 = 0x0004;
 const SO_KEEPALIVE: i32 = 0x0008;
 const SO_LINGER: i32 = 0x0080;
@@ -398,6 +448,14 @@ pub struct BsdSocketState {
     /// What the guest's sockets reach: set by
     /// [`crate::dispatch::Runtime::enable_bsdsocket`].
     access: NetAccess,
+    /// The `struct addrinfo` nodes [`getaddrinfo_handler`] handed out and
+    /// [`freeaddrinfo_handler`] hasn't freed yet. Each node is one guest
+    /// allocation holding the `struct addrinfo`, its `sockaddr_in` and its
+    /// canonical name, so a caller may free a list or any tail of it.
+    addrinfo_nodes: HashSet<u32>,
+    /// Guest heap address of the `gai_strerror()` messages, allocated on
+    /// first use and kept for the library's lifetime.
+    gai_messages: Option<u32>,
 }
 
 /// `SIGBREAKF_CTRL_C` (bit 12) -- `exec/exec.h`'s standard Ctrl-C signal
@@ -440,6 +498,8 @@ impl BsdSocketState {
             dtablesize: MAX_OPEN_SOCKETS as u32,
             event_cursor: -1,
             access: NetAccess::Host,
+            addrinfo_nodes: HashSet::new(),
+            gai_messages: None,
         }
     }
 
@@ -2153,6 +2213,399 @@ fn inet_makeaddr_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     Ok(())
 }
 
+// --- inet_aton/inet_pton/inet_ntop: the text parsers and formatters are
+// ports of AmiNetXDuo's (src/bsdsocket/inet.c, src/config/config_text.c
+// and config_text6.c), so the same text is an address in both libraries.
+
+/// The byte at `i` of a guest string read without its NUL, or `0` past
+/// its end, so the parsers below can look ahead as C does.
+fn byte_at(s: &[u8], i: usize) -> u8 {
+    s.get(i).copied().unwrap_or(0)
+}
+
+/// `inet_aton()`'s 4.3BSD parser (AmiNetXDuo's `bsd_inet_parse()`): up
+/// to four dot-separated parts, each decimal, octal (leading `0`) or
+/// hexadecimal (leading `0x`). In the `a`, `a.b` and `a.b.c` short forms
+/// the last part fills the remaining bytes.
+fn parse_inet_aton(s: &[u8]) -> Option<u32> {
+    let mut parts = [0u32; 4];
+    let mut n = 0;
+    let mut i = 0;
+    loop {
+        let mut value: u32 = 0;
+        let mut base = 10;
+        let mut digits = 0;
+        if byte_at(s, i) == b'0' {
+            i += 1;
+            digits += 1;
+            if matches!(byte_at(s, i), b'x' | b'X') {
+                i += 1;
+                base = 16;
+                digits = 0;
+            } else {
+                base = 8;
+            }
+        }
+        while let Some(digit) = char::from(byte_at(s, i)).to_digit(base.max(10)) {
+            if digit >= base {
+                break;
+            }
+            // A one-part address may use all 32 bits, but not wrap them.
+            value = value.checked_mul(base)?.checked_add(digit)?;
+            digits += 1;
+            i += 1;
+        }
+        if digits == 0 || n >= 4 {
+            return None;
+        }
+        parts[n] = value;
+        n += 1;
+        if byte_at(s, i) != b'.' {
+            break;
+        }
+        i += 1;
+    }
+    if byte_at(s, i) != 0 || parts[n - 1] > u32::MAX >> ((n - 1) * 8) {
+        return None;
+    }
+    let mut packed = parts[n - 1];
+    for (k, &part) in parts[..n - 1].iter().enumerate() {
+        if part > 0xFF {
+            return None;
+        }
+        packed |= part << (24 - k * 8);
+    }
+    Some(packed)
+}
+
+/// `inet_pton(AF_INET)`'s parser (AmiNetXDuo's `bsd_inet_pton4()`):
+/// exactly four decimal parts of 0..255, with no leading zeros, so that
+/// `"0177.0.0.1"` isn't an address here rather than `127.0.0.1` as
+/// [`parse_inet_aton`] reads it.
+fn parse_inet_pton4(s: &[u8]) -> Option<u32> {
+    let mut addr = 0u32;
+    let mut i = 0;
+    for part in 0..4 {
+        if part > 0 {
+            if byte_at(s, i) != b'.' {
+                return None;
+            }
+            i += 1;
+        }
+        let start = i;
+        let mut value = 0u32;
+        while byte_at(s, i).is_ascii_digit() {
+            if i - start == 3 {
+                return None;
+            }
+            value = value * 10 + u32::from(byte_at(s, i) - b'0');
+            i += 1;
+        }
+        let digits = i - start;
+        if digits == 0 || value > 255 || (digits > 1 && byte_at(s, start) == b'0') {
+            return None;
+        }
+        addr = (addr << 8) | value;
+    }
+    (byte_at(s, i) == 0).then_some(addr)
+}
+
+/// A strict dotted quad: four decimal parts of 0..255, blanks around it
+/// allowed (AmiNetXDuo's `ami_config_parse_ip()`). What `getaddrinfo()`
+/// takes as a numeric host, and the IPv4 tail of an IPv6 address.
+fn parse_dotted_quad(s: &[u8]) -> Option<u32> {
+    let mut i = 0;
+    while matches!(byte_at(s, i), b' ' | b'\t') {
+        i += 1;
+    }
+    if byte_at(s, i) == 0 {
+        return None;
+    }
+    let mut parts = [0u8; 4];
+    let mut count = 0;
+    loop {
+        let mut value = 0u32;
+        let mut digits = 0;
+        while byte_at(s, i).is_ascii_digit() {
+            let digit = u32::from(byte_at(s, i) - b'0');
+            if value > (255 - digit) / 10 {
+                return None;
+            }
+            value = value * 10 + digit;
+            digits += 1;
+            i += 1;
+        }
+        if digits == 0 || count >= 4 {
+            return None;
+        }
+        parts[count] = value as u8;
+        count += 1;
+        if byte_at(s, i) != b'.' {
+            break;
+        }
+        i += 1;
+    }
+    while matches!(byte_at(s, i), b' ' | b'\t') {
+        i += 1;
+    }
+    (byte_at(s, i) == 0 && count == 4).then(|| u32::from_be_bytes(parts))
+}
+
+/// `inet_pton(AF_INET6)`'s parser (AmiNetXDuo's `ami_config_parse_ip6()`
+/// with no prefix output): the RFC 4291 2.2 text form, with blanks
+/// around it allowed and an optional dotted-quad tail. A `%zone` or
+/// `/prefix` suffix makes the text no address.
+fn parse_inet_pton6(s: &[u8]) -> Option<[u8; 16]> {
+    let ends = |c: u8| matches!(c, 0 | b'/' | b'%' | b' ' | b'\t');
+    let mut group = [0u16; 8];
+    let mut count = 0;
+    // Where the groups "::" stands for go.
+    let mut gap: Option<usize> = None;
+    let mut i = 0;
+    while matches!(byte_at(s, i), b' ' | b'\t') {
+        i += 1;
+    }
+    if byte_at(s, i) == b':' {
+        if byte_at(s, i + 1) != b':' {
+            return None;
+        }
+        gap = Some(0);
+        i += 2;
+    }
+    while !ends(byte_at(s, i)) {
+        // A '.' before the next ':' starts a dotted quad, which fills the
+        // last two groups and ends the address.
+        let mut look = i;
+        while !ends(byte_at(s, look)) && !matches!(byte_at(s, look), b':' | b'.') {
+            look += 1;
+        }
+        if byte_at(s, look) == b'.' {
+            let mut end = i;
+            while !ends(byte_at(s, end)) {
+                end += 1;
+            }
+            if end - i > 15 || count + 2 > 8 {
+                return None;
+            }
+            let v4 = parse_dotted_quad(&s[i..end])?;
+            group[count] = (v4 >> 16) as u16;
+            group[count + 1] = v4 as u16;
+            count += 2;
+            i = end;
+            break;
+        }
+        let mut value = 0u16;
+        let mut digits = 0;
+        while let Some(digit) = char::from(byte_at(s, i)).to_digit(16) {
+            if digits == 4 {
+                return None;
+            }
+            value = (value << 4) | digit as u16;
+            digits += 1;
+            i += 1;
+        }
+        if digits == 0 || count == 8 {
+            return None;
+        }
+        group[count] = value;
+        count += 1;
+        if byte_at(s, i) != b':' {
+            break;
+        }
+        i += 1;
+        if byte_at(s, i) == b':' {
+            if gap.is_some() {
+                return None;
+            }
+            gap = Some(count);
+            i += 1;
+            if ends(byte_at(s, i)) {
+                break;
+            }
+        } else if ends(byte_at(s, i)) {
+            return None;
+        }
+    }
+    while matches!(byte_at(s, i), b' ' | b'\t') {
+        i += 1;
+    }
+    if byte_at(s, i) != 0 {
+        return None;
+    }
+    match gap {
+        None if count != 8 => return None,
+        None => {}
+        // "::" stands for at least one group.
+        Some(_) if count == 8 => return None,
+        Some(gap) => {
+            let shift = 8 - count;
+            for k in (gap..count).rev() {
+                group[k + shift] = group[k];
+            }
+            group[gap..gap + shift].fill(0);
+        }
+    }
+    let mut addr = [0u8; 16];
+    for (k, g) in group.iter().enumerate() {
+        addr[2 * k..2 * k + 2].copy_from_slice(&g.to_be_bytes());
+    }
+    Some(addr)
+}
+
+/// An IPv6 address in RFC 5952 text, as AmiNetXDuo's `ami_format_ip6()`
+/// writes it: lowercase hex, the longest run of two or more zero groups
+/// (the leftmost on a tie) written `::`, and a dotted-quad tail for the
+/// IPv4-mapped and IPv4-compatible forms, as other stacks write them.
+fn format_inet6(addr: &[u8; 16]) -> String {
+    let group: [u16; 8] =
+        std::array::from_fn(|k| u16::from_be_bytes([addr[2 * k], addr[2 * k + 1]]));
+    let mut best: Option<(usize, usize)> = None;
+    let mut run_at = None;
+    for (k, &g) in group.iter().enumerate() {
+        if g != 0 {
+            run_at = None;
+            continue;
+        }
+        let at = *run_at.get_or_insert(k);
+        if best.is_none_or(|(_, len)| k + 1 - at > len) {
+            best = Some((at, k + 1 - at));
+        }
+    }
+    let best = best.filter(|&(_, len)| len >= 2);
+
+    let mut text = String::new();
+    for (k, &g) in group.iter().enumerate() {
+        if let Some((at, len)) = best
+            && (at..at + len).contains(&k)
+        {
+            if k == at {
+                text.push(':');
+            }
+            continue;
+        }
+        if k != 0 {
+            text.push(':');
+        }
+        if k == 6
+            && let Some((0, len)) = best
+            && (len == 6 || (len == 5 && group[5] == 0xFFFF))
+        {
+            text.push_str(&Ipv4Addr::new(addr[12], addr[13], addr[14], addr[15]).to_string());
+            break;
+        }
+        text.push_str(&format!("{g:x}"));
+    }
+    if let Some((at, len)) = best
+        && at + len == 8
+    {
+        text.push(':');
+    }
+    text
+}
+
+/// `inet_aton(cp, addr)`. `D0` = `1` with the address stored at `addr`
+/// (if not `NULL`), or `0` if `cp` is no address in
+/// [`parse_inet_aton`]'s 4.3BSD forms. Sets no `Errno()`.
+fn inet_aton_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let cp_ptr = ctx.cpu.address_register(AddressRegister(0));
+    let addr_ptr = ctx.cpu.address_register(AddressRegister(1));
+    let parsed = if cp_ptr == 0 {
+        None
+    } else {
+        parse_inet_aton(&crate::guestmem::read_c_string(ctx.mem, cp_ptr))
+    };
+    let Some(addr) = parsed else {
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    };
+    if addr_ptr != 0 {
+        ctx.mem.write_u32(addr_ptr, addr);
+    }
+    ctx.cpu.set_data_register(DataRegister(0), 1);
+    Ok(())
+}
+
+/// `inet_ntop(af, src, dst, size)`. `D0` = `dst` holding the text form
+/// of the `AF_INET` or `AF_INET6` address at `src`, or `NULL` with
+/// `Errno()` set: `EFAULT` for a `NULL` `src` or `dst`, `EAFNOSUPPORT`
+/// for another family, `ENOSPC` if the text and its NUL don't fit in
+/// `size` bytes. `AF_INET6` works although the sockets are IPv4 only:
+/// it is a conversion, as in AmiNetXDuo's IPv6 build.
+fn inet_ntop_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let af = ctx.cpu.data_register(DataRegister(0)) as i32;
+    let src = ctx.cpu.address_register(AddressRegister(0));
+    let dst = ctx.cpu.address_register(AddressRegister(1));
+    let size = ctx.cpu.data_register(DataRegister(1)) as i32;
+
+    let fail = |ctx: &mut HandlerContext<'_, C>, code: i32| {
+        ctx.bsdsocket.set_errno(ctx.mem, code);
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+    };
+
+    if src == 0 || dst == 0 {
+        fail(ctx, EFAULT);
+        return Ok(());
+    }
+    let text = match af {
+        AF_INET => Ipv4Addr::from(ctx.mem.read_u32(src)).to_string(),
+        AF_INET6 | AF_INET6_23 => {
+            let addr: [u8; 16] =
+                std::array::from_fn(|k| ctx.mem.read_u8(src.wrapping_add(k as u32)));
+            format_inet6(&addr)
+        }
+        _ => {
+            fail(ctx, EAFNOSUPPORT);
+            return Ok(());
+        }
+    };
+    if size <= text.len() as i32 {
+        fail(ctx, ENOSPC);
+        return Ok(());
+    }
+    crate::guestmem::write_c_string(ctx.mem, dst, text.as_bytes());
+    ctx.cpu.set_data_register(DataRegister(0), dst);
+    Ok(())
+}
+
+/// `inet_pton(af, src, dst)`. `D0` = `1` with the address stored at
+/// `dst` (4 bytes for `AF_INET`, 16 for `AF_INET6`), `0` if `src` is no
+/// address of that family, or `-1` with `Errno()` set: `EAFNOSUPPORT`
+/// for another family, `EFAULT` for a `NULL` `src` or `dst`.
+fn inet_pton_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let af = ctx.cpu.data_register(DataRegister(0)) as i32;
+    let src = ctx.cpu.address_register(AddressRegister(0));
+    let dst = ctx.cpu.address_register(AddressRegister(1));
+
+    let fail = |ctx: &mut HandlerContext<'_, C>, code: i32| {
+        ctx.bsdsocket.set_errno(ctx.mem, code);
+        ctx.cpu.set_data_register(DataRegister(0), 0xFFFF_FFFF);
+    };
+
+    if !matches!(af, AF_INET | AF_INET6 | AF_INET6_23) {
+        fail(ctx, EAFNOSUPPORT);
+        return Ok(());
+    }
+    if src == 0 || dst == 0 {
+        fail(ctx, EFAULT);
+        return Ok(());
+    }
+    let text = crate::guestmem::read_c_string(ctx.mem, src);
+    let parsed = if af == AF_INET {
+        parse_inet_pton4(&text).map(|addr| addr.to_be_bytes().to_vec())
+    } else {
+        parse_inet_pton6(&text).map(|addr| addr.to_vec())
+    };
+    let Some(bytes) = parsed else {
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    };
+    for (k, &b) in bytes.iter().enumerate() {
+        ctx.mem.write_u8(dst.wrapping_add(k as u32), b);
+    }
+    ctx.cpu.set_data_register(DataRegister(0), 1);
+    Ok(())
+}
+
 /// Shared `struct hostent` builder for [`gethostbyname_handler`] and
 /// [`gethostbyaddr_handler`]'s identical result shape (one name, no
 /// aliases, one or more `AF_INET` addresses): frees the *previous*
@@ -2766,6 +3219,665 @@ fn gethostid_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     Ok(())
 }
 
+// --- getaddrinfo/freeaddrinfo/gai_strerror/getnameinfo, as AmiNetXDuo's
+// src/bsdsocket/addrinfo.c has them in a build without IPv6:
+// getaddrinfo() answers AF_INET only, with at most one address.
+
+/// `struct addrinfo` (32 bytes): `ai_flags`, `ai_family`, `ai_socktype`,
+/// `ai_protocol`, `ai_addrlen`, `ai_addr`, `ai_canonname`, `ai_next`.
+const ADDRINFO_SIZE: u32 = 32;
+const AI_ADDR_OFFSET: u32 = 20;
+const AI_CANONNAME_OFFSET: u32 = 24;
+const AI_NEXT_OFFSET: u32 = 28;
+
+/// `sockaddr_in6` with `sin6_len` (28 bytes): `sin6_len`, `sin6_family`,
+/// `sin6_port`, `sin6_flowinfo`, `sin6_addr` (at 8), `sin6_scope_id`.
+/// The NDK headers' version with `AF_INET6` 23 has the family at byte 0
+/// and padding at byte 1, at the same size and offsets otherwise.
+const SOCKADDR_IN6_SIZE: u32 = 28;
+
+/// The `ai_flags` `getaddrinfo()` accepts: AmiNetXDuo's `AI_MASK`,
+/// `AI_EXT` and `AI_ADDRCONFIG`.
+const AI_ACCEPTED: i32 =
+    AI_PASSIVE | AI_CANONNAME | AI_NUMERICHOST | AI_NUMERICSERV | AI_EXT | AI_ADDRCONFIG;
+
+/// The flags `getnameinfo()` accepts.
+const NI_ACCEPTED: u32 =
+    NI_NUMERICHOST | NI_NUMERICSERV | NI_NOFQDN | NI_NAMEREQD | NI_DGRAM | NI_WITHSCOPEID;
+
+/// `gai_strerror()`'s messages, AmiNetXDuo's text for each code.
+const GAI_MESSAGES: [(i32, &str); 14] = [
+    (0, "no error"),
+    (EAI_BADFLAGS, "invalid value for ai_flags"),
+    (EAI_NONAME, "name or service is not known"),
+    (EAI_AGAIN, "temporary failure in name resolution"),
+    (EAI_FAIL, "non-recoverable failure in name resolution"),
+    (EAI_NODATA, "no address associated with name"),
+    (EAI_FAMILY, "ai_family not supported"),
+    (EAI_SOCKTYPE, "ai_socktype not supported"),
+    (EAI_SERVICE, "service not supported for ai_socktype"),
+    (EAI_ADDRFAMILY, "address family for name not supported"),
+    (EAI_MEMORY, "memory allocation failure"),
+    (EAI_SYSTEM, "system error"),
+    (EAI_BADHINTS, "invalid value for hints"),
+    (EAI_PROTOCOL, "resolved protocol is unknown"),
+];
+
+/// `gai_strerror()`'s answer to a code not in [`GAI_MESSAGES`].
+const GAI_UNKNOWN_MESSAGE: &str = "unknown error";
+
+/// Every `gai_strerror()` text, in the order [`gai_strerror_handler`]
+/// lays them out in guest memory: [`GAI_MESSAGES`], then
+/// [`GAI_UNKNOWN_MESSAGE`].
+fn gai_strerror_texts() -> impl Iterator<Item = &'static str> + Clone {
+    GAI_MESSAGES
+        .iter()
+        .map(|&(_, text)| text)
+        .chain(std::iter::once(GAI_UNKNOWN_MESSAGE))
+}
+
+/// The position of `gai_strerror(errnum)`'s text in
+/// [`gai_strerror_texts`].
+fn gai_strerror_index(errnum: i32) -> usize {
+    GAI_MESSAGES
+        .iter()
+        .position(|&(code, _)| code == errnum)
+        .unwrap_or(GAI_MESSAGES.len())
+}
+
+/// A `getaddrinfo()` port: strict decimal up to 65535, as AmiNetXDuo's
+/// `bsd_gai_number()` reads it.
+fn parse_gai_port(s: &[u8]) -> Option<u16> {
+    if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    s.iter().try_fold(0u16, |value, &c| {
+        value.checked_mul(10)?.checked_add(u16::from(c - b'0'))
+    })
+}
+
+/// `getaddrinfo()`'s hints, validated as AmiNetXDuo does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AddrInfoHints {
+    flags: i32,
+    family: i32,
+    socktype: i32,
+    protocol: i32,
+}
+
+/// Reads and checks the `struct addrinfo` hints at `ptr` (`NULL` for
+/// none): `EAI_BADHINTS` if any field but the first four is set,
+/// `EAI_BADFLAGS`, `EAI_FAMILY` (anything but `AF_UNSPEC` and `AF_INET`,
+/// as in an IPv4-only build), `EAI_SOCKTYPE` or `EAI_PROTOCOL` for a
+/// value it doesn't take, and `EAI_SOCKTYPE` for a protocol of the other
+/// socket type.
+fn read_addrinfo_hints(mem: &dyn AddressSpace, ptr: u32) -> Result<AddrInfoHints, i32> {
+    if ptr == 0 {
+        return Ok(AddrInfoHints::default());
+    }
+    let field = |offset: u32| mem.read_u32(ptr.wrapping_add(offset));
+    if (16..ADDRINFO_SIZE)
+        .step_by(4)
+        .any(|offset| field(offset) != 0)
+    {
+        return Err(EAI_BADHINTS);
+    }
+    let hints = AddrInfoHints {
+        flags: field(0) as i32,
+        family: field(4) as i32,
+        socktype: field(8) as i32,
+        protocol: field(12) as i32,
+    };
+    if hints.flags & !AI_ACCEPTED != 0 {
+        return Err(EAI_BADFLAGS);
+    }
+    if hints.family != AF_UNSPEC && hints.family != AF_INET {
+        return Err(EAI_FAMILY);
+    }
+    if !matches!(hints.socktype, 0 | SOCK_STREAM | SOCK_DGRAM) {
+        return Err(EAI_SOCKTYPE);
+    }
+    if !matches!(hints.protocol, 0 | IPPROTO_TCP | IPPROTO_UDP) {
+        return Err(EAI_PROTOCOL);
+    }
+    if (hints.socktype, hints.protocol) == (SOCK_STREAM, IPPROTO_UDP)
+        || (hints.socktype, hints.protocol) == (SOCK_DGRAM, IPPROTO_TCP)
+    {
+        return Err(EAI_SOCKTYPE);
+    }
+    Ok(hints)
+}
+
+/// The port of `getaddrinfo()`'s `servname` (`None` or empty: 0), and
+/// the socket type it implies, as AmiNetXDuo's `bsd_gai_service()` finds
+/// it: a number as it is; a name from the services database for the
+/// hinted type's protocol, or with no type hinted, for TCP and then UDP.
+/// `EAI_NONAME` for a name with `AI_NUMERICSERV`, `EAI_SERVICE` for an
+/// unknown one.
+fn gai_service(servname: Option<&[u8]>, flags: i32, socktype: i32) -> Result<(u16, i32), i32> {
+    let Some(servname) = servname.filter(|s| !s.is_empty()) else {
+        return Ok((0, socktype));
+    };
+    if let Some(port) = parse_gai_port(servname) {
+        return Ok((port, socktype));
+    }
+    if flags & AI_NUMERICSERV != 0 {
+        return Err(EAI_NONAME);
+    }
+    let proto = if socktype == SOCK_DGRAM { "udp" } else { "tcp" };
+    if let Some(port) = service_port_by_name(servname, proto) {
+        return Ok((port, socktype));
+    }
+    if socktype == 0
+        && let Some(port) = service_port_by_name(servname, "udp")
+    {
+        return Ok((port, SOCK_DGRAM));
+    }
+    Err(EAI_SERVICE)
+}
+
+/// The port the host's services database has for `name` and `proto`.
+#[cfg(unix)]
+fn service_port_by_name(name: &[u8], proto: &str) -> Option<u16> {
+    let name_c = std::ffi::CString::new(name).ok()?;
+    let proto_c = std::ffi::CString::new(proto).ok()?;
+    let raw = unsafe { libc::getservbyname(name_c.as_ptr(), proto_c.as_ptr()) };
+    // s_port is in network byte order: see getservbyname_handler.
+    (!raw.is_null()).then(|| u16::from_be(unsafe { (*raw).s_port } as u16))
+}
+
+/// The name the host's services database has for `port` and `proto`.
+#[cfg(unix)]
+fn service_name_by_port(port: u16, proto: &str) -> Option<Vec<u8>> {
+    let proto_c = std::ffi::CString::new(proto).ok()?;
+    let raw = unsafe { libc::getservbyport(port.to_be() as libc::c_int, proto_c.as_ptr()) };
+    if raw.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { std::ffi::CStr::from_ptr((*raw).s_name) }
+            .to_bytes()
+            .to_vec(),
+    )
+}
+
+/// See the Unix version: no services database here, as for
+/// [`getservbyname_handler`].
+#[cfg(not(unix))]
+fn service_port_by_name(_name: &[u8], _proto: &str) -> Option<u16> {
+    None
+}
+
+#[cfg(not(unix))]
+fn service_name_by_port(_port: u16, _proto: &str) -> Option<Vec<u8>> {
+    None
+}
+
+/// The host's resolver's `EAI_*` code as the library's: AmiNetXDuo's
+/// `bsd_gai_error()` keeps "try again", memory and hard failures apart,
+/// and calls everything else `EAI_NONAME`.
+#[cfg(unix)]
+fn host_gai_error(code: i32) -> i32 {
+    match code {
+        libc::EAI_AGAIN => EAI_AGAIN,
+        libc::EAI_MEMORY => EAI_MEMORY,
+        libc::EAI_FAIL => EAI_FAIL,
+        _ => EAI_NONAME,
+    }
+}
+
+/// The first IPv4 address the host's resolver has for `name`, or the
+/// `EAI_*` code of its failure. A real, blocking lookup, as
+/// [`gethostbyname_handler`]'s.
+#[cfg(unix)]
+fn host_addr_by_name(name: &[u8]) -> Result<Ipv4Addr, i32> {
+    let name_c = std::ffi::CString::new(name).map_err(|_| EAI_NONAME)?;
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_family = libc::AF_INET;
+    let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+    let rc = unsafe { libc::getaddrinfo(name_c.as_ptr(), std::ptr::null(), &hints, &mut res) };
+    if rc != 0 {
+        return Err(host_gai_error(rc));
+    }
+    let mut found = None;
+    let mut ai = res;
+    while !ai.is_null() {
+        let entry = unsafe { &*ai };
+        if entry.ai_family == libc::AF_INET && !entry.ai_addr.is_null() {
+            let sin = unsafe { &*entry.ai_addr.cast::<libc::sockaddr_in>() };
+            found = Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
+            break;
+        }
+        ai = entry.ai_next;
+    }
+    unsafe { libc::freeaddrinfo(res) };
+    found.ok_or(EAI_NONAME)
+}
+
+/// The name the host's resolver has for `addr`, or the `EAI_*` code of
+/// its failure. A real, blocking lookup, as [`gethostbyaddr_handler`]'s.
+#[cfg(unix)]
+fn host_name_by_addr(addr: Ipv4Addr) -> Result<Vec<u8>, i32> {
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sa.sin_family = libc::AF_INET as libc::sa_family_t;
+    sa.sin_addr.s_addr = u32::from(addr).to_be();
+    let mut host_buf = [0 as libc::c_char; libc::NI_MAXHOST as usize];
+    let rc = unsafe {
+        libc::getnameinfo(
+            (&raw const sa).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            host_buf.as_mut_ptr(),
+            host_buf.len() as libc::socklen_t,
+            std::ptr::null_mut(),
+            0,
+            libc::NI_NAMEREQD,
+        )
+    };
+    if rc != 0 {
+        return Err(host_gai_error(rc));
+    }
+    Ok(unsafe { std::ffi::CStr::from_ptr(host_buf.as_ptr()) }
+        .to_bytes()
+        .to_vec())
+}
+
+/// See the Unix version: `std::net`'s resolver, which doesn't tell
+/// failures apart.
+#[cfg(not(unix))]
+fn host_addr_by_name(name: &[u8]) -> Result<Ipv4Addr, i32> {
+    let name = std::str::from_utf8(name).map_err(|_| EAI_NONAME)?;
+    (name, 0u16)
+        .to_socket_addrs()
+        .map_err(|_| EAI_NONAME)?
+        .find_map(|sa| match sa {
+            std::net::SocketAddr::V4(v4) => Some(*v4.ip()),
+            std::net::SocketAddr::V6(_) => None,
+        })
+        .ok_or(EAI_NONAME)
+}
+
+/// See the Unix version and [`gethostbyaddr_handler`]'s: no reverse
+/// lookup here, so `getnameinfo()` answers numeric hosts.
+#[cfg(not(unix))]
+fn host_name_by_addr(_addr: Ipv4Addr) -> Result<Vec<u8>, i32> {
+    Err(EAI_NONAME)
+}
+
+impl BsdSocketState {
+    /// The IPv4 address `getaddrinfo()` resolves the name `name` to, or
+    /// its `EAI_*` code. With [`NetAccess::Loopback`], only the loopback
+    /// host table: any other name fails with `EAI_AGAIN`, as AmiNetXDuo's
+    /// does with no name server to ask.
+    fn addr_by_name(&self, name: &[u8]) -> Result<Ipv4Addr, i32> {
+        match self.access {
+            NetAccess::Host => host_addr_by_name(name),
+            NetAccess::Loopback => loopback_host_by_name(&String::from_utf8_lossy(name))
+                .map(|(_, addr)| addr)
+                .map_err(|_| EAI_AGAIN),
+        }
+    }
+
+    /// The name `getnameinfo()` finds for `addr`, or its `EAI_*` code.
+    /// With [`NetAccess::Loopback`], only the loopback host table's
+    /// `127.0.0.1`: a 169.254/16 address fails with `EAI_NONAME`, as
+    /// AmiNetXDuo asks no unicast server about those, and any other with
+    /// `EAI_AGAIN`, as there is no name server to ask.
+    fn name_by_addr(&self, addr: Ipv4Addr) -> Result<Vec<u8>, i32> {
+        match self.access {
+            NetAccess::Host => host_name_by_addr(addr),
+            NetAccess::Loopback if addr == Ipv4Addr::LOCALHOST => {
+                Ok(LOOPBACK_HOST_NAMES[0].as_bytes().to_vec())
+            }
+            NetAccess::Loopback if addr.is_link_local() => Err(EAI_NONAME),
+            NetAccess::Loopback => Err(EAI_AGAIN),
+        }
+    }
+
+    /// Whether `AI_ADDRCONFIG` finds an IPv4 address configured: an
+    /// interface other than loopback has one. The host's network is
+    /// taken to have one; a stack with only its loopback interface has
+    /// none.
+    fn ipv4_configured(&self) -> bool {
+        self.access == NetAccess::Host
+    }
+}
+
+/// Builds one `getaddrinfo()` result node in a single guest allocation:
+/// the `struct addrinfo`, then its `sockaddr_in`, then the canonical name
+/// if there is one. `None` if the guest heap is full.
+fn build_addrinfo_node<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    socktype: i32,
+    protocol: i32,
+    sa: SocketAddrV4,
+    canonname: Option<&[u8]>,
+) -> Option<u32> {
+    let name_size = canonname.map_or(0, |name| name.len() as u32 + 1);
+    let node = ctx
+        .heap
+        .alloc(&mut *ctx.mem, ADDRINFO_SIZE + SOCKADDR_IN_SIZE + name_size)
+        .ok()?;
+    let addr = node + ADDRINFO_SIZE;
+    let name = addr + SOCKADDR_IN_SIZE;
+    ctx.mem.write_u32(node, 0); // ai_flags
+    ctx.mem.write_u32(node + 4, AF_INET as u32); // ai_family
+    ctx.mem.write_u32(node + 8, socktype as u32); // ai_socktype
+    ctx.mem.write_u32(node + 12, protocol as u32); // ai_protocol
+    ctx.mem.write_u32(node + 16, SOCKADDR_IN_SIZE); // ai_addrlen
+    ctx.mem.write_u32(node + AI_ADDR_OFFSET, addr);
+    ctx.mem.write_u32(
+        node + AI_CANONNAME_OFFSET,
+        if canonname.is_some() { name } else { 0 },
+    );
+    ctx.mem.write_u32(node + AI_NEXT_OFFSET, 0);
+    write_sockaddr_in(ctx.mem, addr, sa);
+    if let Some(canonname) = canonname {
+        crate::guestmem::write_c_string(ctx.mem, name, canonname);
+    }
+    ctx.bsdsocket.addrinfo_nodes.insert(node);
+    Some(node)
+}
+
+/// [`getaddrinfo_handler`]'s lookup: the result list, or an `EAI_*`
+/// code. Follows AmiNetXDuo's `bsd_getaddrinfo()` step by step.
+fn getaddrinfo_lookup<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    nodename: Option<&[u8]>,
+    servname: Option<&[u8]>,
+    hints_ptr: u32,
+) -> Result<(u32, SocketAddrV4), i32> {
+    let nodename = nodename.filter(|s| !s.is_empty());
+    if nodename.is_none() && servname.is_none_or(|s| s.is_empty()) {
+        return Err(EAI_NONAME);
+    }
+    let hints = read_addrinfo_hints(ctx.mem, hints_ptr)?;
+    let mut socktype = hints.socktype;
+    if socktype == 0 && hints.protocol != 0 {
+        socktype = if hints.protocol == IPPROTO_UDP {
+            SOCK_DGRAM
+        } else {
+            SOCK_STREAM
+        };
+    }
+    let (port, socktype) = gai_service(servname, hints.flags, socktype)?;
+    let socktype = if socktype == 0 { SOCK_STREAM } else { socktype };
+    let protocol = match hints.protocol {
+        0 if socktype == SOCK_DGRAM => IPPROTO_UDP,
+        0 => IPPROTO_TCP,
+        protocol => protocol,
+    };
+    let allow4 = hints.flags & AI_ADDRCONFIG == 0 || ctx.bsdsocket.ipv4_configured();
+    let canonname = nodename.filter(|_| hints.flags & AI_CANONNAME != 0);
+
+    let addr = match nodename {
+        // The address a server binds to with AI_PASSIVE, or else the one a
+        // client on this machine connects to.
+        None if !allow4 => return Err(EAI_ADDRFAMILY),
+        None if hints.flags & AI_PASSIVE != 0 => Ipv4Addr::UNSPECIFIED,
+        None => Ipv4Addr::LOCALHOST,
+        Some(name) => match parse_dotted_quad(name) {
+            Some(_) if !allow4 => return Err(EAI_ADDRFAMILY),
+            Some(addr) => Ipv4Addr::from(addr),
+            None if hints.flags & AI_NUMERICHOST != 0 => return Err(EAI_NONAME),
+            // AI_ADDRCONFIG with no IPv4 address configured asks nothing.
+            None if !allow4 => return Err(EAI_NONAME),
+            None => ctx.bsdsocket.addr_by_name(name)?,
+        },
+    };
+    let sa = SocketAddrV4::new(addr, port);
+    let node = build_addrinfo_node(ctx, socktype, protocol, sa, canonname).ok_or(EAI_MEMORY)?;
+    Ok((node, sa))
+}
+
+/// `getaddrinfo(nodename, servname, hints, res)`. `D0` = `0` with `*res`
+/// pointing at the result list, or an `EAI_*` code with `*res` `NULL`
+/// (`EAI_FAIL` if `res` is `NULL`). Answers `AF_INET` only, with one
+/// address, as AmiNetXDuo's build without IPv6 does. The list belongs to
+/// the library until [`freeaddrinfo_handler`] frees it.
+///
+/// A numeric host is a strict dotted quad ([`parse_dotted_quad`]); a
+/// name resolves through the host's resolver, or with
+/// [`NetAccess::Loopback`] only from the loopback host table, failing
+/// with `EAI_AGAIN` otherwise. A service name comes from the host's
+/// services database in either mode: that is no network access.
+fn getaddrinfo_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let node_ptr = ctx.cpu.address_register(AddressRegister(0));
+    let serv_ptr = ctx.cpu.address_register(AddressRegister(1));
+    let hints_ptr = ctx.cpu.address_register(AddressRegister(2));
+    let res_ptr = ctx.cpu.address_register(AddressRegister(3));
+
+    if res_ptr == 0 {
+        ctx.cpu.set_data_register(DataRegister(0), EAI_FAIL as u32);
+        return Ok(());
+    }
+    ctx.mem.write_u32(res_ptr, 0);
+
+    let read =
+        |mem: &C::Memory, ptr: u32| (ptr != 0).then(|| crate::guestmem::read_c_string(mem, ptr));
+    let nodename = read(ctx.mem, node_ptr);
+    let servname = read(ctx.mem, serv_ptr);
+    let result = getaddrinfo_lookup(ctx, nodename.as_deref(), servname.as_deref(), hints_ptr);
+
+    let shown = |s: &Option<Vec<u8>>| {
+        s.as_ref().map_or("NULL".to_string(), |s| {
+            format!("{:?}", String::from_utf8_lossy(s))
+        })
+    };
+    let call = format!("getaddrinfo({}, {})", shown(&nodename), shown(&servname));
+    let code = match result {
+        Ok((node, sa)) => {
+            ctx.mem.write_u32(res_ptr, node);
+            *ctx.call_detail = Some(format!("{call} -> {sa}"));
+            0
+        }
+        Err(code) => {
+            *ctx.call_detail = Some(format!("{call} -> failed ({code})"));
+            code
+        }
+    };
+    ctx.cpu.set_data_register(DataRegister(0), code as u32);
+    Ok(())
+}
+
+/// `freeaddrinfo(ai)`. Frees `ai` and the nodes after it, as
+/// AmiNetXDuo's does, so a tail of a list may be freed on its own. Stops
+/// at the first node [`getaddrinfo_handler`] didn't hand out or that is
+/// already free: a stray pointer frees nothing.
+fn freeaddrinfo_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let mut ai = ctx.cpu.address_register(AddressRegister(0));
+    while ai != 0 && ctx.bsdsocket.addrinfo_nodes.remove(&ai) {
+        let next = ctx.mem.read_u32(ai.wrapping_add(AI_NEXT_OFFSET));
+        let _ = ctx.heap.free(ai);
+        ai = next;
+    }
+    Ok(())
+}
+
+/// `gai_strerror(errnum)`, `errnum` in `A0`. `D0` = AmiNetXDuo's message
+/// for the code, or `"unknown error"`. The messages stay valid for the
+/// library's lifetime: they are allocated once, on the first call.
+fn gai_strerror_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let errnum = ctx.cpu.address_register(AddressRegister(0)) as i32;
+    let texts = gai_strerror_texts();
+
+    let pool = match ctx.bsdsocket.gai_messages {
+        Some(pool) => pool,
+        None => {
+            let size: u32 = texts.clone().map(|text| text.len() as u32 + 1).sum();
+            let pool =
+                ctx.heap
+                    .alloc(&mut *ctx.mem, size)
+                    .map_err(|e| DispatchError::HandlerFailed {
+                        library: "bsdsocket.library".to_string(),
+                        lvo: -816,
+                        handler_name: "gai_strerror".to_string(),
+                        message: format!("gai_strerror: guest heap allocation failed: {e}"),
+                    })?;
+            let mut at = pool;
+            for text in texts.clone() {
+                crate::guestmem::write_c_string(ctx.mem, at, text.as_bytes());
+                at += text.len() as u32 + 1;
+            }
+            ctx.bsdsocket.gai_messages = Some(pool);
+            pool
+        }
+    };
+    let offset: u32 = texts
+        .take(gai_strerror_index(errnum))
+        .map(|text| text.len() as u32 + 1)
+        .sum();
+    ctx.cpu.set_data_register(DataRegister(0), pool + offset);
+    Ok(())
+}
+
+/// The family of the socket address at `sa`, `salen` bytes long, as
+/// AmiNetXDuo's `bsd_sa_family()` tells it (with IPv6): `sin6_family` 28
+/// at byte 1, or the NDK headers' 23 at byte 0 or 1, needs the 28 bytes
+/// of a `sockaddr_in6`; a 23 alongside an `AF_INET` byte 1 counts only
+/// at exactly that length, since a `sockaddr_in` is 16 bytes. Both
+/// spellings of `AF_INET6` come back as [`AF_INET6`]. `None` for an
+/// unknown family or a length too short for it.
+fn sockaddr_family(mem: &dyn AddressSpace, sa: u32, salen: u32) -> Option<i32> {
+    if salen < SOCKADDR_IN_SIZE {
+        return None;
+    }
+    let b0 = i32::from(mem.read_u8(sa));
+    let b1 = i32::from(mem.read_u8(sa.wrapping_add(1)));
+    if b1 == AF_INET6
+        || ((b0 == AF_INET6_23 || b1 == AF_INET6_23)
+            && (b1 != AF_INET || salen == SOCKADDR_IN6_SIZE))
+    {
+        return (salen >= SOCKADDR_IN6_SIZE).then_some(AF_INET6);
+    }
+    if b1 == AF_INET {
+        return Some(AF_INET);
+    }
+    (b1 == AF_UNSPEC && b0 <= SOCKADDR_IN_SIZE as i32).then_some(AF_UNSPEC)
+}
+
+/// What [`getnameinfo_lookup`] wrote: the host and the service text.
+type NameInfo = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// [`getnameinfo_handler`]'s work, following AmiNetXDuo's
+/// `bsd_getnameinfo()` with IPv6: `Ok` with what it wrote, or an `EAI_*`
+/// code.
+fn getnameinfo_lookup<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<NameInfo, i32> {
+    let sa = ctx.cpu.address_register(AddressRegister(0));
+    let salen = ctx.cpu.data_register(DataRegister(0));
+    let host = ctx.cpu.address_register(AddressRegister(1));
+    let hostlen = ctx.cpu.data_register(DataRegister(1));
+    let serv = ctx.cpu.address_register(AddressRegister(2));
+    let servlen = ctx.cpu.data_register(DataRegister(2));
+    let flags = ctx.cpu.data_register(DataRegister(3));
+
+    if sa == 0 {
+        return Err(EAI_FAIL);
+    }
+    let want_host = host != 0 && hostlen != 0;
+    let want_serv = serv != 0 && servlen != 0;
+    if !want_host && !want_serv {
+        return Err(EAI_NONAME);
+    }
+    if flags & !NI_ACCEPTED != 0 {
+        return Err(EAI_BADFLAGS);
+    }
+    let family = sockaddr_family(ctx.mem, sa, salen);
+    if family != Some(AF_INET) && family != Some(AF_INET6) {
+        return Err(EAI_FAMILY);
+    }
+    let port = ctx.mem.read_u16(sa.wrapping_add(2));
+    // The IPv4 address whose name is looked up: an AF_INET address, or
+    // the one an IPv4-mapped address embeds (RFC 3493 6.2). Then whether
+    // the address is "::", and its numeric text.
+    let (v4, unspecified, numeric) = if family == Some(AF_INET) {
+        let v4 = Ipv4Addr::from(ctx.mem.read_u32(sa.wrapping_add(4)));
+        (Some(v4), false, v4.to_string())
+    } else {
+        let addr: [u8; 16] =
+            std::array::from_fn(|k| ctx.mem.read_u8(sa.wrapping_add(8 + k as u32)));
+        let v4 = std::net::Ipv6Addr::from(addr).to_ipv4_mapped();
+        (v4, addr == [0; 16], format_inet6(&addr))
+    };
+
+    let mut host_text = None;
+    if want_host {
+        // RFC 3493 6.2: "::" is no host to look up.
+        if unspecified {
+            return Err(EAI_NONAME);
+        }
+        // Only IPv4 addresses are looked up: AmiNetXDuo has no reverse
+        // lookup of IPv6 addresses.
+        let found = match v4 {
+            Some(v4) if flags & NI_NUMERICHOST == 0 => ctx.bsdsocket.name_by_addr(v4),
+            _ => Err(EAI_NONAME),
+        };
+        let name = match found {
+            Ok(mut name) => {
+                if flags & NI_NOFQDN != 0
+                    && let Some(dot) = name.iter().position(|&c| c == b'.')
+                {
+                    name.truncate(dot);
+                }
+                name
+            }
+            Err(code) if flags & NI_NAMEREQD != 0 => return Err(code),
+            Err(_) => numeric.into_bytes(),
+        };
+        // POSIX says EAI_OVERFLOW, which the NDK lacks: AmiNetXDuo answers
+        // EAI_MEMORY.
+        if name.len() as u64 >= u64::from(hostlen) {
+            return Err(EAI_MEMORY);
+        }
+        crate::guestmem::write_c_string(ctx.mem, host, &name);
+        host_text = Some(name);
+    }
+
+    let mut serv_text = None;
+    if want_serv {
+        let proto = if flags & NI_DGRAM != 0 { "udp" } else { "tcp" };
+        let name = if flags & NI_NUMERICSERV == 0 {
+            service_name_by_port(port, proto)
+        } else {
+            None
+        };
+        let name = name.unwrap_or_else(|| port.to_string().into_bytes());
+        if name.len() as u64 >= u64::from(servlen) {
+            return Err(EAI_MEMORY);
+        }
+        crate::guestmem::write_c_string(ctx.mem, serv, &name);
+        serv_text = Some(name);
+    }
+    Ok((host_text, serv_text))
+}
+
+/// `getnameinfo(sa, salen, host, hostlen, serv, servlen, flags)`. `D0` =
+/// `0` with the host and service text written to the buffers given, or
+/// an `EAI_*` code. Looks up the name of an `AF_INET` address (or of the
+/// IPv4 address in an IPv4-mapped one) as [`getaddrinfo_handler`] looks
+/// up addresses; other IPv6 addresses are always numeric, as in
+/// AmiNetXDuo. Without a name, the host is numeric, or with
+/// `NI_NAMEREQD` the lookup's `EAI_*` code is the result. A text that
+/// doesn't fit its buffer fails with `EAI_MEMORY`.
+fn getnameinfo_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let code = match getnameinfo_lookup(ctx) {
+        Ok((host, serv)) => {
+            let shown = |s: Option<Vec<u8>>| {
+                s.map_or("-".to_string(), |s| {
+                    format!("{:?}", String::from_utf8_lossy(&s))
+                })
+            };
+            *ctx.call_detail = Some(format!("getnameinfo -> {} {}", shown(host), shown(serv)));
+            0
+        }
+        Err(code) => {
+            *ctx.call_detail = Some(format!("getnameinfo -> failed ({code})"));
+            code
+        }
+    };
+    ctx.cpu.set_data_register(DataRegister(0), code as u32);
+    Ok(())
+}
+
 /// `SocketBaseTagList(tags)`. `D0` = `0` on success, or (real
 /// `SocketBaseTagList`'s own documented `RESULT` contract, a real
 /// Roadshow Autodoc, not invented) the positive 1-based index of the
@@ -3254,6 +4366,13 @@ pub fn register_bsdsocket_handlers<C: Cpu + 'static>(
     reg!("ReleaseCopyOfSocket", release_socket_handler::<C>);
     reg!("GetSocketEvents", get_socket_events_handler::<C>);
     reg!("SetSocketSignals", set_socket_signals_handler::<C>);
+    reg!("inet_aton", inet_aton_handler::<C>);
+    reg!("inet_ntop", inet_ntop_handler::<C>);
+    reg!("inet_pton", inet_pton_handler::<C>);
+    reg!("freeaddrinfo", freeaddrinfo_handler::<C>);
+    reg!("getaddrinfo", getaddrinfo_handler::<C>);
+    reg!("gai_strerror", gai_strerror_handler::<C>);
+    reg!("getnameinfo", getnameinfo_handler::<C>);
 }
 
 #[cfg(test)]
@@ -3344,6 +4463,15 @@ mod tests {
         );
         rt.enable_bsdsocket(NetAccess::Host);
         rt
+    }
+
+    #[test]
+    fn lib_negsize_covers_the_last_call() {
+        // libnix's libsocket calls getnameinfo() only if lib_NegSize
+        // reaches its vector.
+        let rt = runtime_with_program(&[RTS]);
+        let negsize = rt.memory().read_u16(BSDSOCKET_LIBRARY_BASE + 16);
+        assert_eq!(negsize, 822, "getnameinfo is the last vector, -822");
     }
 
     #[test]
@@ -6033,5 +7161,723 @@ mod tests {
         let (hostent, _, herrno) = loopback_gethostbyaddr(Ipv4Addr::new(192, 0, 2, 1));
         assert_eq!(hostent, 0);
         assert_eq!(herrno, TRY_AGAIN as u32);
+    }
+
+    #[test]
+    fn inet_aton_takes_the_4_3bsd_forms() {
+        let parse = |s: &str| parse_inet_aton(s.as_bytes());
+        assert_eq!(parse("127.0.0.1"), Some(0x7F00_0001));
+        assert_eq!(parse("0177.0.0.1"), Some(0x7F00_0001), "octal part");
+        assert_eq!(parse("0x7f.1"), Some(0x7F00_0001), "hex part, a.b form");
+        assert_eq!(parse("10.1.2"), Some(0x0A01_0002), "a.b.c form");
+        assert_eq!(
+            parse("4294967295"),
+            Some(0xFFFF_FFFF),
+            "one part, all 32 bits"
+        );
+        assert_eq!(parse("0"), Some(0));
+        for bad in [
+            "",
+            "4294967296",
+            "0x100000000",
+            "1.2.3.256",
+            "256.1",
+            "1.0x1000000",
+            "1.2.3.4.5",
+            "08",
+            "0x",
+            "1.",
+            ".1",
+            "1.2.3.4 ",
+            "a.b.c.d",
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn inet_pton4_takes_only_four_decimal_parts() {
+        let parse = |s: &str| parse_inet_pton4(s.as_bytes());
+        assert_eq!(parse("192.0.2.1"), Some(0xC000_0201));
+        assert_eq!(parse("0.0.0.0"), Some(0));
+        assert_eq!(parse("255.255.255.255"), Some(0xFFFF_FFFF));
+        for bad in [
+            "0177.0.0.1",
+            "01.2.3.4",
+            "0x7f.0.0.1",
+            "1.2.3",
+            "1.2.3.4.5",
+            "256.0.0.1",
+            "1000.0.0.1",
+            " 1.2.3.4",
+            "1.2.3.4 ",
+            "",
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn dotted_quad_allows_blanks_and_leading_zeros_but_no_short_forms() {
+        let parse = |s: &str| parse_dotted_quad(s.as_bytes());
+        assert_eq!(parse("127.0.0.1"), Some(0x7F00_0001));
+        assert_eq!(parse(" 010.0.0.1\t"), Some(0x0A00_0001));
+        for bad in [
+            "",
+            " ",
+            "1.2.3",
+            "1.2.3.4.5",
+            "300.0.0.1",
+            "1.2.3.4x",
+            "localhost",
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn inet_pton6_parses_the_rfc_4291_text_form() {
+        let parse = |s: &str| parse_inet_pton6(s.as_bytes());
+        for good in [
+            "::",
+            "::1",
+            "1::",
+            "2001:db8::1",
+            "2001:DB8:0:0:8:800:200C:417A",
+            "1:2:3:4:5:6:7:8",
+            "1::8",
+            "::ffff:192.0.2.1",
+            "64:ff9b::192.0.2.1",
+        ] {
+            let want: std::net::Ipv6Addr = good.parse().unwrap();
+            assert_eq!(parse(good), Some(want.octets()), "{good:?}");
+        }
+        assert_eq!(
+            parse(" ::1\t"),
+            Some(std::net::Ipv6Addr::LOCALHOST.octets()),
+            "blanks around the address, as AmiNetXDuo allows"
+        );
+        for bad in [
+            "",
+            ":",
+            ":::",
+            ":1",
+            "1:",
+            "1::2::3",
+            "12345::",
+            "1:2:3:4:5:6:7",
+            "1:2:3:4:5:6:7:8:9",
+            "1:2:3:4:5:6:7::8",
+            "fe80::1%1",
+            "::1/128",
+            "::1.2.3",
+            "::1.2.3.4:5",
+            "::256.0.0.1",
+            "g::1",
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn inet6_text_follows_rfc_5952() {
+        let format = |s: &str| format_inet6(&s.parse::<std::net::Ipv6Addr>().unwrap().octets());
+        assert_eq!(format("::"), "::");
+        assert_eq!(format("::1"), "::1");
+        assert_eq!(format("1::"), "1::");
+        assert_eq!(format("2001:DB8:0:0:0:0:0:1"), "2001:db8::1");
+        assert_eq!(
+            format("2001:db8:0:1:1:1:1:1"),
+            "2001:db8:0:1:1:1:1:1",
+            "a single zero group stays"
+        );
+        assert_eq!(format("1:0:0:2:0:0:0:3"), "1:0:0:2::3", "the longest run");
+        assert_eq!(
+            format("1:0:0:2:0:0:3:4"),
+            "1::2:0:0:3:4",
+            "the leftmost on a tie"
+        );
+        assert_eq!(
+            format("::ffff:192.0.2.1"),
+            "::ffff:192.0.2.1",
+            "IPv4-mapped"
+        );
+        assert_eq!(format("::192.0.2.1"), "::192.0.2.1", "IPv4-compatible");
+        assert_eq!(format("::1:0:0:1"), "::1:0:0:1");
+    }
+
+    #[test]
+    fn gai_strerror_has_aminetxduos_messages() {
+        let text = |code: i32| gai_strerror_texts().nth(gai_strerror_index(code)).unwrap();
+        assert_eq!(text(0), "no error");
+        assert_eq!(text(EAI_AGAIN), "temporary failure in name resolution");
+        assert_eq!(text(EAI_PROTOCOL), "resolved protocol is unknown");
+        assert_eq!(text(42), "unknown error");
+    }
+
+    #[test]
+    fn gai_port_is_strict_decimal_up_to_65535() {
+        assert_eq!(parse_gai_port(b"80"), Some(80));
+        assert_eq!(parse_gai_port(b"0"), Some(0));
+        assert_eq!(parse_gai_port(b"65535"), Some(65535));
+        for bad in [&b"65536"[..], b"", b"8a", b"-1", b" 80", b"0x50"] {
+            assert_eq!(parse_gai_port(bad), None, "{bad:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn addrinfo_hints_are_checked_as_aminetxduo_checks_them() {
+        let hints_addr = 0x100;
+        let check = |fields: [u32; 8]| {
+            let mut mem = FlatMemory::new(0x1000);
+            for (k, &v) in fields.iter().enumerate() {
+                mem.write_u32(hints_addr + 4 * k as u32, v);
+            }
+            read_addrinfo_hints(&mem, hints_addr)
+        };
+        let hints = |flags: i32, family: i32, socktype: i32, protocol: i32| {
+            let mut fields = [0; 8];
+            fields[..4].copy_from_slice(&[flags, family, socktype, protocol].map(|v| v as u32));
+            check(fields)
+        };
+
+        let mem = FlatMemory::new(0x1000);
+        assert_eq!(read_addrinfo_hints(&mem, 0), Ok(AddrInfoHints::default()));
+        assert_eq!(
+            hints(AI_PASSIVE | AI_ADDRCONFIG, AF_INET, SOCK_DGRAM, IPPROTO_UDP),
+            Ok(AddrInfoHints {
+                flags: AI_PASSIVE | AI_ADDRCONFIG,
+                family: AF_INET,
+                socktype: SOCK_DGRAM,
+                protocol: IPPROTO_UDP,
+            })
+        );
+        assert_eq!(hints(0x40, 0, 0, 0), Err(EAI_BADFLAGS));
+        // An IPv4-only build has no AF_INET6, spelled either way.
+        assert_eq!(hints(0, AF_INET6, 0, 0), Err(EAI_FAMILY));
+        assert_eq!(hints(0, AF_INET6_23, 0, 0), Err(EAI_FAMILY));
+        assert_eq!(hints(0, 0, 3, 0), Err(EAI_SOCKTYPE));
+        assert_eq!(hints(0, 0, 0, 1), Err(EAI_PROTOCOL));
+        assert_eq!(hints(0, 0, SOCK_STREAM, IPPROTO_UDP), Err(EAI_SOCKTYPE));
+        assert_eq!(hints(0, 0, SOCK_DGRAM, IPPROTO_TCP), Err(EAI_SOCKTYPE));
+        assert_eq!(
+            check([0, 0, 0, 0, 0, 0, 0, 0x2000]),
+            Err(EAI_BADHINTS),
+            "ai_next"
+        );
+        assert_eq!(
+            check([0, 0, 0, 0, 16, 0, 0, 0]),
+            Err(EAI_BADHINTS),
+            "ai_addrlen"
+        );
+    }
+
+    #[test]
+    fn sockaddr_family_takes_both_af_inet6_spellings() {
+        let family = |b0: u8, b1: u8, salen: u32| {
+            let mut mem = FlatMemory::new(0x1000);
+            mem.write_u8(0x100, b0);
+            mem.write_u8(0x101, b1);
+            sockaddr_family(&mem, 0x100, salen)
+        };
+        assert_eq!(family(16, AF_INET as u8, 16), Some(AF_INET));
+        assert_eq!(family(0, AF_INET as u8, 16), Some(AF_INET));
+        assert_eq!(family(28, 28, 28), Some(AF_INET6));
+        assert_eq!(family(28, 28, 16), None, "too short for a sockaddr_in6");
+        assert_eq!(family(23, 0, 28), Some(AF_INET6), "the NDK headers' layout");
+        assert_eq!(
+            family(0, 23, 28),
+            Some(AF_INET6),
+            "23 through struct sockaddr"
+        );
+        // Padding of 2 after a 23 is AF_INET unless the length says it's
+        // a sockaddr_in6.
+        assert_eq!(family(23, AF_INET as u8, 16), Some(AF_INET));
+        assert_eq!(family(23, AF_INET as u8, 28), Some(AF_INET6));
+        assert_eq!(family(16, 0, 16), Some(AF_UNSPEC));
+        assert_eq!(family(16, AF_INET as u8, 8), None);
+        assert_eq!(family(16, 99, 16), None);
+    }
+
+    /// `move.l D0,(addr).l`: keeps a result across the next call.
+    fn push_store_d0(words: &mut Vec<u16>, addr: u32) {
+        words.extend_from_slice(&[0x23C0, (addr >> 16) as u16, addr as u16]);
+    }
+
+    /// `movea.l (addr).l,A<n>`.
+    fn push_load_a(words: &mut Vec<u16>, n: u16, addr: u32) {
+        words.extend_from_slice(&[0x2079 | (n << 9), (addr >> 16) as u16, addr as u16]);
+    }
+
+    #[test]
+    fn end_to_end_inet_pton_and_inet_ntop_round_trip() {
+        let text_addr: u32 = 0x1_8000;
+        let bin_addr: u32 = 0x1_8100;
+        let out_addr: u32 = 0x1_8200;
+        let pton_result: u32 = 0x1_8300;
+
+        for (af, text) in [
+            (AF_INET, "192.0.2.1"),
+            (AF_INET6, "::"),
+            (AF_INET6_23, "::"),
+            (AF_INET6, "::1"),
+            (AF_INET6_23, "::1"),
+            (AF_INET6, "2001:db8::ff00:42:8329"),
+            (AF_INET6_23, "::ffff:192.0.2.1"),
+        ] {
+            let mut words = movea_bsdsocket_base_to_a6().to_vec();
+            push_move_imm_d(&mut words, 0, af as u32);
+            push_move_imm_a(&mut words, 0, text_addr);
+            push_move_imm_a(&mut words, 1, bin_addr);
+            words.extend_from_slice(&jsr_disp16_a6(-606)); // inet_pton -> D0
+            push_store_d0(&mut words, pton_result);
+            push_move_imm_d(&mut words, 0, af as u32);
+            push_move_imm_a(&mut words, 0, bin_addr);
+            push_move_imm_a(&mut words, 1, out_addr);
+            push_move_imm_d(&mut words, 1, 46); // INET6_ADDRSTRLEN
+            words.extend_from_slice(&jsr_disp16_a6(-600)); // inet_ntop -> D0
+            words.push(RTS);
+
+            let (code, rt) = run_loopback_program(&words, |mem| {
+                crate::guestmem::write_c_string(mem, text_addr, text.as_bytes());
+            });
+            let mem = rt.memory();
+            assert_eq!(mem.read_u32(pton_result), 1, "inet_pton({af}, {text:?})");
+            let want: Vec<u8> = if af == AF_INET {
+                text.parse::<Ipv4Addr>().unwrap().octets().to_vec()
+            } else {
+                text.parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets()
+                    .to_vec()
+            };
+            let got: Vec<u8> = (0..want.len() as u32)
+                .map(|k| mem.read_u8(bin_addr + k))
+                .collect();
+            assert_eq!(got, want, "inet_pton({af}, {text:?})'s address");
+            assert_eq!(code as u32, out_addr, "inet_ntop({af}) should return dst");
+            assert_eq!(
+                crate::guestmem::read_c_string(mem, out_addr),
+                text.as_bytes(),
+                "inet_ntop({af}) of {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn end_to_end_inet_ntop_fails_with_enospc_on_a_short_buffer() {
+        let bin_addr: u32 = 0x1_8100;
+        let out_addr: u32 = 0x1_8200;
+        let ntop_result: u32 = 0x1_8300;
+
+        // The text needs one byte more than its length, for the NUL.
+        let v4 = Ipv4Addr::new(192, 0, 2, 1).octets().to_vec();
+        let v6 = std::net::Ipv6Addr::LOCALHOST.octets().to_vec();
+        for (af, bin, size) in [(AF_INET, &v4, 9), (AF_INET6, &v6, 3), (AF_INET6_23, &v6, 0)] {
+            let mut words = movea_bsdsocket_base_to_a6().to_vec();
+            push_move_imm_d(&mut words, 0, af as u32);
+            push_move_imm_a(&mut words, 0, bin_addr);
+            push_move_imm_a(&mut words, 1, out_addr);
+            push_move_imm_d(&mut words, 1, size);
+            words.extend_from_slice(&jsr_disp16_a6(-600)); // inet_ntop -> D0
+            push_store_d0(&mut words, ntop_result);
+            words.extend_from_slice(&jsr_disp16_a6(-162)); // Errno() -> D0
+            words.push(RTS);
+
+            let (code, rt) = run_loopback_program(&words, |mem| {
+                for (k, &b) in bin.iter().enumerate() {
+                    mem.write_u8(bin_addr + k as u32, b);
+                }
+                mem.write_u8(out_addr, 0xAA);
+            });
+            assert_eq!(
+                rt.memory().read_u32(ntop_result),
+                0,
+                "inet_ntop({af}, size {size})"
+            );
+            assert_eq!(code, ENOSPC);
+            assert_eq!(
+                rt.memory().read_u8(out_addr),
+                0xAA,
+                "dst must stay untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn end_to_end_inet_pton_rejects_malformed_text_and_unknown_families() {
+        let text_addr: u32 = 0x1_8000;
+        let bin_addr: u32 = 0x1_8100;
+        let first: u32 = 0x1_8300;
+        let second: u32 = 0x1_8304;
+
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_d(&mut words, 0, AF_INET as u32);
+        push_move_imm_a(&mut words, 0, text_addr);
+        push_move_imm_a(&mut words, 1, bin_addr);
+        words.extend_from_slice(&jsr_disp16_a6(-606)); // inet_pton -> D0 = 0
+        push_store_d0(&mut words, first);
+        push_move_imm_d(&mut words, 0, 99);
+        push_move_imm_a(&mut words, 0, text_addr);
+        push_move_imm_a(&mut words, 1, bin_addr);
+        words.extend_from_slice(&jsr_disp16_a6(-606)); // inet_pton -> D0 = -1
+        push_store_d0(&mut words, second);
+        words.extend_from_slice(&jsr_disp16_a6(-162)); // Errno() -> D0
+        words.push(RTS);
+
+        // inet_aton() reads this as 127.0.0.1; inet_pton() takes no octal.
+        let (code, rt) = run_loopback_program(&words, |mem| {
+            crate::guestmem::write_c_string(mem, text_addr, b"0177.0.0.1");
+        });
+        assert_eq!(rt.memory().read_u32(first), 0, "malformed text");
+        assert_eq!(rt.memory().read_u32(second) as i32, -1, "unknown family");
+        assert_eq!(code, EAFNOSUPPORT);
+    }
+
+    #[test]
+    fn end_to_end_inet_aton_takes_the_short_forms() {
+        let text_addr: u32 = 0x1_8000;
+        let in_addr: u32 = 0x1_8100;
+
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_a(&mut words, 0, text_addr);
+        push_move_imm_a(&mut words, 1, in_addr);
+        words.extend_from_slice(&jsr_disp16_a6(-594)); // inet_aton -> D0
+        words.push(RTS);
+
+        let (code, rt) = run_loopback_program(&words, |mem| {
+            crate::guestmem::write_c_string(mem, text_addr, b"0x7f.1");
+        });
+        assert_eq!(code, 1);
+        assert_eq!(rt.memory().read_u32(in_addr), 0x7F00_0001);
+    }
+
+    const GAI_NODE_ADDR: u32 = 0x1_8000;
+    const GAI_SERV_ADDR: u32 = 0x1_8100;
+    const GAI_HINTS_ADDR: u32 = 0x1_8200;
+    const GAI_RES_ADDR: u32 = 0x1_8300;
+
+    /// The m68k words of `getaddrinfo(node, serv, hints, &res)`, with the
+    /// strings and hints at the `GAI_*_ADDR` addresses (`NULL` for each
+    /// one not wanted) and the result at `GAI_RES_ADDR`.
+    fn push_getaddrinfo(words: &mut Vec<u16>, node: bool, serv: bool, hints: bool) {
+        push_move_imm_a(words, 0, if node { GAI_NODE_ADDR } else { 0 });
+        push_move_imm_a(words, 1, if serv { GAI_SERV_ADDR } else { 0 });
+        push_move_imm_a(words, 2, if hints { GAI_HINTS_ADDR } else { 0 });
+        push_move_imm_a(words, 3, GAI_RES_ADDR);
+        words.extend_from_slice(&jsr_disp16_a6(-810)); // getaddrinfo -> D0
+    }
+
+    /// Runs `getaddrinfo(node, serv, hints, &res)` with a loopback-only
+    /// library; `hints` are `ai_flags`, `ai_family`, `ai_socktype` and
+    /// `ai_protocol`.
+    fn loopback_getaddrinfo(
+        node: Option<&str>,
+        serv: Option<&str>,
+        hints: Option<[i32; 4]>,
+    ) -> (i32, Runtime<M68kCpu>) {
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_getaddrinfo(&mut words, node.is_some(), serv.is_some(), hints.is_some());
+        words.push(RTS);
+        run_loopback_program(&words, |mem| {
+            if let Some(node) = node {
+                crate::guestmem::write_c_string(mem, GAI_NODE_ADDR, node.as_bytes());
+            }
+            if let Some(serv) = serv {
+                crate::guestmem::write_c_string(mem, GAI_SERV_ADDR, serv.as_bytes());
+            }
+            for (k, &v) in hints.unwrap_or_default().iter().enumerate() {
+                mem.write_u32(GAI_HINTS_ADDR + 4 * k as u32, v as u32);
+            }
+            // getaddrinfo() must clear *res also when it fails.
+            mem.write_u32(GAI_RES_ADDR, 0xDEAD_BEEF);
+        })
+    }
+
+    /// The fields of the `struct addrinfo` at `ai`, and its `sockaddr_in`.
+    fn read_addrinfo(mem: &dyn AddressSpace, ai: u32) -> ([u32; 8], SocketAddrV4, [u8; 2]) {
+        let fields = std::array::from_fn(|k| mem.read_u32(ai + 4 * k as u32));
+        let sa = fields[5];
+        let len_family = [mem.read_u8(sa), mem.read_u8(sa + 1)];
+        (fields, read_sockaddr_in(mem, sa), len_family)
+    }
+
+    #[test]
+    fn end_to_end_loopback_getaddrinfo_of_127_0_0_1_port_80() {
+        let (code, mut rt) = loopback_getaddrinfo(Some("127.0.0.1"), Some("80"), None);
+        assert_eq!(code, 0);
+        let ai = rt.memory().read_u32(GAI_RES_ADDR);
+        assert_ne!(ai, 0);
+        let (fields, sa, len_family) = read_addrinfo(rt.memory(), ai);
+        assert_eq!(fields[0], 0, "ai_flags");
+        assert_eq!(fields[1], AF_INET as u32, "ai_family");
+        assert_eq!(fields[2], SOCK_STREAM as u32, "ai_socktype");
+        assert_eq!(fields[3], IPPROTO_TCP as u32, "ai_protocol");
+        assert_eq!(fields[4], SOCKADDR_IN_SIZE, "ai_addrlen");
+        assert_eq!(fields[6], 0, "no ai_canonname without AI_CANONNAME");
+        assert_eq!(fields[7], 0, "one address: no ai_next");
+        assert_eq!(len_family, [16, AF_INET as u8], "sin_len, sin_family");
+        assert_eq!(sa, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80));
+        assert!(
+            rt.heap_mut().size_of_live_alloc(ai).is_some(),
+            "the list stays until freeaddrinfo()"
+        );
+    }
+
+    #[test]
+    fn end_to_end_loopback_getaddrinfo_of_localhost_from_the_host_table() {
+        let hints = [AI_CANONNAME, AF_INET, SOCK_DGRAM, 0];
+        let (code, rt) = loopback_getaddrinfo(Some("localhost"), Some("80"), Some(hints));
+        assert_eq!(code, 0);
+        let mem = rt.memory();
+        let (fields, sa, _) = read_addrinfo(mem, mem.read_u32(GAI_RES_ADDR));
+        assert_eq!(fields[2], SOCK_DGRAM as u32, "ai_socktype");
+        assert_eq!(
+            fields[3], IPPROTO_UDP as u32,
+            "ai_protocol from the socket type"
+        );
+        assert_eq!(sa, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80));
+        assert_eq!(
+            crate::guestmem::read_c_string(mem, fields[6]),
+            b"localhost",
+            "ai_canonname"
+        );
+    }
+
+    #[test]
+    fn end_to_end_loopback_getaddrinfo_with_no_host_is_this_machine() {
+        let (code, rt) = loopback_getaddrinfo(None, Some("8080"), None);
+        assert_eq!(code, 0);
+        let mem = rt.memory();
+        let (_, sa, _) = read_addrinfo(mem, mem.read_u32(GAI_RES_ADDR));
+        assert_eq!(sa, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
+
+        let hints = [AI_PASSIVE, 0, 0, 0];
+        let (code, rt) = loopback_getaddrinfo(None, Some("8080"), Some(hints));
+        assert_eq!(code, 0);
+        let mem = rt.memory();
+        let (_, sa, _) = read_addrinfo(mem, mem.read_u32(GAI_RES_ADDR));
+        assert_eq!(sa, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080));
+    }
+
+    #[test]
+    fn end_to_end_loopback_getaddrinfo_asks_no_name_server() {
+        // A name the host resolves, but a stack with no name server can't.
+        let (code, rt) = loopback_getaddrinfo(Some("example.com"), Some("80"), None);
+        assert_eq!(code, EAI_AGAIN);
+        assert_eq!(rt.memory().read_u32(GAI_RES_ADDR), 0, "*res must be NULL");
+
+        let hints = [AI_NUMERICHOST, 0, 0, 0];
+        let (code, _) = loopback_getaddrinfo(Some("localhost"), None, Some(hints));
+        assert_eq!(code, EAI_NONAME, "AI_NUMERICHOST takes no names");
+
+        // Only the loopback interface: AI_ADDRCONFIG finds no IPv4 address.
+        let hints = [AI_ADDRCONFIG, 0, 0, 0];
+        let (code, _) = loopback_getaddrinfo(Some("127.0.0.1"), None, Some(hints));
+        assert_eq!(code, EAI_ADDRFAMILY);
+    }
+
+    #[test]
+    fn end_to_end_getaddrinfo_rejects_what_aminetxduo_rejects() {
+        let (code, _) = loopback_getaddrinfo(None, None, None);
+        assert_eq!(code, EAI_NONAME, "neither host nor service");
+        let (code, _) = loopback_getaddrinfo(Some("127.0.0.1"), None, Some([0, AF_INET6, 0, 0]));
+        assert_eq!(code, EAI_FAMILY, "an IPv4-only build has no AF_INET6");
+        let hints = [AI_NUMERICSERV, 0, 0, 0];
+        let (code, _) = loopback_getaddrinfo(Some("127.0.0.1"), Some("http"), Some(hints));
+        assert_eq!(code, EAI_NONAME, "AI_NUMERICSERV takes no names");
+        let (code, _) = loopback_getaddrinfo(Some("127.0.0.1"), Some("no-such-service"), None);
+        assert_eq!(code, EAI_SERVICE);
+    }
+
+    #[test]
+    fn end_to_end_freeaddrinfo_frees_the_list_and_ignores_stray_pointers() {
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_getaddrinfo(&mut words, true, true, false);
+        push_load_a(&mut words, 0, GAI_RES_ADDR);
+        words.extend_from_slice(&jsr_disp16_a6(-804)); // freeaddrinfo(res)
+        push_load_a(&mut words, 0, GAI_RES_ADDR);
+        words.extend_from_slice(&jsr_disp16_a6(-804)); // freeaddrinfo(res) again
+        push_move_imm_a(&mut words, 0, GAI_NODE_ADDR);
+        words.extend_from_slice(&jsr_disp16_a6(-804)); // a stray pointer
+        push_move_imm_a(&mut words, 0, 0);
+        words.extend_from_slice(&jsr_disp16_a6(-804)); // NULL
+        words.push(RTS);
+
+        let (_, mut rt) = run_loopback_program(&words, |mem| {
+            crate::guestmem::write_c_string(mem, GAI_NODE_ADDR, b"127.0.0.1");
+            crate::guestmem::write_c_string(mem, GAI_SERV_ADDR, b"80");
+        });
+        let ai = rt.memory().read_u32(GAI_RES_ADDR);
+        assert_ne!(ai, 0, "getaddrinfo should succeed");
+        assert_eq!(
+            rt.heap_mut().size_of_live_alloc(ai),
+            None,
+            "the node is freed"
+        );
+        assert_eq!(
+            crate::guestmem::read_c_string(rt.memory(), GAI_NODE_ADDR),
+            b"127.0.0.1",
+            "a stray pointer must not be touched"
+        );
+    }
+
+    #[test]
+    fn end_to_end_gai_strerror_keeps_its_messages() {
+        let first: u32 = 0x1_8300;
+        let unknown: u32 = 0x1_8304;
+
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_a(&mut words, 0, EAI_AGAIN as u32);
+        words.extend_from_slice(&jsr_disp16_a6(-816)); // gai_strerror -> D0
+        push_store_d0(&mut words, first);
+        push_move_imm_a(&mut words, 0, 1234);
+        words.extend_from_slice(&jsr_disp16_a6(-816));
+        push_store_d0(&mut words, unknown);
+        // The code goes in A0: D0 must not matter.
+        push_move_imm_d(&mut words, 0, EAI_FAMILY as u32);
+        push_move_imm_a(&mut words, 0, EAI_AGAIN as u32);
+        words.extend_from_slice(&jsr_disp16_a6(-816));
+        words.push(RTS);
+
+        let (code, rt) = run_loopback_program(&words, |_| {});
+        let mem = rt.memory();
+        let first = mem.read_u32(first);
+        assert_eq!(
+            crate::guestmem::read_c_string(mem, first),
+            b"temporary failure in name resolution"
+        );
+        assert_eq!(
+            crate::guestmem::read_c_string(mem, mem.read_u32(unknown)),
+            b"unknown error"
+        );
+        assert_eq!(code as u32, first, "the same string again, not a new copy");
+    }
+
+    const GNI_SA_ADDR: u32 = 0x1_8000;
+    const GNI_HOST_ADDR: u32 = 0x1_8100;
+    const GNI_SERV_ADDR: u32 = 0x1_8200;
+
+    /// Runs `getnameinfo()` on the socket address `sa` with a
+    /// loopback-only library, a `hostlen`-byte host buffer and a 32-byte
+    /// service buffer: its result, and the host and service text.
+    fn loopback_getnameinfo(sa: &[u8], flags: u32, hostlen: u32) -> (i32, Vec<u8>, Vec<u8>) {
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_a(&mut words, 0, GNI_SA_ADDR);
+        push_move_imm_d(&mut words, 0, sa.len() as u32);
+        push_move_imm_a(&mut words, 1, GNI_HOST_ADDR);
+        push_move_imm_d(&mut words, 1, hostlen);
+        push_move_imm_a(&mut words, 2, GNI_SERV_ADDR);
+        push_move_imm_d(&mut words, 2, 32);
+        push_move_imm_d(&mut words, 3, flags);
+        words.extend_from_slice(&jsr_disp16_a6(-822)); // getnameinfo -> D0
+        words.push(RTS);
+
+        let (code, rt) = run_loopback_program(&words, |mem| {
+            for (k, &b) in sa.iter().enumerate() {
+                mem.write_u8(GNI_SA_ADDR + k as u32, b);
+            }
+        });
+        let mem = rt.memory();
+        (
+            code,
+            crate::guestmem::read_c_string(mem, GNI_HOST_ADDR),
+            crate::guestmem::read_c_string(mem, GNI_SERV_ADDR),
+        )
+    }
+
+    fn sockaddr_in_bytes(sa: SocketAddrV4) -> Vec<u8> {
+        let mut mem = FlatMemory::new(0x100);
+        write_sockaddr_in(&mut mem, 0, sa);
+        (0..SOCKADDR_IN_SIZE).map(|k| mem.read_u8(k)).collect()
+    }
+
+    /// A 28-byte `sockaddr_in6`: `b0` and `b1` are `sin6_len` and
+    /// `sin6_family`, or the NDK headers' family and padding.
+    fn sockaddr_in6_bytes(b0: u8, b1: u8, port: u16, addr: &str) -> Vec<u8> {
+        let mut bytes = vec![b0, b1];
+        bytes.extend_from_slice(&port.to_be_bytes());
+        bytes.extend_from_slice(&[0; 4]); // sin6_flowinfo
+        bytes.extend_from_slice(&addr.parse::<std::net::Ipv6Addr>().unwrap().octets());
+        bytes.extend_from_slice(&[0; 4]); // sin6_scope_id
+        bytes
+    }
+
+    #[test]
+    fn end_to_end_loopback_getnameinfo_of_127_0_0_1_port_80() {
+        let sa = sockaddr_in_bytes(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80));
+        assert_eq!(
+            loopback_getnameinfo(&sa, NI_NUMERICSERV, 64),
+            (0, b"localhost".to_vec(), b"80".to_vec()),
+            "the loopback host table names 127.0.0.1"
+        );
+        assert_eq!(
+            loopback_getnameinfo(&sa, NI_NUMERICHOST | NI_NUMERICSERV, 64),
+            (0, b"127.0.0.1".to_vec(), b"80".to_vec())
+        );
+        // The services database is the host's, as getservbyport()'s.
+        let (code, host, serv) = loopback_getnameinfo(&sa, NI_NUMERICHOST, 64);
+        assert_eq!((code, host), (0, b"127.0.0.1".to_vec()));
+        assert_eq!(serv, b"http", "port 80/tcp in the host's services database");
+    }
+
+    #[test]
+    fn end_to_end_loopback_getnameinfo_asks_no_name_server() {
+        // TEST-NET-1 (RFC 5737): never a real host.
+        let sa = sockaddr_in_bytes(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 7));
+        assert_eq!(
+            loopback_getnameinfo(&sa, NI_NUMERICSERV, 64),
+            (0, b"192.0.2.1".to_vec(), b"7".to_vec()),
+            "no name: the numeric host"
+        );
+        assert_eq!(loopback_getnameinfo(&sa, NI_NAMEREQD, 64).0, EAI_AGAIN);
+        let link_local = sockaddr_in_bytes(SocketAddrV4::new(Ipv4Addr::new(169, 254, 1, 1), 7));
+        assert_eq!(
+            loopback_getnameinfo(&link_local, NI_NAMEREQD, 64).0,
+            EAI_NONAME
+        );
+    }
+
+    #[test]
+    fn end_to_end_getnameinfo_of_ipv6_addresses_is_numeric() {
+        let flags = NI_NUMERICSERV;
+        let loopback6 = sockaddr_in6_bytes(28, AF_INET6 as u8, 80, "::1");
+        assert_eq!(
+            loopback_getnameinfo(&loopback6, flags, 64),
+            (0, b"::1".to_vec(), b"80".to_vec())
+        );
+        let ndk_layout = sockaddr_in6_bytes(AF_INET6_23 as u8, 0, 80, "2001:db8::1");
+        assert_eq!(
+            loopback_getnameinfo(&ndk_layout, flags, 64),
+            (0, b"2001:db8::1".to_vec(), b"80".to_vec())
+        );
+        // The IPv4 address an IPv4-mapped one embeds is looked up.
+        let mapped = sockaddr_in6_bytes(28, AF_INET6 as u8, 80, "::ffff:127.0.0.1");
+        assert_eq!(loopback_getnameinfo(&mapped, flags, 64).1, b"localhost");
+        assert_eq!(
+            loopback_getnameinfo(&loopback6, NI_NAMEREQD, 64).0,
+            EAI_NONAME
+        );
+        let any6 = sockaddr_in6_bytes(28, AF_INET6 as u8, 80, "::");
+        assert_eq!(loopback_getnameinfo(&any6, flags, 64).0, EAI_NONAME);
+    }
+
+    #[test]
+    fn end_to_end_getnameinfo_rejects_what_aminetxduo_rejects() {
+        let sa = sockaddr_in_bytes(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80));
+        assert_eq!(
+            loopback_getnameinfo(&sa, NI_NUMERICHOST, 9).0,
+            EAI_MEMORY,
+            "\"127.0.0.1\" and its NUL need 10 bytes"
+        );
+        assert_eq!(
+            loopback_getnameinfo(&sa, NI_NUMERICHOST, 10).1,
+            b"127.0.0.1"
+        );
+        assert_eq!(loopback_getnameinfo(&sa, 0x100, 64).0, EAI_BADFLAGS);
+        assert_eq!(loopback_getnameinfo(&sa[..8], 0, 64).0, EAI_FAMILY);
+        let mut unknown = sa.clone();
+        unknown[1] = 99;
+        assert_eq!(loopback_getnameinfo(&unknown, 0, 64).0, EAI_FAMILY);
     }
 }
