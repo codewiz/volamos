@@ -737,14 +737,22 @@ error codes and messages).
   `getaddrinfo`, `freeaddrinfo`, `gai_strerror`, `getnameinfo`. Names resolve
   through the host's resolver, or with `--net=loopback` from a host table of
   `localhost` and `loopback` only. `getaddrinfo` and `getnameinfo` answer IPv4
-  addresses only, and `getaddrinfo` gives one result.
+  addresses only, and `getaddrinfo` gives one result. A numeric address
+  (`127.1`, `0x7f.1`) given to `gethostbyname` is its own answer, without
+  asking a resolver.
+- `gethostbyname_r` and `gethostbyaddr_r` do the same lookups into a
+  `struct hostent` and a buffer the caller supplies, with the `h_errno` code
+  in the `*he` they are given, so tasks don't share one result. The buffer
+  holds the address list, an empty alias list, the addresses and the name,
+  after up to three bytes to align it; one that is too small, or a `NULL`
+  `hostent` or buffer, makes the call fail with `*he` `-1` and `Errno()`
+  `ERANGE` or `EFAULT`. The library's own `h_errno` is left alone.
 - `getnetbyname` and `getnetbyaddr` return `NULL`. `ObtainSocket`,
   `ReleaseSocket` and `ReleaseCopyOfSocket` fail with `EOPNOTSUPP`.
 
 Every other vector is an unknown call, as for any library. That includes
-the reentrant `gethostbyname_r`/`gethostbyaddr_r`, the `get*ent` database
-iterators, the interface, route and Roadshow data calls, and the packet-level
-`bpf_*` and `mbuf_*` ones; [#604](https://github.com/sidick/volamos/issues/604)
+the `get*ent` database iterators, the interface, route and Roadshow data
+calls, and the packet-level `bpf_*` and `mbuf_*` ones; [#604](https://github.com/sidick/volamos/issues/604)
 lists what is missing.
 
 ## timer.device

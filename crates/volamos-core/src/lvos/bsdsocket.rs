@@ -476,6 +476,34 @@ pub static BSDSOCKET_LVOS: &[LvoEntry] = &[
         ],
         private: false,
     },
+    // The reentrant lookups, offsets and registers from the NDK's
+    // bsdsocket_lib.sfd.
+    LvoEntry {
+        name: "gethostbyname_r",
+        lvo: -738,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::A(AddressRegister(2)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::A(AddressRegister(3)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "gethostbyaddr_r",
+        lvo: -744,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::D(DataRegister(1)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::A(AddressRegister(2)),
+            ArgReg::D(DataRegister(2)),
+            ArgReg::A(AddressRegister(3)),
+        ],
+        private: false,
+    },
 ];
 
 #[cfg(test)]

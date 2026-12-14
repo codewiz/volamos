@@ -41,7 +41,8 @@
 //! DNS and service/protocol lookups use host facilities and return IPv4
 //! addresses only. Lookup failures use the library `Errno()` channel.
 //! Guest `hostent` data remains valid until the next lookup, matching the
-//! reusable result buffer behavior.
+//! reusable result buffer behavior. `gethostbyname_r` and `gethostbyaddr_r`
+//! fill a `hostent` and buffer the caller supplies instead.
 //!
 //! `connect` and `accept` outcomes populate `call_detail` for
 //! `--snoop`; routine `EAGAIN` results from accept polling are omitted.
@@ -90,6 +91,15 @@ pub const EIO_: i32 = 5;
 // as ordinary errno values instead of a separate mechanism.
 pub const HOST_NOT_FOUND: i32 = 1;
 pub const TRY_AGAIN: i32 = 2;
+pub const NO_RECOVERY: i32 = 3;
+/// What `gethostbyname_r()` and `gethostbyaddr_r()` leave in `*he` when the
+/// call failed for a reason that isn't the lookup's: a `NULL` or too small
+/// buffer, with `Errno()` saying which.
+pub const NETDB_INTERNAL: i32 = -1;
+const NETDB_SUCCESS: i32 = 0;
+/// `ERANGE` (BSD value 34): the buffer given to `gethostbyname_r()` or
+/// `gethostbyaddr_r()` is too small for the answer.
+pub const ERANGE: i32 = 34;
 
 // --- <netdb.h>'s getaddrinfo()/getnameinfo() error codes, their return
 // values rather than an Errno() code.
@@ -2732,39 +2742,30 @@ fn loopback_host_by_name(name: &str) -> Result<(Option<&'static str>, Ipv4Addr),
     Err(TRY_AGAIN)
 }
 
-/// `gethostbyname(name)`. `D0` = a `struct hostent*` (`AF_INET` results
-/// only), or `NULL` with `Errno()` set to a `<netdb.h>` `h_errno` code
-/// (`HOST_NOT_FOUND`/`TRY_AGAIN`) -- see the module docs' "DNS" section
-/// for the resolution mechanism, the error-reporting quirk, and the
-/// reused-buffer lifetime.
-fn gethostbyname_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let name_ptr = ctx.cpu.address_register(AddressRegister(0));
-    let name_bytes = crate::guestmem::read_c_string(ctx.mem, name_ptr);
-    let name = String::from_utf8_lossy(&name_bytes).into_owned();
-
-    // A real gethostbyname failure reports through h_errno, not the
-    // ordinary errno channel -- see BsdSocketState::set_herrno's doc.
-    let fail = |ctx: &mut HandlerContext<'_, C>, code: i32| {
-        ctx.bsdsocket.set_herrno(ctx.mem, code);
-        ctx.cpu.set_data_register(DataRegister(0), 0);
-    };
-
-    if ctx.bsdsocket.access == NetAccess::Loopback {
-        let (official, addr) = match loopback_host_by_name(&name) {
-            Ok(found) => found,
-            Err(code) => {
-                fail(ctx, code);
-                return Ok(());
-            }
-        };
-        let official = official.map_or(name_bytes, |n| n.as_bytes().to_vec());
-        let hostent = build_hostent(ctx, &official, &[addr], -210, "gethostbyname")?;
-        ctx.bsdsocket.set_errno(ctx.mem, 0);
-        ctx.cpu.set_data_register(DataRegister(0), hostent);
-        return Ok(());
+/// What `gethostbyname()` and `gethostbyname_r()` make of `name`: its
+/// official name and its addresses, or the `h_errno` code of the failure.
+/// An empty name is `HOST_NOT_FOUND`; a numeric address (in the 4.3BSD
+/// forms of [`parse_inet_aton`], as AmiNetXDuo's `bsd_resolve_name()`
+/// tries first) is its own answer, named as it was given. With
+/// [`NetAccess::Loopback`] anything else comes from the loopback host table
+/// ([`loopback_host_by_name`]); otherwise it is a real, blocking lookup
+/// through the host's resolver (see the module docs).
+fn lookup_host_by_name(
+    access: NetAccess,
+    name_bytes: &[u8],
+) -> Result<(Vec<u8>, Vec<Ipv4Addr>), i32> {
+    if name_bytes.is_empty() {
+        return Err(HOST_NOT_FOUND);
     }
-
-    // A real, blocking host resolver call -- see the module docs.
+    if let Some(addr) = parse_inet_aton(name_bytes) {
+        return Ok((name_bytes.to_vec(), vec![Ipv4Addr::from(addr)]));
+    }
+    let name = String::from_utf8_lossy(name_bytes).into_owned();
+    if access == NetAccess::Loopback {
+        let (official, addr) = loopback_host_by_name(&name)?;
+        let official = official.map_or_else(|| name_bytes.to_vec(), |n| n.as_bytes().to_vec());
+        return Ok((official, vec![addr]));
+    }
     let addrs: Vec<Ipv4Addr> = match (name.as_str(), 0u16).to_socket_addrs() {
         Ok(iter) => iter
             .filter_map(|sa| match sa {
@@ -2776,28 +2777,60 @@ fn gethostbyname_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
         Err(_) => Vec::new(),
     };
     if addrs.is_empty() {
-        fail(ctx, HOST_NOT_FOUND);
-        return Ok(());
+        return Err(HOST_NOT_FOUND);
     }
+    Ok((name_bytes.to_vec(), addrs))
+}
 
-    let hostent = build_hostent(ctx, &name_bytes, &addrs, -210, "gethostbyname")?;
-    ctx.bsdsocket.set_errno(ctx.mem, 0);
-    ctx.cpu.set_data_register(DataRegister(0), hostent);
+/// The `struct in_addr` at `ptr`, read a byte at a time: the pointer is
+/// the program's, and may point into a character buffer.
+fn read_in_addr(mem: &dyn AddressSpace, ptr: u32) -> Ipv4Addr {
+    Ipv4Addr::from(std::array::from_fn::<u8, 4, _>(|k| {
+        mem.read_u8(ptr.wrapping_add(k as u32))
+    }))
+}
+
+/// The NUL-terminated string at `ptr`, empty for a `NULL` pointer.
+fn guest_name_or_empty(mem: &dyn AddressSpace, ptr: u32) -> Vec<u8> {
+    if ptr == 0 {
+        Vec::new()
+    } else {
+        crate::guestmem::read_c_string(mem, ptr)
+    }
+}
+
+/// `gethostbyname(name)`. `D0` = a `struct hostent*` (`AF_INET` results
+/// only), or `NULL` with `Errno()` set to a `<netdb.h>` `h_errno` code
+/// (`HOST_NOT_FOUND`/`TRY_AGAIN`) -- see the module docs' "DNS" section
+/// for the resolution mechanism, the error-reporting quirk, and the
+/// reused-buffer lifetime. The lookup itself is
+/// [`lookup_host_by_name`].
+fn gethostbyname_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let name_ptr = ctx.cpu.address_register(AddressRegister(0));
+    let name_bytes = guest_name_or_empty(ctx.mem, name_ptr);
+
+    match lookup_host_by_name(ctx.bsdsocket.access, &name_bytes) {
+        Ok((official, addrs)) => {
+            let hostent = build_hostent(ctx, &official, &addrs, -210, "gethostbyname")?;
+            ctx.bsdsocket.set_errno(ctx.mem, 0);
+            ctx.cpu.set_data_register(DataRegister(0), hostent);
+        }
+        // A real gethostbyname failure reports through h_errno, not the
+        // ordinary errno channel -- see BsdSocketState::set_herrno's doc.
+        Err(code) => {
+            ctx.bsdsocket.set_herrno(ctx.mem, code);
+            ctx.cpu.set_data_register(DataRegister(0), 0);
+        }
+    }
     Ok(())
 }
 
-/// `gethostbyaddr(addr, len, type)`. `D0` = a `struct hostent*` (same
-/// shape as [`gethostbyname_handler`]'s, single-address, no aliases),
-/// or `NULL` with `Errno()` set to a `<netdb.h>` `h_errno` code
-/// (`HOST_NOT_FOUND`) -- same error-reporting channel and shared result
-/// buffer as `gethostbyname` (see [`BsdSocketState::hostent_allocs`]).
-/// `addr` (`A0`) is a real `struct in_addr*` (4 raw address bytes, *not*
-/// a string -- unlike `inet_addr`'s `STRPTR`), `len` (`D0`) must be `4`,
-/// `type` (`D1`) must be `AF_INET`; anything else fails with
-/// `HOST_NOT_FOUND`, matching `gethostbyname`'s own "nothing resolved"
-/// outcome for an equally nonsensical request.
+/// The name `gethostbyaddr()` and `gethostbyaddr_r()` find for `addr`, or
+/// the `h_errno` code of the failure. With [`NetAccess::Loopback`], only the
+/// loopback host table's `127.0.0.1` has one: anything else would need a
+/// name server, and is `TRY_AGAIN`.
 ///
-/// A real, blocking reverse-DNS (PTR) lookup via the host's own
+/// Otherwise a real, blocking reverse-DNS (PTR) lookup via the host's own
 /// resolver -- `std::net` has no portable reverse-DNS primitive (the
 /// same wall Copperline's own `hostsocket-plugin` hit for its
 /// `gethostbyaddr`, see that crate's module docs), but `libc::
@@ -2810,7 +2843,60 @@ fn gethostbyname_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
 /// address with no PTR record fails outright instead of `getnameinfo`
 /// silently falling back to the numeric address string as if it were a
 /// resolved name.
-#[cfg(unix)]
+fn lookup_host_by_addr(access: NetAccess, addr: Ipv4Addr) -> Result<Vec<u8>, i32> {
+    if access == NetAccess::Loopback {
+        return if addr == Ipv4Addr::LOCALHOST {
+            Ok(LOOPBACK_HOST_NAMES[0].as_bytes().to_vec())
+        } else {
+            Err(TRY_AGAIN)
+        };
+    }
+    #[cfg(unix)]
+    {
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_addr.s_addr = u32::from(addr).to_be();
+        let mut host_buf = [0 as libc::c_char; libc::NI_MAXHOST as usize];
+        let rc = unsafe {
+            libc::getnameinfo(
+                (&raw const sa).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                host_buf.as_mut_ptr(),
+                host_buf.len() as libc::socklen_t,
+                std::ptr::null_mut(),
+                0,
+                libc::NI_NAMEREQD,
+            )
+        };
+        if rc != 0 {
+            return Err(HOST_NOT_FOUND);
+        }
+        Ok(unsafe { std::ffi::CStr::from_ptr(host_buf.as_ptr()) }
+            .to_bytes()
+            .to_vec())
+    }
+    // This runtime's own Windows support is unverified at runtime (see the
+    // module docs' "WaitSelect" section for the same caveat on that LVO), so
+    // there it honestly reports `HOST_NOT_FOUND` rather than guessing at a
+    // `GetNameInfo`-based implementation nobody has run.
+    #[cfg(not(unix))]
+    {
+        let _ = addr;
+        Err(HOST_NOT_FOUND)
+    }
+}
+
+/// `gethostbyaddr(addr, len, type)`. `D0` = a `struct hostent*` (same
+/// shape as [`gethostbyname_handler`]'s, single-address, no aliases),
+/// or `NULL` with `Errno()` set to a `<netdb.h>` `h_errno` code
+/// (`HOST_NOT_FOUND`) -- same error-reporting channel and shared result
+/// buffer as `gethostbyname` (see [`BsdSocketState::hostent_allocs`]).
+/// `addr` (`A0`) is a real `struct in_addr*` (4 raw address bytes, *not*
+/// a string -- unlike `inet_addr`'s `STRPTR`), `len` (`D0`) must be `4`,
+/// `type` (`D1`) must be `AF_INET`; anything else fails with
+/// `HOST_NOT_FOUND`, matching `gethostbyname`'s own "nothing resolved"
+/// outcome for an equally nonsensical request. The lookup itself is
+/// [`lookup_host_by_addr`].
 fn gethostbyaddr_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let addr_ptr = ctx.cpu.address_register(AddressRegister(0));
     let len = ctx.cpu.data_register(DataRegister(0)) as i32;
@@ -2825,71 +2911,138 @@ fn gethostbyaddr_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
         fail(ctx, HOST_NOT_FOUND);
         return Ok(());
     }
-    let octets = [
-        ctx.mem.read_u8(addr_ptr),
-        ctx.mem.read_u8(addr_ptr.wrapping_add(1)),
-        ctx.mem.read_u8(addr_ptr.wrapping_add(2)),
-        ctx.mem.read_u8(addr_ptr.wrapping_add(3)),
-    ];
-    let orig_addr = Ipv4Addr::from(octets);
+    let orig_addr = read_in_addr(ctx.mem, addr_ptr);
 
-    // Only the loopback host table, as in gethostbyname_handler: anything
-    // else would need a name server.
-    if ctx.bsdsocket.access == NetAccess::Loopback {
-        if orig_addr != Ipv4Addr::LOCALHOST {
-            fail(ctx, TRY_AGAIN);
-            return Ok(());
+    match lookup_host_by_addr(ctx.bsdsocket.access, orig_addr) {
+        Ok(name) => {
+            let hostent = build_hostent(ctx, &name, &[orig_addr], -216, "gethostbyaddr")?;
+            ctx.bsdsocket.set_errno(ctx.mem, 0);
+            ctx.cpu.set_data_register(DataRegister(0), hostent);
         }
-        let hostent = build_hostent(
-            ctx,
-            LOOPBACK_HOST_NAMES[0].as_bytes(),
-            &[orig_addr],
-            -216,
-            "gethostbyaddr",
-        )?;
-        ctx.bsdsocket.set_errno(ctx.mem, 0);
-        ctx.cpu.set_data_register(DataRegister(0), hostent);
-        return Ok(());
+        Err(code) => fail(ctx, code),
     }
-
-    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    sa.sin_family = libc::AF_INET as libc::sa_family_t;
-    sa.sin_addr.s_addr = u32::from(orig_addr).to_be();
-    let mut host_buf = [0 as libc::c_char; libc::NI_MAXHOST as usize];
-    let rc = unsafe {
-        libc::getnameinfo(
-            (&raw const sa).cast(),
-            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            host_buf.as_mut_ptr(),
-            host_buf.len() as libc::socklen_t,
-            std::ptr::null_mut(),
-            0,
-            libc::NI_NAMEREQD,
-        )
-    };
-    if rc != 0 {
-        fail(ctx, HOST_NOT_FOUND);
-        return Ok(());
-    }
-    let name = unsafe { std::ffi::CStr::from_ptr(host_buf.as_ptr()) }
-        .to_string_lossy()
-        .into_owned();
-
-    let hostent = build_hostent(ctx, name.as_bytes(), &[orig_addr], -216, "gethostbyaddr")?;
-    ctx.bsdsocket.set_errno(ctx.mem, 0);
-    ctx.cpu.set_data_register(DataRegister(0), hostent);
     Ok(())
 }
 
-/// See [`gethostbyaddr_handler`]'s doc for the Unix version's real
-/// implementation -- this runtime's own Windows support is unverified
-/// at runtime (see the module docs' "WaitSelect" section for the same
-/// caveat on that LVO), so this honestly reports "not supported" rather
-/// than guessing at a `GetNameInfo`-based implementation nobody has run.
-#[cfg(not(unix))]
-fn gethostbyaddr_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    ctx.bsdsocket.set_herrno(ctx.mem, HOST_NOT_FOUND);
-    ctx.cpu.set_data_register(DataRegister(0), 0);
+/// Packs a `struct hostent` into the caller's `buf` for
+/// `gethostbyname_r()` and `gethostbyaddr_r()`, as AmiNetXDuo's
+/// `bsd_hostent_pack()` does, and returns `hp`, or `0` with `*he` (if `he`
+/// isn't `NULL`) and `Errno()` set: `NETDB_INTERNAL` and `EFAULT` for a
+/// `NULL` `hp` or `buf`, `NETDB_INTERNAL` and `ERANGE` if `buflen` can't
+/// hold the answer. The buffer is stepped up to a longword boundary first,
+/// the slack counted against `buflen`, and holds: the address list (one
+/// pointer per address and a `NULL`), the alias list (just a `NULL`), the
+/// addresses, then the name. `h_addr_list[0]` points at the first address.
+fn pack_hostent_r<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    (hp, buf, buflen, he): (u32, u32, u32, u32),
+    name: &[u8],
+    addrs: &[Ipv4Addr],
+) -> u32 {
+    let fail = |ctx: &mut HandlerContext<'_, C>, errno: i32| {
+        if he != 0 {
+            ctx.mem.write_u32(he, NETDB_INTERNAL as u32);
+        }
+        ctx.bsdsocket.set_errno(ctx.mem, errno);
+        0
+    };
+    if hp == 0 || buf == 0 {
+        return fail(ctx, EFAULT);
+    }
+    let slack = buf.wrapping_neg() & 3;
+    let n = addrs.len() as u64;
+    let need = u64::from(slack) + (n + 1) * 4 + 4 + n * 4 + name.len() as u64 + 1;
+    if u64::from(buflen) < need {
+        return fail(ctx, ERANGE);
+    }
+
+    // The pointers are the program's: wrap rather than overflow.
+    let addr_list = buf.wrapping_add(slack);
+    let aliases = addr_list.wrapping_add((n as u32 + 1) * 4);
+    let address = aliases.wrapping_add(4);
+    let name_at = address.wrapping_add(n as u32 * 4);
+    for (i, ip) in addrs.iter().enumerate() {
+        let at = address.wrapping_add(i as u32 * 4);
+        ctx.mem.write_u32(at, u32::from(*ip));
+        ctx.mem.write_u32(addr_list.wrapping_add(i as u32 * 4), at);
+    }
+    ctx.mem.write_u32(addr_list.wrapping_add(n as u32 * 4), 0);
+    ctx.mem.write_u32(aliases, 0);
+    crate::guestmem::write_c_string(ctx.mem, name_at, name);
+
+    ctx.mem.write_u32(hp, name_at); // h_name
+    ctx.mem.write_u32(hp.wrapping_add(4), aliases); // h_aliases
+    ctx.mem.write_u32(hp.wrapping_add(8), AF_INET as u32); // h_addrtype
+    ctx.mem.write_u32(hp.wrapping_add(12), 4); // h_length
+    ctx.mem.write_u32(hp.wrapping_add(16), addr_list); // h_addr_list
+    if he != 0 {
+        ctx.mem.write_u32(he, NETDB_SUCCESS as u32);
+    }
+    hp
+}
+
+/// `gethostbyname_r(name, hp, buf, buflen, he)`: [`gethostbyname_handler`]'s
+/// lookup, with the answer in the caller's `hp` and `buf` and the `h_errno`
+/// code in `*he`, so that tasks don't share the library's one result
+/// ([`pack_hostent_r`]). `name` is `A0`, `hp` `A1`, `buf` `A2`, `buflen`
+/// `D0`, `he` `A3`. `D0` = `hp`, or `NULL` with `*he` set. The lookup comes
+/// first: a `NULL` `hp` is only noticed for a name that resolves, as in
+/// AmiNetXDuo. The library's own `h_errno` is not touched.
+fn gethostbyname_r_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let name_ptr = ctx.cpu.address_register(AddressRegister(0));
+    let hp = ctx.cpu.address_register(AddressRegister(1));
+    let buf = ctx.cpu.address_register(AddressRegister(2));
+    let buflen = ctx.cpu.data_register(DataRegister(0));
+    let he = ctx.cpu.address_register(AddressRegister(3));
+    let name_bytes = guest_name_or_empty(ctx.mem, name_ptr);
+
+    let result = match lookup_host_by_name(ctx.bsdsocket.access, &name_bytes) {
+        Ok((official, addrs)) => pack_hostent_r(ctx, (hp, buf, buflen, he), &official, &addrs),
+        Err(code) => {
+            if he != 0 {
+                ctx.mem.write_u32(he, code as u32);
+            }
+            0
+        }
+    };
+    ctx.cpu.set_data_register(DataRegister(0), result);
+    Ok(())
+}
+
+/// `gethostbyaddr_r(addr, len, type, hp, buf, buflen, he)`:
+/// [`gethostbyaddr_handler`]'s lookup into the caller's buffer, as
+/// [`gethostbyname_r_handler`] does. `addr` is `A0`, `len` `D0`, `type`
+/// `D1`, `hp` `A1`, `buf` `A2`, `buflen` `D2`, `he` `A3`. As in
+/// AmiNetXDuo, anything but a 4-byte `AF_INET` address (or a `NULL`
+/// `addr`) is `NO_RECOVERY` in `*he` with `Errno()` `EAFNOSUPPORT`.
+fn gethostbyaddr_r_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let addr_ptr = ctx.cpu.address_register(AddressRegister(0));
+    let len = ctx.cpu.data_register(DataRegister(0)) as i32;
+    let type_ = ctx.cpu.data_register(DataRegister(1)) as i32;
+    let hp = ctx.cpu.address_register(AddressRegister(1));
+    let buf = ctx.cpu.address_register(AddressRegister(2));
+    let buflen = ctx.cpu.data_register(DataRegister(2));
+    let he = ctx.cpu.address_register(AddressRegister(3));
+
+    let result = if type_ != AF_INET || len != 4 || addr_ptr == 0 {
+        if he != 0 {
+            ctx.mem.write_u32(he, NO_RECOVERY as u32);
+        }
+        ctx.bsdsocket.set_errno(ctx.mem, EAFNOSUPPORT);
+        0
+    } else {
+        let addr = read_in_addr(ctx.mem, addr_ptr);
+        match lookup_host_by_addr(ctx.bsdsocket.access, addr) {
+            Ok(name) => pack_hostent_r(ctx, (hp, buf, buflen, he), &name, &[addr]),
+            Err(code) => {
+                if he != 0 {
+                    ctx.mem.write_u32(he, code as u32);
+                }
+                0
+            }
+        }
+    };
+    ctx.cpu.set_data_register(DataRegister(0), result);
     Ok(())
 }
 
@@ -4411,6 +4564,8 @@ pub fn register_bsdsocket_handlers<C: Cpu + 'static>(
     reg!("getaddrinfo", getaddrinfo_handler::<C>);
     reg!("gai_strerror", gai_strerror_handler::<C>);
     reg!("getnameinfo", getnameinfo_handler::<C>);
+    reg!("gethostbyname_r", gethostbyname_r_handler::<C>);
+    reg!("gethostbyaddr_r", gethostbyaddr_r_handler::<C>);
 }
 
 #[cfg(test)]
@@ -8021,5 +8176,308 @@ mod tests {
         let mut unknown = sa.clone();
         unknown[1] = 99;
         assert_eq!(loopback_getnameinfo(&unknown, 0, 64).0, EAI_FAMILY);
+    }
+
+    // --- gethostbyname_r() and gethostbyaddr_r() ---
+
+    const R_NAME: u32 = 0x1_8000;
+    const R_HP: u32 = 0x1_8100;
+    const R_BUF: u32 = 0x1_8200;
+    const R_HE: u32 = 0x1_8300;
+    /// What the caller's `*he` holds before a call, to tell "not written".
+    const HE_UNTOUCHED: u32 = 0x5A5A_5A5A;
+
+    /// One reentrant lookup in loopback mode: `data` and `addr` are the
+    /// register values `(number, value)`, and the guest ends with `D0` the
+    /// call's result, or `Errno()` after it if `then_errno`.
+    fn run_r_lookup(
+        lvo: i32,
+        data: &[(u16, u32)],
+        addr: &[(u16, u32)],
+        then_errno: bool,
+        setup: impl FnOnce(&mut FlatMemory),
+    ) -> (u32, Runtime<M68kCpu>) {
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        for &(n, v) in data {
+            push_move_imm_d(&mut words, n, v);
+        }
+        for &(n, v) in addr {
+            push_move_imm_a(&mut words, n, v);
+        }
+        words.extend_from_slice(&jsr_disp16_a6(lvo));
+        if then_errno {
+            words.extend_from_slice(&jsr_disp16_a6(-162)); // Errno() -> D0
+        }
+        words.push(RTS);
+        let (code, rt) = run_loopback_program(&words, |mem| {
+            mem.write_u32(R_HE, HE_UNTOUCHED);
+            setup(mem);
+        });
+        (code as u32, rt)
+    }
+
+    /// `gethostbyname_r(name, R_HP, buf, buflen, he)`.
+    fn gethostbyname_r(
+        name: &str,
+        buf: u32,
+        buflen: u32,
+        he: u32,
+        then_errno: bool,
+    ) -> (u32, Runtime<M68kCpu>) {
+        run_r_lookup(
+            -738,
+            &[(0, buflen)],
+            &[(0, R_NAME), (1, R_HP), (2, buf), (3, he)],
+            then_errno,
+            |mem| {
+                crate::guestmem::write_c_string(mem, R_NAME, name.as_bytes());
+            },
+        )
+    }
+
+    /// The `struct hostent` at `hp`: its name, aliases, and addresses.
+    fn read_hostent(
+        mem: &dyn AddressSpace,
+        hp: u32,
+    ) -> (String, Vec<u32>, u32, u32, Vec<Ipv4Addr>) {
+        let name = crate::guestmem::read_c_string(mem, mem.read_u32(hp));
+        let mut aliases = Vec::new();
+        let mut at = mem.read_u32(hp + 4);
+        while mem.read_u32(at) != 0 {
+            aliases.push(mem.read_u32(at));
+            at += 4;
+        }
+        let mut addrs = Vec::new();
+        let mut at = mem.read_u32(hp + 16);
+        while mem.read_u32(at) != 0 {
+            addrs.push(Ipv4Addr::from(mem.read_u32(mem.read_u32(at))));
+            at += 4;
+        }
+        (
+            String::from_utf8(name).unwrap(),
+            aliases,
+            mem.read_u32(hp + 8),
+            mem.read_u32(hp + 12),
+            addrs,
+        )
+    }
+
+    #[test]
+    fn end_to_end_gethostbyname_r_fills_the_callers_buffer() {
+        let (hp, rt) = gethostbyname_r("localhost", R_BUF, 64, R_HE, false);
+        let mem = rt.memory();
+        assert_eq!(hp, R_HP, "D0 is the caller's hostent");
+        let (name, aliases, addrtype, length, addrs) = read_hostent(mem, hp);
+        assert_eq!(name, "localhost");
+        assert!(aliases.is_empty());
+        assert_eq!((addrtype, length), (AF_INET as u32, 4));
+        assert_eq!(addrs, [Ipv4Addr::LOCALHOST]);
+        assert_eq!(mem.read_u32(R_HE), 0, "*he is NETDB_SUCCESS");
+        // AmiNetXDuo's layout: the address list (a pointer and a NULL), the
+        // alias list (a NULL), the address, then the name.
+        assert_eq!(mem.read_u32(hp + 16), R_BUF);
+        assert_eq!(mem.read_u32(hp + 4), R_BUF + 8);
+        assert_eq!(mem.read_u32(R_BUF), R_BUF + 12);
+        assert_eq!(mem.read_u32(hp), R_BUF + 16);
+    }
+
+    #[test]
+    fn end_to_end_gethostbyname_r_aligns_an_odd_buffer_and_counts_the_slack() {
+        // 17 bytes are the lists, the address and "localhost" and its NUL
+        // (16 + 10), plus the 3 bytes of slack that step R_BUF + 1 up to a
+        // longword: 29. One byte fewer is too small.
+        let odd = R_BUF + 1;
+        let (hp, rt) = gethostbyname_r("localhost", odd, 29, R_HE, false);
+        assert_eq!(hp, R_HP, "exactly enough");
+        assert_eq!(rt.memory().read_u32(hp + 16), R_BUF + 4, "aligned up");
+        let (name, _, _, _, addrs) = read_hostent(rt.memory(), hp);
+        assert_eq!(
+            (name.as_str(), addrs),
+            ("localhost", vec![Ipv4Addr::LOCALHOST])
+        );
+
+        let (short, rt) = gethostbyname_r("localhost", odd, 28, R_HE, false);
+        assert_eq!(short, 0);
+        assert_eq!(rt.memory().read_u32(R_HE) as i32, NETDB_INTERNAL);
+        let (errno, _) = gethostbyname_r("localhost", odd, 28, R_HE, true);
+        assert_eq!(errno as i32, ERANGE);
+    }
+
+    #[test]
+    fn end_to_end_gethostbyname_r_with_no_hostent_or_buffer_is_efault() {
+        for (hp_given, buf) in [(false, R_BUF), (true, 0)] {
+            let (code, rt) = run_r_lookup(
+                -738,
+                &[(0, 64)],
+                &[
+                    (0, R_NAME),
+                    (1, if hp_given { R_HP } else { 0 }),
+                    (2, buf),
+                    (3, R_HE),
+                ],
+                false,
+                |mem| {
+                    crate::guestmem::write_c_string(mem, R_NAME, b"localhost");
+                },
+            );
+            assert_eq!(code, 0);
+            assert_eq!(rt.memory().read_u32(R_HE) as i32, NETDB_INTERNAL);
+        }
+        let (errno, _) = run_r_lookup(
+            -738,
+            &[(0, 64)],
+            &[(0, R_NAME), (1, 0), (2, R_BUF), (3, R_HE)],
+            true,
+            |mem| {
+                crate::guestmem::write_c_string(mem, R_NAME, b"localhost");
+            },
+        );
+        assert_eq!(errno as i32, EFAULT);
+    }
+
+    #[test]
+    fn end_to_end_gethostbyname_r_with_pointers_at_the_top_of_memory_does_not_overflow() {
+        // The pointers are the program's: a buffer and a hostent that run
+        // past 0xFFFFFFFF wrap, as other handlers' writes do, rather than
+        // panicking the host in a debug build.
+        let (code, _) = run_r_lookup(
+            -738,
+            &[(0, 64)],
+            &[(0, R_NAME), (1, 0xFFFF_FFF8), (2, 0xFFFF_FFF1), (3, R_HE)],
+            false,
+            |mem| {
+                crate::guestmem::write_c_string(mem, R_NAME, b"localhost");
+            },
+        );
+        assert_eq!(
+            code, 0xFFFF_FFF8,
+            "D0 is the caller's hostent, wherever it is"
+        );
+    }
+
+    #[test]
+    fn end_to_end_gethostbyname_r_takes_a_null_he() {
+        let (hp, rt) = gethostbyname_r("localhost", R_BUF, 64, 0, false);
+        assert_eq!(hp, R_HP);
+        assert_eq!(rt.memory().read_u32(R_HE), HE_UNTOUCHED);
+        let (failed, _) = gethostbyname_r("example.com", R_BUF, 64, 0, false);
+        assert_eq!(failed, 0);
+    }
+
+    #[test]
+    fn end_to_end_gethostbyname_r_reports_a_failed_lookup_in_he() {
+        // No name server: another name is TRY_AGAIN; no name at all is
+        // HOST_NOT_FOUND.
+        for (name, code) in [("example.com", TRY_AGAIN), ("", HOST_NOT_FOUND)] {
+            let (hp, rt) = gethostbyname_r(name, R_BUF, 64, R_HE, false);
+            assert_eq!(hp, 0, "{name:?}");
+            assert_eq!(rt.memory().read_u32(R_HE) as i32, code, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn end_to_end_gethostbyname_r_names_an_alias_and_a_numeric_address() {
+        let (hp, rt) = gethostbyname_r("loopback", R_BUF, 64, R_HE, false);
+        let (name, _, _, _, addrs) = read_hostent(rt.memory(), hp);
+        assert_eq!(
+            (name.as_str(), addrs),
+            ("localhost", vec![Ipv4Addr::LOCALHOST])
+        );
+
+        // A 4.3BSD numeric address is its own name and address.
+        let (hp, rt) = gethostbyname_r("0x7f.1", R_BUF, 64, R_HE, false);
+        let (name, _, _, _, addrs) = read_hostent(rt.memory(), hp);
+        assert_eq!(
+            (name.as_str(), addrs),
+            ("0x7f.1", vec![Ipv4Addr::LOCALHOST])
+        );
+    }
+
+    /// `gethostbyaddr_r(&127.0.0.1-ish, len, type, R_HP, R_BUF, 64, he)`.
+    fn gethostbyaddr_r(
+        addr: Ipv4Addr,
+        len: u32,
+        type_: u32,
+        then_errno: bool,
+    ) -> (u32, Runtime<M68kCpu>) {
+        run_r_lookup(
+            -744,
+            &[(0, len), (1, type_), (2, 64)],
+            &[(0, R_NAME), (1, R_HP), (2, R_BUF), (3, R_HE)],
+            then_errno,
+            |mem| mem.write_u32(R_NAME, u32::from(addr)),
+        )
+    }
+
+    #[test]
+    fn end_to_end_gethostbyaddr_r_names_127_0_0_1_and_no_other_address() {
+        let (hp, rt) = gethostbyaddr_r(Ipv4Addr::LOCALHOST, 4, AF_INET as u32, false);
+        assert_eq!(hp, R_HP);
+        let (name, aliases, _, _, addrs) = read_hostent(rt.memory(), hp);
+        assert_eq!(name, "localhost");
+        assert!(aliases.is_empty());
+        assert_eq!(addrs, [Ipv4Addr::LOCALHOST]);
+        assert_eq!(rt.memory().read_u32(R_HE), 0);
+
+        let (hp, rt) = gethostbyaddr_r(Ipv4Addr::new(192, 0, 2, 1), 4, AF_INET as u32, false);
+        assert_eq!(hp, 0);
+        assert_eq!(
+            rt.memory().read_u32(R_HE) as i32,
+            TRY_AGAIN,
+            "no name server"
+        );
+    }
+
+    #[test]
+    fn end_to_end_gethostbyaddr_r_wants_a_four_byte_inet_address() {
+        // As in AmiNetXDuo: NO_RECOVERY in *he, EAFNOSUPPORT in Errno().
+        for (len, type_) in [(4, 3), (5, AF_INET as u32), (0, AF_INET as u32)] {
+            let (hp, rt) = gethostbyaddr_r(Ipv4Addr::LOCALHOST, len, type_, false);
+            assert_eq!(hp, 0, "len {len} type {type_}");
+            assert_eq!(rt.memory().read_u32(R_HE) as i32, NO_RECOVERY);
+            let (errno, _) = gethostbyaddr_r(Ipv4Addr::LOCALHOST, len, type_, true);
+            assert_eq!(errno as i32, EAFNOSUPPORT);
+        }
+    }
+
+    #[test]
+    fn lookup_host_by_name_reads_numeric_forms_before_asking_a_name_server() {
+        let loopback = |name: &str| lookup_host_by_name(NetAccess::Loopback, name.as_bytes());
+        // A numeric address is its own name, in any 4.3BSD form (the strict
+        // parser the lookup used before read none of the last two).
+        for text in ["127.0.0.1", "10.1.2.3", "127.1", "0x7f.1"] {
+            let (name, addrs) = loopback(text).unwrap();
+            assert_eq!(name, text.as_bytes(), "{text}");
+            assert_eq!(addrs.len(), 1, "{text}");
+        }
+        assert_eq!(loopback("127.1").unwrap().1, [Ipv4Addr::LOCALHOST]);
+        assert_eq!(loopback("LocalHost").unwrap().0, b"localhost");
+        assert_eq!(loopback("example.com"), Err(TRY_AGAIN));
+        assert_eq!(loopback(""), Err(HOST_NOT_FOUND));
+    }
+
+    #[test]
+    fn lookup_host_by_name_reads_a_numeric_address_with_the_host_network_too() {
+        // The numeric forms are read before any resolver is asked, so this
+        // needs no network: "1" is the address 0.0.0.1, named as it was given.
+        let host = |name: &str| lookup_host_by_name(NetAccess::Host, name.as_bytes());
+        assert_eq!(
+            host("127.1").unwrap(),
+            (b"127.1".to_vec(), vec![Ipv4Addr::LOCALHOST])
+        );
+        assert_eq!(
+            host("1").unwrap(),
+            (b"1".to_vec(), vec![Ipv4Addr::new(0, 0, 0, 1)])
+        );
+        assert_eq!(host("0x7f.0.0.1").unwrap().1, [Ipv4Addr::LOCALHOST]);
+        assert_eq!(host(""), Err(HOST_NOT_FOUND));
+    }
+
+    #[test]
+    fn lookup_host_by_addr_in_loopback_knows_only_localhost() {
+        let loopback = |addr| lookup_host_by_addr(NetAccess::Loopback, addr);
+        assert_eq!(loopback(Ipv4Addr::LOCALHOST).unwrap(), b"localhost");
+        assert_eq!(loopback(Ipv4Addr::new(127, 0, 0, 2)), Err(TRY_AGAIN));
+        assert_eq!(loopback(Ipv4Addr::new(8, 8, 8, 8)), Err(TRY_AGAIN));
     }
 }
