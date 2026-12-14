@@ -13,7 +13,7 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
         [--emu68-debug] [--stack-report] [--report-json FILE]
         [--profile FILE] [--coverage FILE] [--geiger-profile FILE [--geiger-rate HZ]]
-        [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net]
+        [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net[=host|loopback]]
         [--workbench] [--shell] [--config FILE|--no-config]
         <program> [args...]
 volamos --completions bash|elvish|fish|powershell|zsh
@@ -2613,6 +2613,31 @@ made while no gdb is attached is only reported at exit, and a later
 violation at the same site does not stop either.
 
 Off by default, and CLI-only. Cannot be combined with `--timeout`.
+
+## `--net[=host|loopback]`
+
+Gives the guest `bsdsocket.library`, whose sockets are the host's TCP and
+UDP sockets. Without it, opening the library fails, as on a system with no
+TCP/IP stack running.
+
+- `--net`, `--net=host`: the guest reaches the host's network, as any host
+  program does.
+- `--net=loopback`: the guest reaches only the host's loopback interface,
+  as a TCP/IP stack with no network interface but its loopback. For tests
+  that must not reach the network:
+  - `bind()` to `INADDR_ANY` binds to `127.0.0.1`, and to an address off
+    127.0.0.0/8 fails with `EADDRNOTAVAIL`; `listen()` and `sendto()` on a
+    socket with no address bind it to `127.0.0.1` too;
+  - `connect()` and `sendto()` to an address off 127.0.0.0/8 fail with
+    `ENETUNREACH`;
+  - names resolve with no name server: `gethostbyname()` answers a numeric
+    address and the host table's `localhost` and `loopback`, and fails with
+    `TRY_AGAIN` for any other name; `gethostbyaddr()` answers only
+    `127.0.0.1`;
+  - `gethostname()` answers `localhost`, and `gethostid()` 0.
+
+The value goes after `=`: in `--net loopback`, `loopback` is the program.
+Off by default, and CLI-only: a config file can't turn it on.
 
 ## `--workbench`
 

@@ -4095,8 +4095,10 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// calling this, `OpenLibrary("bsdsocket.library", 0)` behaves
     /// exactly like it does for any other library this runtime doesn't
     /// implement: not found (matching a real bare KS/WB 3.1 system with
-    /// no TCP/IP stack installed).
-    pub fn enable_bsdsocket(&mut self) {
+    /// no TCP/IP stack installed). `access` says whether the guest's
+    /// sockets reach the host's network or only its loopback interface.
+    pub fn enable_bsdsocket(&mut self, access: crate::bsdsocket::NetAccess) {
+        self.bsdsocket.set_access(access);
         crate::bsdsocket::register_bsdsocket_handlers(
             &mut self.table,
             &mut self.mem,

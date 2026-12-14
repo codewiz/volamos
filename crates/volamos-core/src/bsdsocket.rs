@@ -11,6 +11,10 @@
 //! `EOPNOTSUPP`; network database lookups return `NULL`. Other
 //! unimplemented LVOs remain unknown calls.
 //!
+//! With [`NetAccess::Loopback`], the sockets reach only the host's
+//! loopback interface, and name lookups use no name server: the library
+//! behaves like a stack with only its loopback interface.
+//!
 //! # Socket behavior
 //!
 //! Sockets are blocking by default. `IoctlSocket(FIONBIO)` opts into
@@ -64,6 +68,7 @@ pub const EALREADY: i32 = 37;
 pub const ENOTSOCK: i32 = 38;
 pub const EOPNOTSUPP: i32 = 45;
 pub const EADDRINUSE: i32 = 48;
+pub const EADDRNOTAVAIL: i32 = 49;
 pub const ENETUNREACH: i32 = 51;
 pub const ECONNABORTED: i32 = 53;
 pub const ECONNRESET: i32 = 54;
@@ -260,6 +265,24 @@ impl SocketEntry {
     }
 }
 
+/// What the guest's sockets reach -- see
+/// [`crate::dispatch::Runtime::enable_bsdsocket`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetAccess {
+    /// The host's network, as any host program reaches it.
+    #[default]
+    Host,
+    /// Only the host's loopback interface: the guest behaves like a TCP/IP
+    /// stack with no network interface but its loopback, as AmiNetXDuo
+    /// does before an interface is added. Binding to `INADDR_ANY` binds to
+    /// `127.0.0.1`, and so do `listen()` and `sendto()` on a socket with no
+    /// address yet; another address that isn't on 127.0.0.0/8 fails with
+    /// `EADDRNOTAVAIL`, and so does a destination with `ENETUNREACH`. Names
+    /// resolve from a host table that has only `localhost` and `loopback`,
+    /// with no name server to ask.
+    Loopback,
+}
+
 /// Host-side `bsdsocket.library` state: the open-socket handle table and
 /// the `Errno()`/`SetErrnoPtr()` bookkeeping every call updates. Lives on
 /// [`crate::dispatch::Runtime`] as its own top-level field (like
@@ -372,6 +395,9 @@ pub struct BsdSocketState {
     /// confirmed against `bsdsocktest`'s own round-robin test). `-1`
     /// (never yet returned anything) sorts before every real fd.
     event_cursor: i32,
+    /// What the guest's sockets reach: set by
+    /// [`crate::dispatch::Runtime::enable_bsdsocket`].
+    access: NetAccess,
 }
 
 /// `SIGBREAKF_CTRL_C` (bit 12) -- `exec/exec.h`'s standard Ctrl-C signal
@@ -413,6 +439,41 @@ impl BsdSocketState {
             breakmask: SIGBREAKF_CTRL_C,
             dtablesize: MAX_OPEN_SOCKETS as u32,
             event_cursor: -1,
+            access: NetAccess::Host,
+        }
+    }
+
+    pub fn set_access(&mut self, access: NetAccess) {
+        self.access = access;
+    }
+
+    /// The address a `bind()` to `sa` binds the host socket to: `sa`
+    /// itself, or with [`NetAccess::Loopback`], `127.0.0.1` for
+    /// `INADDR_ANY`, and `EADDRNOTAVAIL` for an address off 127.0.0.0/8,
+    /// which a stack with only its loopback interface doesn't have.
+    fn bind_address(&self, sa: SocketAddrV4) -> Result<SocketAddrV4, i32> {
+        match self.access {
+            NetAccess::Host => Ok(sa),
+            NetAccess::Loopback if sa.ip().is_unspecified() => {
+                Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, sa.port()))
+            }
+            NetAccess::Loopback if sa.ip().is_loopback() => Ok(sa),
+            NetAccess::Loopback => Err(EADDRNOTAVAIL),
+        }
+    }
+
+    /// The destination a `connect()` or `sendto()` to `sa` reaches: `sa`
+    /// itself, or with [`NetAccess::Loopback`], `ENETUNREACH` for an
+    /// address off 127.0.0.0/8, which a stack with only its loopback
+    /// interface has no route to. `INADDR_ANY` is this host, as in BSD.
+    fn destination(&self, sa: SocketAddrV4) -> Result<SocketAddrV4, i32> {
+        match self.access {
+            NetAccess::Host => Ok(sa),
+            NetAccess::Loopback if sa.ip().is_unspecified() => {
+                Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, sa.port()))
+            }
+            NetAccess::Loopback if sa.ip().is_loopback() => Ok(sa),
+            NetAccess::Loopback => Err(ENETUNREACH),
         }
     }
 
@@ -585,10 +646,15 @@ fn with_socket<R>(
 fn bind_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let fd = ctx.cpu.data_register(DataRegister(0)) as i32;
     let name_ptr = ctx.cpu.address_register(AddressRegister(0));
-    let sa = read_sockaddr_in(ctx.mem, name_ptr);
+    let target = ctx
+        .bsdsocket
+        .bind_address(read_sockaddr_in(ctx.mem, name_ptr));
 
     let Some(result) = with_socket(ctx, fd, |socket| {
-        socket.bind(&SockAddr::from(std::net::SocketAddr::V4(sa)))
+        let sa = target?;
+        socket
+            .bind(&SockAddr::from(std::net::SocketAddr::V4(sa)))
+            .map_err(|e| translate_errno(&e))
     }) else {
         return Ok(());
     };
@@ -597,11 +663,29 @@ fn bind_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
             ctx.bsdsocket.set_errno(ctx.mem, 0);
             ctx.cpu.set_data_register(DataRegister(0), 0);
         }
-        Err(e) => {
-            let code = translate_errno(&e);
+        Err(code) => {
             ctx.bsdsocket.set_errno(ctx.mem, code);
             ctx.cpu.set_data_register(DataRegister(0), 0xFFFF_FFFF);
         }
+    }
+    Ok(())
+}
+
+/// With [`NetAccess::Loopback`], binds `socket` to `127.0.0.1` and a free
+/// port if it has no address yet: on its first `listen()` or `sendto()`,
+/// the host would bind it to the wildcard address, where other hosts
+/// reach it.
+fn bind_loopback_if_unbound(access: NetAccess, socket: &Socket) -> std::io::Result<()> {
+    if access != NetAccess::Loopback {
+        return Ok(());
+    }
+    // An unbound socket has port 0; Windows reports no address at all.
+    let unbound = socket.local_addr().map_or(true, |sa| {
+        sa.as_socket_ipv4().is_none_or(|sa| sa.port() == 0)
+    });
+    if unbound {
+        let lo = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        socket.bind(&SockAddr::from(std::net::SocketAddr::V4(lo)))?;
     }
     Ok(())
 }
@@ -610,8 +694,12 @@ fn bind_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
 fn listen_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let fd = ctx.cpu.data_register(DataRegister(0)) as i32;
     let backlog = ctx.cpu.data_register(DataRegister(1)) as i32;
+    let access = ctx.bsdsocket.access;
 
-    let Some(result) = with_socket(ctx, fd, |socket| socket.listen(backlog.max(1))) else {
+    let Some(result) = with_socket(ctx, fd, |socket| {
+        bind_loopback_if_unbound(access, socket)?;
+        socket.listen(backlog.max(1))
+    }) else {
         return Ok(());
     };
     match result {
@@ -704,11 +792,23 @@ fn connect_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     let fd = ctx.cpu.data_register(DataRegister(0)) as i32;
     let name_ptr = ctx.cpu.address_register(AddressRegister(0));
     let sa = read_sockaddr_in(ctx.mem, name_ptr);
+    let target = ctx.bsdsocket.destination(sa);
 
     let Some(result) = with_socket(ctx, fd, |socket| {
-        socket.connect(&SockAddr::from(std::net::SocketAddr::V4(sa)))
+        target.map(|sa| socket.connect(&SockAddr::from(std::net::SocketAddr::V4(sa))))
     }) else {
         return Ok(());
+    };
+    let result = match result {
+        Ok(result) => result,
+        Err(code) => {
+            ctx.bsdsocket.set_errno(ctx.mem, code);
+            ctx.cpu.set_data_register(DataRegister(0), 0xFFFF_FFFF);
+            *ctx.call_detail = Some(format!(
+                "connect -> {sa} (fd {fd}) -> failed (errno {code})"
+            ));
+            return Ok(());
+        }
     };
     match result {
         Ok(()) => {
@@ -857,15 +957,20 @@ fn sendto_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     let buf_ptr = ctx.cpu.address_register(AddressRegister(0));
     let len = ctx.cpu.data_register(DataRegister(1));
     let to_ptr = ctx.cpu.address_register(AddressRegister(1));
-    let to = read_sockaddr_in(ctx.mem, to_ptr);
+    let target = ctx.bsdsocket.destination(read_sockaddr_in(ctx.mem, to_ptr));
 
     let mut buf = vec![0u8; clamp_guest_len(ctx.mem, len)];
     for (i, b) in buf.iter_mut().enumerate() {
         *b = ctx.mem.read_u8(buf_ptr.wrapping_add(i as u32));
     }
 
+    let access = ctx.bsdsocket.access;
     let Some(result) = with_socket(ctx, fd, |socket| {
-        socket.send_to(&buf, &SockAddr::from(std::net::SocketAddr::V4(to)))
+        let to = target?;
+        bind_loopback_if_unbound(access, socket).map_err(|e| translate_errno(&e))?;
+        socket
+            .send_to(&buf, &SockAddr::from(std::net::SocketAddr::V4(to)))
+            .map_err(|e| translate_errno(&e))
     }) else {
         return Ok(());
     };
@@ -874,8 +979,7 @@ fn sendto_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
             ctx.bsdsocket.set_errno(ctx.mem, 0);
             ctx.cpu.set_data_register(DataRegister(0), n as u32);
         }
-        Err(e) => {
-            let code = translate_errno(&e);
+        Err(code) => {
             ctx.bsdsocket.set_errno(ctx.mem, code);
             ctx.cpu.set_data_register(DataRegister(0), 0xFFFF_FFFF);
         }
@@ -2116,6 +2220,27 @@ fn build_hostent<C: Cpu>(
     Ok(hostent)
 }
 
+/// The names of the host table a stack with only its loopback interface
+/// has: AmiNetXDuo's default, `127.0.0.1 localhost loopback`.
+const LOOPBACK_HOST_NAMES: [&str; 2] = ["localhost", "loopback"];
+
+/// What [`NetAccess::Loopback`] resolves `name` to: a numeric address as
+/// it is, with no official name of its own, or a name of the loopback
+/// host table, whose official name is `localhost`. Any other name fails
+/// with `TRY_AGAIN`, as there is no name server to ask.
+fn loopback_host_by_name(name: &str) -> Result<(Option<&'static str>, Ipv4Addr), i32> {
+    if let Ok(addr) = name.parse::<Ipv4Addr>() {
+        return Ok((None, addr));
+    }
+    if LOOPBACK_HOST_NAMES
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(name))
+    {
+        return Ok((Some(LOOPBACK_HOST_NAMES[0]), Ipv4Addr::LOCALHOST));
+    }
+    Err(TRY_AGAIN)
+}
+
 /// `gethostbyname(name)`. `D0` = a `struct hostent*` (`AF_INET` results
 /// only), or `NULL` with `Errno()` set to a `<netdb.h>` `h_errno` code
 /// (`HOST_NOT_FOUND`/`TRY_AGAIN`) -- see the module docs' "DNS" section
@@ -2132,6 +2257,21 @@ fn gethostbyname_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
         ctx.bsdsocket.set_herrno(ctx.mem, code);
         ctx.cpu.set_data_register(DataRegister(0), 0);
     };
+
+    if ctx.bsdsocket.access == NetAccess::Loopback {
+        let (official, addr) = match loopback_host_by_name(&name) {
+            Ok(found) => found,
+            Err(code) => {
+                fail(ctx, code);
+                return Ok(());
+            }
+        };
+        let official = official.map_or(name_bytes, |n| n.as_bytes().to_vec());
+        let hostent = build_hostent(ctx, &official, &[addr], -210, "gethostbyname")?;
+        ctx.bsdsocket.set_errno(ctx.mem, 0);
+        ctx.cpu.set_data_register(DataRegister(0), hostent);
+        return Ok(());
+    }
 
     // A real, blocking host resolver call -- see the module docs.
     let addrs: Vec<Ipv4Addr> = match (name.as_str(), 0u16).to_socket_addrs() {
@@ -2201,6 +2341,25 @@ fn gethostbyaddr_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
         ctx.mem.read_u8(addr_ptr.wrapping_add(3)),
     ];
     let orig_addr = Ipv4Addr::from(octets);
+
+    // Only the loopback host table, as in gethostbyname_handler: anything
+    // else would need a name server.
+    if ctx.bsdsocket.access == NetAccess::Loopback {
+        if orig_addr != Ipv4Addr::LOCALHOST {
+            fail(ctx, TRY_AGAIN);
+            return Ok(());
+        }
+        let hostent = build_hostent(
+            ctx,
+            LOOPBACK_HOST_NAMES[0].as_bytes(),
+            &[orig_addr],
+            -216,
+            "gethostbyaddr",
+        )?;
+        ctx.bsdsocket.set_errno(ctx.mem, 0);
+        ctx.cpu.set_data_register(DataRegister(0), hostent);
+        return Ok(());
+    }
 
     let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     sa.sin_family = libc::AF_INET as libc::sa_family_t;
@@ -2520,7 +2679,16 @@ fn gethostname_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     // write every byte of the guest buffer (issue #361).
     let namelen = namelen.min(HOSTNAME_BUF_CAP);
     let mut buf = vec![0u8; namelen as usize];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    // A stack with only its loopback interface has no name of its own:
+    // AmiNetXDuo then answers "localhost".
+    let rc = if ctx.bsdsocket.access == NetAccess::Loopback {
+        let name = LOOPBACK_HOST_NAMES[0].as_bytes();
+        let n = name.len().min(buf.len());
+        buf[..n].copy_from_slice(&name[..n]);
+        0
+    } else {
+        unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) }
+    };
     if rc != 0 {
         let code = translate_errno(&std::io::Error::last_os_error());
         ctx.bsdsocket.set_errno(ctx.mem, code);
@@ -2551,7 +2719,13 @@ fn gethostname_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// own idea of it.
 #[cfg(unix)]
 fn gethostid_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let id = unsafe { libc::gethostid() };
+    // AmiNetXDuo answers the address of its first interface, which a
+    // stack with only its loopback interface hasn't configured: 0.
+    let id = if ctx.bsdsocket.access == NetAccess::Loopback {
+        0
+    } else {
+        unsafe { libc::gethostid() }
+    };
     ctx.cpu.set_data_register(DataRegister(0), id as u32);
     Ok(())
 }
@@ -3168,7 +3342,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         rt
     }
 
@@ -3233,7 +3407,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code as u32, 0x7F00_0001, "127.0.0.1 packed big-endian");
@@ -3323,7 +3497,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0, "getsockname should succeed");
@@ -3361,7 +3535,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let hostent = rt.run(&mut out, None).expect("run should succeed") as u32;
         assert_ne!(hostent, 0, "localhost should always resolve");
@@ -3429,7 +3603,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0, "gethostbyname should return NULL on failure");
@@ -3466,7 +3640,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let hostent = rt.run(&mut out, None).expect("run should succeed") as u32;
         assert_ne!(
@@ -3528,7 +3702,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0, "gethostbyaddr should return NULL on failure");
@@ -3579,7 +3753,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
 
         let mut details = Vec::new();
         let mut trace = |event: &crate::dispatch::TraceEvent| {
@@ -3702,7 +3876,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, EAGAIN, "must be EAGAIN/EWOULDBLOCK, not EINPROGRESS");
@@ -3737,7 +3911,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0, "IoctlSocket(FIONBIO) should succeed");
@@ -3805,7 +3979,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, -1, "CloseSocket on an unknown fd should still fail");
@@ -3869,7 +4043,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0, "getsockopt should succeed");
@@ -3937,7 +4111,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0, "getsockopt should succeed");
@@ -4011,7 +4185,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         sender_thread.join().unwrap();
@@ -4090,7 +4264,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0, "idle listener should time out with 0 ready");
@@ -4138,7 +4312,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let task = rt.current_task();
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
@@ -4210,7 +4384,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         accept_thread.join().unwrap();
@@ -4291,7 +4465,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
 
         let mut details = Vec::new();
         let mut trace = |event: &crate::dispatch::TraceEvent| {
@@ -4357,7 +4531,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         rt.run(&mut out, None).expect("run should succeed");
 
@@ -4413,7 +4587,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
 
@@ -4464,7 +4638,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         rt.run(&mut out, None).expect("run should succeed");
 
@@ -4554,7 +4728,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         accept_thread.join().unwrap();
@@ -4655,7 +4829,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         let _ = connect_thread.join().unwrap();
@@ -4731,7 +4905,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let task = rt.current_task();
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
@@ -4785,7 +4959,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         rt.run(&mut out, None).expect("run should succeed");
 
@@ -4820,7 +4994,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let servent = rt.run(&mut out, None).expect("run should succeed") as u32;
         assert_ne!(
@@ -4862,7 +5036,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let servent = rt.run(&mut out, None).expect("run should succeed") as u32;
         assert_ne!(
@@ -4898,7 +5072,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let protoent = rt.run(&mut out, None).expect("run should succeed") as u32;
         assert_ne!(protoent, 0, "\"tcp\" should be a real, well-known protocol");
@@ -5071,7 +5245,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         let received = accept_thread.join().unwrap();
@@ -5148,7 +5322,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         send_thread.join().unwrap();
@@ -5191,7 +5365,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed") as u32;
         assert_eq!(code, 0x0a00_0000);
@@ -5232,7 +5406,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         rt.run(&mut out, None).expect("run should succeed");
 
@@ -5321,7 +5495,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         accept_thread.join().unwrap();
@@ -5389,7 +5563,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         accept_thread.join().unwrap();
@@ -5438,7 +5612,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(
@@ -5479,7 +5653,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.enable_bsdsocket();
+        rt.enable_bsdsocket(NetAccess::Host);
         let mut out = Vec::new();
         rt.run(&mut out, None).map_err(|e| e.to_string())
     }
@@ -5533,5 +5707,331 @@ mod tests {
         state.dtablesize = 300;
         assert_eq!(state.fd_limit(), 256);
         assert_eq!(state.lowest_free_fd(), Some(64));
+    }
+
+    fn loopback_state() -> BsdSocketState {
+        let mut state = BsdSocketState::new();
+        state.set_access(NetAccess::Loopback);
+        state
+    }
+
+    #[test]
+    fn loopback_binds_inaddr_any_to_127_0_0_1_and_refuses_other_addresses() {
+        let state = loopback_state();
+        let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1234);
+        let lo = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 80);
+        let lan = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 2), 80);
+        assert_eq!(
+            state.bind_address(any),
+            Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234))
+        );
+        assert_eq!(state.bind_address(lo), Ok(lo));
+        assert_eq!(state.bind_address(lan), Err(EADDRNOTAVAIL));
+        // The host's network: every address as it is.
+        assert_eq!(BsdSocketState::new().bind_address(any), Ok(any));
+        assert_eq!(BsdSocketState::new().bind_address(lan), Ok(lan));
+    }
+
+    #[test]
+    fn loopback_reaches_only_127_0_0_0_8() {
+        let state = loopback_state();
+        let lo = SocketAddrV4::new(Ipv4Addr::new(127, 1, 2, 3), 7);
+        let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 7);
+        assert_eq!(state.destination(lo), Ok(lo));
+        assert_eq!(
+            state.destination(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 7)),
+            Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7))
+        );
+        assert_eq!(state.destination(remote), Err(ENETUNREACH));
+        assert_eq!(BsdSocketState::new().destination(remote), Ok(remote));
+    }
+
+    #[test]
+    fn loopback_host_table_has_localhost_and_loopback_only() {
+        assert_eq!(
+            loopback_host_by_name("localhost"),
+            Ok((Some("localhost"), Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(
+            loopback_host_by_name("LoopBack"),
+            Ok((Some("localhost"), Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(
+            loopback_host_by_name("192.0.2.1"),
+            Ok((None, Ipv4Addr::new(192, 0, 2, 1)))
+        );
+        assert_eq!(loopback_host_by_name("example.com"), Err(TRY_AGAIN));
+    }
+
+    /// Runs `words` with a loopback-only bsdsocket.library, after `setup`
+    /// filled guest memory.
+    fn run_loopback_program(
+        words: &[u16],
+        setup: impl FnOnce(&mut FlatMemory),
+    ) -> (i32, Runtime<M68kCpu>) {
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load_words(&mut mem, entry, words);
+        setup(&mut mem);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x400,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.enable_bsdsocket(NetAccess::Loopback);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        (code, rt)
+    }
+
+    #[test]
+    fn end_to_end_loopback_bind_of_inaddr_any_listens_on_127_0_0_1() {
+        let sockaddr_buf: u32 = 0x1_8000;
+        const MOVE_D3_TO_D0: u16 = 0x2003; // move.l D3,D0
+
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_d(&mut words, 0, AF_INET as u32);
+        push_move_imm_d(&mut words, 1, SOCK_DGRAM as u32);
+        push_move_imm_d(&mut words, 2, 0);
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd
+        words.push(move_d0_to_d(3));
+        words.push(MOVE_D3_TO_D0);
+        push_move_imm_a(&mut words, 0, sockaddr_buf);
+        push_move_imm_d(&mut words, 1, 16);
+        words.extend_from_slice(&jsr_disp16_a6(-36)); // bind(INADDR_ANY:0)
+        words.push(MOVE_D3_TO_D0);
+        push_move_imm_a(&mut words, 0, sockaddr_buf);
+        push_move_imm_a(&mut words, 1, sockaddr_buf);
+        words.extend_from_slice(&jsr_disp16_a6(-102)); // getsockname() -> D0
+        words.push(RTS);
+
+        let (code, rt) = run_loopback_program(&words, |mem| {
+            write_sockaddr_in(
+                mem,
+                sockaddr_buf,
+                SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+            );
+        });
+        assert_eq!(code, 0, "bind and getsockname should succeed");
+        assert_eq!(
+            *read_sockaddr_in(rt.memory(), sockaddr_buf).ip(),
+            Ipv4Addr::LOCALHOST,
+            "INADDR_ANY must not reach the host's other interfaces"
+        );
+    }
+
+    #[test]
+    fn end_to_end_loopback_connect_off_127_0_0_0_8_fails_with_enetunreach() {
+        let sockaddr_buf: u32 = 0x1_8000;
+
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_d(&mut words, 0, AF_INET as u32);
+        push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
+        push_move_imm_d(&mut words, 2, 0);
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd
+        push_move_imm_a(&mut words, 0, sockaddr_buf);
+        push_move_imm_d(&mut words, 1, 16);
+        words.extend_from_slice(&jsr_disp16_a6(-54)); // connect() -> D0 = -1
+        words.extend_from_slice(&jsr_disp16_a6(-162)); // Errno() -> D0
+        words.push(RTS);
+
+        // TEST-NET-1 (RFC 5737): never a real host.
+        let (code, _) = run_loopback_program(&words, |mem| {
+            write_sockaddr_in(
+                mem,
+                sockaddr_buf,
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 80),
+            );
+        });
+        assert_eq!(code, ENETUNREACH);
+    }
+
+    #[test]
+    fn end_to_end_loopback_gethostbyname_asks_no_name_server() {
+        let name_addr: u32 = 0x1_8000;
+        let herrno_addr: u32 = 0x1_8100;
+        let tags_addr: u32 = 0x1_8200;
+        const SBTM_SETVAL_HERRNOLONGPTR: u32 = TAG_USER | (SBTC_HERRNOLONGPTR << 1) | SBTF_SET;
+
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_a(&mut words, 0, tags_addr);
+        words.extend_from_slice(&jsr_disp16_a6(-294)); // SocketBaseTagList() -> D0
+        push_move_imm_a(&mut words, 0, name_addr);
+        words.extend_from_slice(&jsr_disp16_a6(-210)); // gethostbyname -> D0
+        words.push(RTS);
+
+        // A name the host resolves, but a stack with no name server can't.
+        let (code, rt) = run_loopback_program(&words, |mem| {
+            crate::guestmem::write_c_string(mem, name_addr, b"example.com");
+            mem.write_u32(tags_addr, SBTM_SETVAL_HERRNOLONGPTR);
+            mem.write_u32(tags_addr.wrapping_add(4), herrno_addr);
+            mem.write_u32(tags_addr.wrapping_add(8), TAG_DONE);
+        });
+        assert_eq!(code, 0, "gethostbyname should return NULL");
+        assert_eq!(rt.memory().read_u32(herrno_addr), TRY_AGAIN as u32);
+    }
+
+    const MOVE_D3_TO_D0: u16 = 0x2003; // move.l D3,D0
+
+    /// The start of a program: `socket(AF_INET, type, 0)`, its fd in D3.
+    fn socket_into_d3(type_: i32) -> Vec<u16> {
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_d(&mut words, 0, AF_INET as u32);
+        push_move_imm_d(&mut words, 1, type_ as u32);
+        push_move_imm_d(&mut words, 2, 0);
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd
+        words.push(move_d0_to_d(3));
+        words
+    }
+
+    /// `getsockname(Dfd_reg, sockaddr_buf, sockaddr_buf)`, then `rts`.
+    fn getsockname_and_return(words: &mut Vec<u16>, fd_reg: u16, sockaddr_buf: u32) {
+        words.push(fd_reg); // move.l Dn,D0
+        push_move_imm_a(words, 0, sockaddr_buf);
+        push_move_imm_a(words, 1, sockaddr_buf);
+        words.extend_from_slice(&jsr_disp16_a6(-102)); // getsockname() -> D0
+        words.push(RTS);
+    }
+
+    /// `sendto(D4, to_buf, 4, 0, to_buf, 16)`: the datagram is the first
+    /// bytes of the address itself. The fd is in D4 because `tolen` takes
+    /// D3.
+    fn sendto_d4(words: &mut Vec<u16>, to_buf: u32) {
+        const MOVE_D4_TO_D0: u16 = 0x2004;
+        words.push(MOVE_D4_TO_D0);
+        push_move_imm_a(words, 0, to_buf);
+        push_move_imm_d(words, 1, 4);
+        push_move_imm_d(words, 2, 0);
+        push_move_imm_a(words, 1, to_buf);
+        push_move_imm_d(words, 3, 16);
+        words.extend_from_slice(&jsr_disp16_a6(-60)); // sendto() -> D0
+    }
+
+    #[test]
+    fn end_to_end_loopback_listen_without_bind_listens_on_127_0_0_1() {
+        let sockaddr_buf: u32 = 0x1_8000;
+
+        let mut words = socket_into_d3(SOCK_STREAM);
+        words.push(MOVE_D3_TO_D0);
+        push_move_imm_d(&mut words, 1, 1);
+        words.extend_from_slice(&jsr_disp16_a6(-42)); // listen(fd, 1)
+        getsockname_and_return(&mut words, MOVE_D3_TO_D0, sockaddr_buf);
+
+        let (code, rt) = run_loopback_program(&words, |_| {});
+        assert_eq!(code, 0, "listen and getsockname should succeed");
+        let bound = read_sockaddr_in(rt.memory(), sockaddr_buf);
+        assert_eq!(*bound.ip(), Ipv4Addr::LOCALHOST, "not the wildcard address");
+        assert_ne!(bound.port(), 0);
+    }
+
+    #[test]
+    fn end_to_end_loopback_sendto_without_bind_sends_from_127_0_0_1() {
+        let sockaddr_buf: u32 = 0x1_8000;
+        let to_buf: u32 = 0x1_8100;
+
+        let mut words = socket_into_d3(SOCK_DGRAM);
+        words.push(0x2803); // move.l D3,D4
+        sendto_d4(&mut words, to_buf);
+        getsockname_and_return(&mut words, 0x2004, sockaddr_buf); // move.l D4,D0
+
+        // The discard port: a datagram to it needs no listener.
+        let (code, rt) = run_loopback_program(&words, |mem| {
+            write_sockaddr_in(mem, to_buf, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9));
+        });
+        assert_eq!(code, 0, "sendto and getsockname should succeed");
+        assert_eq!(
+            *read_sockaddr_in(rt.memory(), sockaddr_buf).ip(),
+            Ipv4Addr::LOCALHOST,
+            "not the wildcard address"
+        );
+    }
+
+    #[test]
+    fn end_to_end_loopback_sendto_off_127_0_0_0_8_fails_with_enetunreach() {
+        let to_buf: u32 = 0x1_8100;
+
+        let mut words = socket_into_d3(SOCK_DGRAM);
+        words.push(0x2803); // move.l D3,D4
+        sendto_d4(&mut words, to_buf); // -> D0 = -1
+        words.extend_from_slice(&jsr_disp16_a6(-162)); // Errno() -> D0
+        words.push(RTS);
+
+        let (code, _) = run_loopback_program(&words, |mem| {
+            write_sockaddr_in(
+                mem,
+                to_buf,
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9),
+            );
+        });
+        assert_eq!(code, ENETUNREACH);
+    }
+
+    #[test]
+    fn end_to_end_loopback_bind_off_127_0_0_0_8_fails_with_eaddrnotavail() {
+        let sockaddr_buf: u32 = 0x1_8000;
+
+        let mut words = socket_into_d3(SOCK_DGRAM);
+        words.push(MOVE_D3_TO_D0);
+        push_move_imm_a(&mut words, 0, sockaddr_buf);
+        push_move_imm_d(&mut words, 1, 16);
+        words.extend_from_slice(&jsr_disp16_a6(-36)); // bind() -> D0 = -1
+        words.extend_from_slice(&jsr_disp16_a6(-162)); // Errno() -> D0
+        words.push(RTS);
+
+        let (code, _) = run_loopback_program(&words, |mem| {
+            write_sockaddr_in(
+                mem,
+                sockaddr_buf,
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 0),
+            );
+        });
+        assert_eq!(code, EADDRNOTAVAIL);
+    }
+
+    /// Runs `gethostbyaddr(addr, 4, AF_INET)` in loopback mode: its result,
+    /// the runtime, and the `h_errno` it left.
+    fn loopback_gethostbyaddr(addr: Ipv4Addr) -> (u32, Runtime<M68kCpu>, u32) {
+        let addr_buf: u32 = 0x1_8000;
+        let herrno_addr: u32 = 0x1_8100;
+        let tags_addr: u32 = 0x1_8200;
+        const SBTM_SETVAL_HERRNOLONGPTR: u32 = TAG_USER | (SBTC_HERRNOLONGPTR << 1) | SBTF_SET;
+
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_a(&mut words, 0, tags_addr);
+        words.extend_from_slice(&jsr_disp16_a6(-294)); // SocketBaseTagList() -> D0
+        push_move_imm_a(&mut words, 0, addr_buf);
+        push_move_imm_d(&mut words, 0, 4);
+        push_move_imm_d(&mut words, 1, AF_INET as u32);
+        words.extend_from_slice(&jsr_disp16_a6(-216)); // gethostbyaddr -> D0
+        words.push(RTS);
+
+        let (hostent, rt) = run_loopback_program(&words, |mem| {
+            mem.write_u32(addr_buf, u32::from(addr));
+            mem.write_u32(tags_addr, SBTM_SETVAL_HERRNOLONGPTR);
+            mem.write_u32(tags_addr.wrapping_add(4), herrno_addr);
+            mem.write_u32(tags_addr.wrapping_add(8), TAG_DONE);
+        });
+        let herrno = rt.memory().read_u32(herrno_addr);
+        (hostent as u32, rt, herrno)
+    }
+
+    #[test]
+    fn end_to_end_loopback_gethostbyaddr_knows_only_127_0_0_1() {
+        let (hostent, rt, _) = loopback_gethostbyaddr(Ipv4Addr::LOCALHOST);
+        assert_ne!(hostent, 0);
+        let name_ptr = rt.memory().read_u32(hostent);
+        assert_eq!(
+            crate::guestmem::read_c_string(rt.memory(), name_ptr),
+            b"localhost"
+        );
+
+        let (hostent, _, herrno) = loopback_gethostbyaddr(Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(hostent, 0);
+        assert_eq!(herrno, TRY_AGAIN as u32);
     }
 }
