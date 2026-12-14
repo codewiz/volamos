@@ -56,12 +56,14 @@ pub struct NetInterface {
 const LOOPBACK_MTU: u32 = 16384;
 /// What a host interface's MTU is taken to be if the host won't say.
 const DEFAULT_MTU: u32 = 1500;
+/// The name of the loopback interface to a guest, whatever the host calls its own.
+const LOOPBACK_NAME: &str = "lo0";
 
 /// The network of a stack that has only its loopback interface: `lo0`,
 /// `127.0.0.1` with the class A mask. What `--net=loopback` guests have.
 pub fn loopback_network() -> Ipv4Network {
     Ipv4Network {
-        name: "lo0".to_string(),
+        name: LOOPBACK_NAME.to_string(),
         address: Ipv4Addr::LOCALHOST,
         netmask: Ipv4Addr::new(255, 0, 0, 0),
     }
@@ -313,6 +315,17 @@ pub fn host_ipv4_networks() -> Vec<Ipv4Network> {
     Vec::new()
 }
 
+/// What a guest calls the host's interface `host_name`: the first loopback
+/// interface (one with a 127/8 address) is [`LOOPBACK_NAME`], whatever the
+/// host calls it, unless `lo0_taken`; every other keeps its name.
+fn guest_interface_name(host_name: &str, loopback: bool, lo0_taken: bool) -> String {
+    if loopback && !lo0_taken {
+        LOOPBACK_NAME.to_string()
+    } else {
+        host_name.to_string()
+    }
+}
+
 /// The host's interfaces that are up and have an IPv4 address (the
 /// interface's first, if it has several), loopback ones included, with the
 /// hardware address and MTU the host gives them. Names longer than 15 bytes
@@ -322,6 +335,8 @@ pub fn host_interfaces() -> Vec<NetInterface> {
     let entries = walk_ifaddrs();
     let host = host_name();
     let mut found: Vec<NetInterface> = Vec::new();
+    // The host's names of the interfaces in `found`, which may be renamed there.
+    let mut seen: Vec<&str> = Vec::new();
     for entry in &entries {
         let RawEntry::Inet {
             name,
@@ -331,7 +346,7 @@ pub fn host_interfaces() -> Vec<NetInterface> {
         else {
             continue;
         };
-        if name.len() > 15 || found.iter().any(|i| &i.name == name) {
+        if name.len() > 15 || seen.contains(&name.as_str()) {
             continue;
         }
         let link = entries.iter().find_map(|e| match e {
@@ -353,8 +368,16 @@ pub fn host_interfaces() -> Vec<NetInterface> {
             .filter(|&m| m > 0)
             .or_else(|| sysfs_mtu(name).filter(|&m| m > 0))
             .unwrap_or(if loopback { LOOPBACK_MTU } else { DEFAULT_MTU });
+        // The Amiga's loopback interface is `lo0`; Linux's is `lo`. A guest
+        // that asks for `lo0` by name finds the host's loopback under it.
+        let guest_name = guest_interface_name(
+            name,
+            loopback,
+            found.iter().any(|i| i.name == LOOPBACK_NAME),
+        );
+        seen.push(name);
         found.push(NetInterface {
-            name: name.clone(),
+            name: guest_name,
             address: *address,
             netmask: *netmask,
             broadcast: if loopback {
@@ -472,6 +495,14 @@ mod tests {
     }
 
     #[test]
+    fn the_first_loopback_interface_is_lo0_and_the_rest_keep_their_names() {
+        assert_eq!(guest_interface_name("lo", true, false), "lo0");
+        assert_eq!(guest_interface_name("lo0", true, false), "lo0");
+        assert_eq!(guest_interface_name("lo1", true, true), "lo1");
+        assert_eq!(guest_interface_name("en0", false, false), "en0");
+    }
+
+    #[test]
     fn synthetic_hardware_addresses_are_stable_local_unicast_and_distinct() {
         let a = synthetic_hardware_address("mac", "en0");
         assert_eq!(a, synthetic_hardware_address("mac", "en0"), "stable");
@@ -527,6 +558,10 @@ mod tests {
             .iter()
             .find(|i| i.address == Ipv4Addr::LOCALHOST)
             .unwrap_or_else(|| panic!("no loopback interface in {interfaces:?}"));
+        assert_eq!(
+            lo.name, "lo0",
+            "the host's loopback (`lo` on Linux) is lo0 to the guest"
+        );
         assert_eq!(lo.hardware, None, "loopback has no hardware address");
         assert!(lo.address_is_static);
         for i in &interfaces {

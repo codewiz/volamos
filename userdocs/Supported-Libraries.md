@@ -776,7 +776,8 @@ error codes and messages).
 - Interfaces: `ObtainInterfaceList`, `ReleaseInterfaceList` and
   `QueryInterfaceTagList`, which the autodoc ties to
   `SBTC_HAVE_INTERFACE_API`. With `--net` they are the host's interfaces that
-  are up and have an IPv4 address (read with `getifaddrs`), with the
+  are up and have an IPv4 address (read with `getifaddrs`; the host's loopback,
+  `lo` on Linux, is `lo0` to the guest), with the
   hardware address and MTU the host gives them; with `--net=loopback` only
   `lo0` exists, which the list does not name (as in AmiNetXDuo, where the list
   is of the interfaces added to the stack: it is empty, "no interfaces added
