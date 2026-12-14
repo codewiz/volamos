@@ -734,16 +734,21 @@ error codes and messages).
 - Errors and state: `Errno`, `SetErrnoPtr`, `vsyslog`, and `SocketBaseTagList`,
   which reads the tags it knows by value (`SBTM_GETVAL`) as well as by
   reference. The `SBTC_HAVE_*` tags, which a program asks before calling an
-  extension, say `1` for `SBTC_HAVE_LOCAL_DATABASE_API` and
-  `SBTC_HAVE_GETHOSTADDR_R_API` and `0` for the others: the address
-  conversion API has no `In_LocalAddr` yet, and the interface and DNS APIs
-  are not implemented.
+  extension, say `1` for `SBTC_HAVE_LOCAL_DATABASE_API`,
+  `SBTC_HAVE_GETHOSTADDR_R_API` and `SBTC_HAVE_ADDRESS_CONVERSION_API`, and
+  `0` for the others: the interface and DNS APIs are not implemented.
 - Addresses: `inet_addr`, `inet_aton` and `inet_network` take the 4.3BSD
   forms (`0x7f.1`, `0177.0.0.1`, `10.1.2`); `inet_network` reads each part as
   a byte of the network number, so `192.168.1` is `0x00C0A801`. `inet_pton`
   takes only a dotted quad with no leading zeros, and `inet_pton` and
   `inet_ntop` convert IPv6 addresses too (`AF_INET6` as 28 or 23). Also
   `Inet_NtoA`, `Inet_LnaOf`, `Inet_NetOf`, `Inet_MakeAddr`.
+  `In_LocalAddr` says whether an address is on a network the guest's
+  interfaces are attached to, as 4.4BSD's `in_localaddr()` does: the host's
+  interfaces (read with `getifaddrs`) with `--net`, and with `--net=loopback`
+  only `127.0.0.0/8`, which is always local (on a Windows host, where the
+  host's interfaces are not modelled, it is only that). `In_CanForward` is 0 for the
+  `0.x.x.x` and loopback networks and for multicast and reserved addresses.
 - Lookups: `gethostbyname`, `gethostbyaddr`, `gethostname`, `gethostid`,
   `getservbyname`, `getservbyport`, `getprotobyname`, `getprotobynumber`,
   `getaddrinfo`, `freeaddrinfo`, `gai_strerror`, `getnameinfo`. Names resolve

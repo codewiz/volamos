@@ -476,6 +476,20 @@ pub static BSDSOCKET_LVOS: &[LvoEntry] = &[
         ],
         private: false,
     },
+    // The address helpers, offsets and registers from the NDK's
+    // bsdsocket_lib.sfd.
+    LvoEntry {
+        name: "In_LocalAddr",
+        lvo: -612,
+        args: &[ArgReg::D(DataRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "In_CanForward",
+        lvo: -618,
+        args: &[ArgReg::D(DataRegister(0))],
+        private: false,
+    },
     // The local database iterators, offsets and registers from the NDK's
     // bsdsocket_lib.sfd.
     LvoEntry {

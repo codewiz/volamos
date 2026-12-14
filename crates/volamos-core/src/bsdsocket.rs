@@ -186,11 +186,11 @@ const SBTC_RELEASESTRPTR: u32 = 29;
 /// - `SBTC_HAVE_LOCAL_DATABASE_API`: `getservent()`, `getprotoent()`,
 ///   `getnetent()` and their `set` and `end` calls.
 /// - `SBTC_HAVE_GETHOSTADDR_R_API`: `gethostbyname_r()`, `gethostbyaddr_r()`.
+/// - `SBTC_HAVE_ADDRESS_CONVERSION_API`: `inet_aton()`, `inet_pton()`,
+///   `inet_ntop()`, `In_LocalAddr()` and `In_CanForward()`.
 ///
-/// Not yet: the address conversion API (`In_LocalAddr()` and
-/// `In_CanForward()` are not implemented, though `inet_aton()`, `inet_pton()`
-/// and `inet_ntop()`, which the autodoc puts under it, are), the interface and
-/// DNS APIs, and the rest, which this library does not have at all.
+/// Not yet: the interface and DNS APIs, and the rest, which this library does
+/// not have at all.
 const SBTC_HAVE_TAGS: [(u32, bool); 11] = [
     (41, false), // SBTC_HAVE_ROUTING_API
     (47, false), // SBTC_HAVE_INTERFACE_API
@@ -198,7 +198,7 @@ const SBTC_HAVE_TAGS: [(u32, bool); 11] = [
     (53, false), // SBTC_HAVE_STATUS_API
     (54, false), // SBTC_HAVE_DNS_API
     (59, true),  // SBTC_HAVE_LOCAL_DATABASE_API
-    (60, false), // SBTC_HAVE_ADDRESS_CONVERSION_API
+    (60, true),  // SBTC_HAVE_ADDRESS_CONVERSION_API
     (61, false), // SBTC_HAVE_KERNEL_MEMORY_API
     (63, false), // SBTC_HAVE_SERVER_API
     (67, false), // SBTC_HAVE_ROADSHOWDATA_API
@@ -3507,6 +3507,38 @@ fn setnetent_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
     Ok(())
 }
 
+/// The IPv4 networks the guest's interfaces are on: `lo0` alone with
+/// [`NetAccess::Loopback`], the host's interfaces otherwise
+/// ([`crate::netif`]).
+fn guest_ipv4_networks(access: NetAccess) -> Vec<crate::netif::Ipv4Network> {
+    match access {
+        NetAccess::Loopback => vec![crate::netif::loopback_network()],
+        NetAccess::Host => crate::netif::host_ipv4_networks(),
+    }
+}
+
+/// `In_LocalAddr(address)`, `address` in `D0`. `D0` = 1 if `address` is on a
+/// network the guest's interfaces are attached to, as 4.4BSD's
+/// `in_localaddr()` has it ([`crate::netif::is_local_address`]), else 0.
+fn in_localaddr_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let address = Ipv4Addr::from(ctx.cpu.data_register(DataRegister(0)));
+    let local = crate::netif::is_local_address(&guest_ipv4_networks(ctx.bsdsocket.access), address);
+    ctx.cpu.set_data_register(DataRegister(0), u32::from(local));
+    Ok(())
+}
+
+/// `In_CanForward(address)`, `address` in `D0`. `D0` = 1 if datagrams for it
+/// may be forwarded, 0 if it is on the "this network" or loopback network, or
+/// is multicast or reserved ([`crate::netif::can_forward`]).
+fn in_canforward_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let address = Ipv4Addr::from(ctx.cpu.data_register(DataRegister(0)));
+    ctx.cpu.set_data_register(
+        DataRegister(0),
+        u32::from(crate::netif::can_forward(address)),
+    );
+    Ok(())
+}
+
 /// Largest `namelen` `gethostname` will honour (more than `HOST_NAME_MAX`
 /// on any platform).
 #[cfg(unix)]
@@ -4812,6 +4844,8 @@ pub fn register_bsdsocket_handlers<C: Cpu + 'static>(
     reg!("getaddrinfo", getaddrinfo_handler::<C>);
     reg!("gai_strerror", gai_strerror_handler::<C>);
     reg!("getnameinfo", getnameinfo_handler::<C>);
+    reg!("In_LocalAddr", in_localaddr_handler::<C>);
+    reg!("In_CanForward", in_canforward_handler::<C>);
     reg!("getservent", getservent_handler::<C>);
     reg!("setservent", setservent_handler::<C>);
     reg!("endservent", endservent_handler::<C>);
@@ -9071,9 +9105,9 @@ mod tests {
         let by_value = [
             (59, 1),
             (69, 1),
+            (60, 1),
             (47, 0),
             (54, 0),
-            (60, 0),
             (67, 0),
             (41, 0),
         ];
@@ -9129,5 +9163,88 @@ mod tests {
             rt.memory().read_u32(0x1_8000 + 24 + 4),
             MAX_OPEN_SOCKETS as u32
         );
+    }
+
+    // --- In_LocalAddr() and In_CanForward() ---
+
+    /// `In_LocalAddr` (`-612`) or `In_CanForward` (`-618`) of `address`, in a
+    /// guest with the given access: its `D0`.
+    fn address_helper(lvo: i32, address: Ipv4Addr, access: NetAccess) -> u32 {
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_d(&mut words, 0, u32::from(address));
+        words.extend_from_slice(&jsr_disp16_a6(lvo));
+        words.push(RTS);
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load_words(&mut mem, entry, &words);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x400,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.enable_bsdsocket(access);
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed") as u32
+    }
+
+    #[test]
+    fn end_to_end_in_localaddr_with_only_the_loopback_interface() {
+        for (address, expected) in [
+            (Ipv4Addr::LOCALHOST, 1),
+            (Ipv4Addr::new(127, 200, 3, 4), 1),
+            (Ipv4Addr::new(192, 168, 1, 5), 0),
+            (Ipv4Addr::new(8, 8, 8, 8), 0),
+        ] {
+            assert_eq!(
+                address_helper(-612, address, NetAccess::Loopback),
+                expected,
+                "In_LocalAddr({address})"
+            );
+        }
+    }
+
+    #[test]
+    fn end_to_end_in_localaddr_with_the_host_network_knows_the_hosts_interfaces() {
+        // Loopback is local on any host; and so is each address the host's
+        // own interfaces have.
+        assert_eq!(
+            address_helper(-612, Ipv4Addr::LOCALHOST, NetAccess::Host),
+            1
+        );
+        // (An interface with a zero mask, some tunnels have one, is attached
+        // to no network.)
+        let networks = crate::netif::host_ipv4_networks();
+        if let Some(own) = networks.iter().find(|n| !n.netmask.is_unspecified()) {
+            assert_eq!(
+                address_helper(-612, own.address, NetAccess::Host),
+                1,
+                "{own:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn end_to_end_in_canforward_is_the_same_in_every_mode() {
+        for access in [NetAccess::Host, NetAccess::Loopback] {
+            for (address, expected) in [
+                (Ipv4Addr::new(8, 8, 8, 8), 1),
+                (Ipv4Addr::new(10, 1, 2, 3), 1),
+                (Ipv4Addr::LOCALHOST, 0),
+                (Ipv4Addr::new(0, 1, 2, 3), 0),
+                (Ipv4Addr::new(224, 0, 0, 1), 0),
+                (Ipv4Addr::new(255, 255, 255, 255), 0),
+            ] {
+                assert_eq!(
+                    address_helper(-618, address, access),
+                    expected,
+                    "In_CanForward({address})"
+                );
+            }
+        }
     }
 }
