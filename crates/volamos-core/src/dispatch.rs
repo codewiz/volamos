@@ -9806,7 +9806,7 @@ mod tests {
             mem,
             StartConfig {
                 entry,
-                load_end: entry + 0x40,
+                load_end: entry + 0x400,
                 args: Vec::new(),
                 ..StartConfig::default()
             },
@@ -10037,8 +10037,9 @@ mod tests {
         // itself. The Output() handle follows, allocated just as eagerly so
         // the task's pr_COS can point at it.
         // 36 = execlist::MSGPORT_SIZE (34) rounded to the heap's 4-byte
-        // granularity; 44 = dosfile::FILE_HANDLE_SIZE, once per handle.
-        assert_eq!(rt.task, load_end + 36 + 44 + 44);
+        // granularity; 56 = dosfile::FILE_HANDLE_BLOCK_SIZE (the 52 bytes
+        // DOS gives a FileHandle and the size before them), once per handle.
+        assert_eq!(rt.task, load_end + 36 + 56 + 56);
         let a0 = rt.cpu.address_register(AddressRegister(0));
         assert!(
             a0 > load_end,

@@ -28,8 +28,13 @@
 //! A real AmigaOS `struct FileHandle` is 44 bytes (`sizeof(struct
 //! FileHandle)`); guest code mostly treats it as opaque (it goes through
 //! dos.library calls, not direct field access), except that `fh_Arg1` at
-//! byte offset 36 is the conventional "handler-private" slot. [`Open`]
-//! allocates 44 zeroed bytes on the guest heap for each opened file and
+//! byte offset 36 is the conventional "handler-private" slot. DOS hands
+//! each one out in an `AllocVec` block of 52 bytes (the struct and 8 of its
+//! own) with `52 + 4` in the longword before it, measured on Kickstart 3.1
+//! and 3.2 for `Input()`, `Output()`, `Open()` and `AllocDosObject()`, and
+//! a program may size a copy of a handle from that longword: see
+//! [`FILE_HANDLE_USER_SIZE`]. [`Open`] allocates such a block, zeroed, on
+//! the guest heap for each opened file and
 //! writes a small debug id (not the lookup key -- see below) into
 //! `fh_Arg1`, purely so a guest-side or host-side debugger inspecting the
 //! struct can see *something* meaningful there. The actual host-side
@@ -158,10 +163,29 @@ pub(crate) const DOSFALSE: u32 = 0;
 /// `Read`/`Write`/`Seek` failure sentinel written to `D0`.
 const RESULT_ERROR: u32 = 0xFFFF_FFFF;
 
-/// `sizeof(struct FileHandle)`: 44 bytes. [`DosState::open`] (and the
-/// `Input()`/`Output()` default-handle constructors) allocate exactly
-/// this much, zeroed, on the guest heap per opened file.
+/// `sizeof(struct FileHandle)`: 44 bytes.
 const FILE_HANDLE_SIZE: u32 = 44;
+/// The memory DOS gives each `struct FileHandle`: 52 bytes, the 44 of the
+/// struct and 8 of its own, in an `AllocVec` block, so that the longword
+/// before the handle holds `52 + 4`. Measured on Kickstart 3.1 (40.68) and
+/// 3.2 in Copperline: `Input()`, `Output()`, `Open()` of `NIL:`, a file and
+/// `*`, and `AllocDosObject(DOS_FILEHANDLE)` all have `0x38` at `-4`
+/// (`AllocVec(44)` has `0x30`). A program can rely on it: `bebbosshd` makes a
+/// copy of the process's `Input()` handle by taking its size from that
+/// longword (`size = [-4] - 4`), and a size of `-4` there made its
+/// `AllocVec` fail and its remote commands never run.
+const FILE_HANDLE_USER_SIZE: u32 = 52;
+/// The `AllocVec` header before a `FileHandle` (`byteSize + 4`).
+const FILE_HANDLE_HEADER: u32 = 4;
+/// The heap block of a `FileHandle`: the header and the 52 bytes, which is
+/// what `AllocVec(52)` rounds to.
+const FILE_HANDLE_BLOCK_SIZE: u32 = 56;
+
+/// The heap block a `FileHandle` at `addr` (as [`DosState::alloc_file_handle`]
+/// returns it) lives in: what to free, and the address the heap knows it by.
+pub(crate) fn file_handle_block(addr: u32) -> u32 {
+    addr.wrapping_sub(FILE_HANDLE_HEADER)
+}
 /// Byte offset of `fh_Arg1` within `struct FileHandle` -- holds the
 /// handle struct's own guest address. Real handlers store their private
 /// per-file identifier here, and packet-level clients echo it back as
@@ -786,6 +810,11 @@ impl DosState {
     /// doc), and -- unless `nil` -- `fh_Type` = the filesystem handler
     /// port (see [`FH_TYPE_OFFSET`]'s doc; `NIL:` handles keep the real
     /// AmigaOS `fh_Type = 0`, "no handler process").
+    ///
+    /// The struct is in an `AllocVec`-style block, as real DOS's is: 52
+    /// zeroed bytes, with `52 + 4` in the longword before them (see
+    /// [`FILE_HANDLE_USER_SIZE`]). The address returned is the struct's,
+    /// 4 bytes into the block ([`file_handle_block`] gives the block).
     pub(crate) fn alloc_file_handle(
         &mut self,
         heap: &mut GuestHeap,
@@ -797,10 +826,15 @@ impl DosState {
         } else {
             self.fs_port_addr(heap, mem)?
         };
-        let addr = heap
-            .alloc(&mut *mem, FILE_HANDLE_SIZE)
+        let block = heap
+            .alloc(&mut *mem, FILE_HANDLE_BLOCK_SIZE)
             .map_err(|_| ERROR_NO_FREE_STORE)?;
-        for i in 0..FILE_HANDLE_SIZE {
+        // A BPTR is the address >> 2: the struct, 4 bytes into the block,
+        // must be longword aligned.
+        debug_assert_eq!(block.wrapping_add(FILE_HANDLE_HEADER) % 4, 0);
+        mem.write_u32(block, FILE_HANDLE_USER_SIZE + FILE_HANDLE_HEADER);
+        let addr = block.wrapping_add(FILE_HANDLE_HEADER);
+        for i in 0..FILE_HANDLE_USER_SIZE {
             mem.write_u8(addr.wrapping_add(i), 0);
         }
         mem.write_u32(addr.wrapping_add(FH_ARG1_OFFSET), addr);
@@ -1215,7 +1249,7 @@ impl DosState {
                 self.pipe_write_progress.retain(|&(_, a), _| a != addr);
             }
             if !self.dos_object_filehandles.contains(&addr) {
-                let _ = heap.free(addr);
+                let _ = heap.free(file_handle_block(addr));
             }
             true
         } else {
@@ -1545,8 +1579,8 @@ impl DosState {
     /// `Input()`: returns the guest address of the *currently selected*
     /// input handle (lazily-creating and selecting the default,
     /// stdin-backed one on first use), or an `IoErr()` code if the guest
-    /// heap has no room to create it (extremely unlikely; the struct is
-    /// 44 bytes).
+    /// heap has no room to create it (extremely unlikely; the struct's
+    /// block is [`FILE_HANDLE_BLOCK_SIZE`] bytes).
     pub fn input_addr(
         &mut self,
         heap: &mut GuestHeap,
@@ -2461,7 +2495,7 @@ fn alloc_dos_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(
         // Same "zeroed, hence initialised" poisoning rule as the
         // generic path below -- `alloc_file_handle` zeroes the block
         // before writing `fh_Arg1`/`fh_Type`.
-        crate::execmem::poison_allocation_edges(ctx, addr, false);
+        crate::execmem::poison_allocation_edges(ctx, file_handle_block(addr), false);
         ctx.cpu.set_data_register(DataRegister(0), addr);
         return Ok(());
     }
@@ -2576,7 +2610,7 @@ fn free_dos_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         DOS_FILEHANDLE => {
             ctx.dos.dos_object_filehandles.remove(&addr);
             ctx.dos.handles.remove(&addr);
-            free_dos_block(ctx, addr)
+            free_dos_block_at(ctx, file_handle_block(addr), addr)
         }
         DOS_EXALLCONTROL | DOS_FIB | DOS_RDARGS => free_dos_block(ctx, addr),
         DOS_STDPKT => free_dos_block(ctx, addr.wrapping_sub(SP_PKT_OFFSET)),
@@ -2604,6 +2638,17 @@ fn free_dos_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
 /// Frees one block [`alloc_dos_block`] (or, for `DOS_FILEHANDLE`,
 /// `alloc_file_handle`) allocated.
 fn free_dos_block<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) -> Result<(), DispatchError> {
+    free_dos_block_at(ctx, addr, addr)
+}
+
+/// [`free_dos_block`] for a block that is not at the pointer the guest
+/// passed (`guest_ptr`, which a failure names): a `FileHandle`'s, 4 bytes
+/// before it.
+fn free_dos_block_at<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    addr: u32,
+    guest_ptr: u32,
+) -> Result<(), DispatchError> {
     // Before the free, while the extent is still queryable.
     crate::execmem::poison_freed_block(ctx, addr);
     ctx.heap
@@ -2613,7 +2658,7 @@ fn free_dos_block<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) -> Result<
             lvo: -234,
             handler_name: "FreeDosObject".to_string(),
             message: format!(
-                "FreeDosObject called on {addr:#010x}, which isn't a currently-live \
+                "FreeDosObject called on {guest_ptr:#010x}, which isn't a currently-live \
              AllocDosObject allocation (never allocated, already freed, or not an \
              AllocDosObject pointer at all): {e}"
             ),
@@ -3137,7 +3182,7 @@ mod tests {
             .expect("open should succeed");
 
         assert!(dos.close(&mut heap, fh_addr), "close should succeed");
-        heap.free(fh_addr)
+        heap.free(file_handle_block(fh_addr))
             .expect("the heap block must still be live for FreeDosObject to free");
     }
 
@@ -3158,7 +3203,7 @@ mod tests {
         let addr = addr_from_bptr(bptr);
 
         assert!(dos.close(&mut heap, addr), "close should succeed");
-        heap.free(addr)
+        heap.free(file_handle_block(addr))
             .expect_err("the heap block should already have been freed by close");
     }
 
@@ -5280,5 +5325,109 @@ mod tests {
             dos.open(&mut heap, &mut mem, "SYS:d", MODE_OLDFILE),
             Err(ERROR_OBJECT_WRONG_TYPE)
         );
+    }
+
+    // --- a FileHandle is an AllocVec-style block (see FILE_HANDLE_USER_SIZE) ---
+
+    #[test]
+    fn a_file_handle_is_a_52_byte_allocvec_block_with_its_size_before_it() {
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(None);
+
+        let fh = dos.alloc_file_handle(&mut heap, &mut mem, false).unwrap();
+        assert_eq!(mem.read_u32(fh - 4), 52 + 4, "AllocVec stores size + 4");
+        assert_eq!(
+            mem.read_u32(fh + FH_ARG1_OFFSET),
+            fh,
+            "fh_Arg1 is the handle's address"
+        );
+        for i in 0..52 {
+            // fh_Type and fh_Arg1 are longwords set on allocation.
+            let set = (FH_TYPE_OFFSET..FH_TYPE_OFFSET + 4).contains(&i)
+                || (FH_ARG1_OFFSET..FH_ARG1_OFFSET + 4).contains(&i);
+            if !set {
+                assert_eq!(mem.read_u8(fh + i), 0, "byte {i} is zero");
+            }
+        }
+        // The block the heap knows is 4 bytes before the handle, and is live.
+        heap.free(file_handle_block(fh))
+            .expect("the handle's block is a live allocation");
+    }
+
+    /// A guest that reads the longword before the handle `setup` leaves in
+    /// `D0` (as a pointer): what `bebbosshd` does to size a copy of its
+    /// process's `Input()` handle.
+    fn size_word_before_handle(setup: impl FnOnce(&mut Vec<u16>)) -> u32 {
+        let mut words = Vec::new();
+        setup(&mut words);
+        words.extend_from_slice(&[0x2040, 0x2028, 0xFFFC]); // movea.l d0,a0 ; move.l -4(a0),d0
+        words.push(RTS);
+        let mut rt = runtime_with_program_and_extra(&words, TRAP_TABLE_END + 0x200, &[], None);
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed") as u32
+    }
+
+    #[test]
+    fn end_to_end_the_handles_dos_gives_a_program_have_the_size_before_them() {
+        // Measured on Kickstart 3.1 and 3.2: 0x38 at -4 of Input(), Output(),
+        // and of what AllocDosObject(DOS_FILEHANDLE) returns.
+        let input = size_word_before_handle(|w| {
+            push_jsr(w, 6, -54); // Input() -> BPTR
+            w.push(0xE588); // lsl.l #2,d0
+        });
+        assert_eq!(input, 0x38, "Input()");
+        let output = size_word_before_handle(|w| {
+            push_jsr(w, 6, -60); // Output() -> BPTR
+            w.push(0xE588);
+        });
+        assert_eq!(output, 0x38, "Output()");
+        let object = size_word_before_handle(|w| {
+            push_move_imm_to_d(w, 1, 0); // DOS_FILEHANDLE
+            push_move_imm_to_d(w, 2, 0); // no tags
+            push_jsr(w, 6, -228); // AllocDosObject() -> the struct
+        });
+        assert_eq!(object, 0x38, "AllocDosObject(DOS_FILEHANDLE)");
+    }
+
+    #[test]
+    fn end_to_end_an_opened_handle_has_the_size_before_it_and_freedosobject_frees_a_block() {
+        // Open("NIL:") (measured the same on Kickstart): a handle DOS made
+        // for a file the program opened.
+        let name = b"NIL:\0";
+        let mut words = Vec::new();
+        let name_idx = words.len();
+        words.push(move_imm_to_d(1)); // D1 = name (patched below)
+        words.push(0);
+        words.push(0);
+        push_move_imm_to_d(&mut words, 2, MODE_OLDFILE as u32);
+        push_jsr(&mut words, 6, -30); // Open() -> BPTR
+        words.push(0xE588); // lsl.l #2,d0
+        words.extend_from_slice(&[0x2040, 0x2028, 0xFFFC]); // movea.l d0,a0 ; move.l -4(a0),d0
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+        let mut rt = runtime_with_program_and_extra(&words, name_addr, name, None);
+        let mut out = Vec::new();
+        assert_eq!(
+            rt.run(&mut out, None).expect("run should succeed") as u32,
+            0x38
+        );
+
+        // AllocDosObject then FreeDosObject: the block (4 before the handle)
+        // is the one freed, and freeing the handle twice fails loudly.
+        let mut words = Vec::new();
+        push_move_imm_to_d(&mut words, 1, 0); // DOS_FILEHANDLE
+        push_move_imm_to_d(&mut words, 2, 0);
+        push_jsr(&mut words, 6, -228); // AllocDosObject() -> the struct
+        words.push(0x2600); // move.l d0,d3
+        words.push(0x2403); // move.l d3,d2 (FreeDosObject's object)
+        push_move_imm_to_d(&mut words, 1, 0);
+        push_jsr(&mut words, 6, -234); // FreeDosObject(DOS_FILEHANDLE, obj)
+        words.push(RTS);
+        let mut rt = runtime_with_program_and_extra(&words, TRAP_TABLE_END + 0x200, &[], None);
+        let mut out = Vec::new();
+        rt.run(&mut out, None)
+            .expect("freeing a handle AllocDosObject made works");
     }
 }

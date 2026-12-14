@@ -938,7 +938,11 @@ impl DosState {
         };
         let mut s = Scratch::new(0);
         self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
-        let _ = heap.free(addr);
+        // A handle the guest got from AllocDosObject(DOS_FILEHANDLE) is freed
+        // by its own FreeDosObject, not by the ACTION_END that closes it.
+        if !self.dos_object_filehandles.contains(&addr) {
+            let _ = heap.free(crate::dosfile::file_handle_block(addr));
+        }
         true
     }
 
