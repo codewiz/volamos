@@ -233,7 +233,7 @@ pub const LVO_PUTSTR: i32 = -948;
 /// # Reserved-region memory map
 ///
 /// The reserved region is `[`TRAP_TABLE_BASE`] (`0x0400`),
-/// [`crate::backend::TRAP_TABLE_END`]) (`0x3E04`), above the exception
+/// [`crate::backend::TRAP_TABLE_END`]) (`0x4204`), above the exception
 /// vector table, which belongs to the guest (issue #414). Within it:
 ///
 /// ```text
@@ -345,14 +345,16 @@ pub const LVO_PUTSTR: i32 = -948;
 /// 0x15EC .. 0x15F0   RESMODULES_ARRAY_ADDR: ExecBase.ResModules' (empty)
 ///                     array, a lone 0 terminator
 /// 0x15F0 .. 0x1600   headroom
-/// 0x1600 .. 0x3E00   the other library, device and resource bases, each
+/// 0x1600 .. 0x4200   the other library, device and resource bases, each
 ///                     in its own `0x200` chunk (`0x400` for
-///                     intuition.library and scsi.device) from
-///                     MATHTRANS_LIBRARY_BASE up to SCSI_DEVICE_BASE,
-///                     and SetFunction's stub pool (STUB_POOL_BASE);
-///                     see each constant's doc for its chunk
-/// 0x3E00 .. 0x3E02   EXIT_STUB_ADDR (TRAP_TABLE_END - 4)
-/// 0x3E02 .. 0x3E04   DEFAULT_TRAP_CODE_ADDR (TRAP_TABLE_END - 2):
+///                     intuition.library, scsi.device and
+///                     bsdsocket.library) from MATHTRANS_LIBRARY_BASE up
+///                     to BSDSOCKET_LIBRARY_BASE, and SetFunction's stub
+///                     pool (STUB_POOL_BASE); see each constant's doc for
+///                     its chunk. 0x2600 .. 0x2800, bsdsocket.library's
+///                     first chunk, is free
+/// 0x4200 .. 0x4202   EXIT_STUB_ADDR (TRAP_TABLE_END - 4)
+/// 0x4202 .. 0x4204   DEFAULT_TRAP_CODE_ADDR (TRAP_TABLE_END - 2):
 ///                     ExecBase.TaskTrapCode
 /// ```
 ///
@@ -479,21 +481,22 @@ pub const LOCALE_LIBRARY_BASE: u32 = 0x21B0;
 /// [`write_library_node`]'s `struct Library` header.
 pub const INTUITION_LIBRARY_BASE: u32 = 0x2460;
 
-/// `bsdsocket.library` base address -- same chunked layout idea as
-/// [`MATHTRANS_LIBRARY_BASE`], in the `0x2600`..`0x2800` chunk (right
-/// after [`INTUITION_LIBRARY_BASE`]'s double-size chunk, which ends at
-/// `0x2600`). Deepest implemented LVO: `inet_addr` at `-180` (see
-/// `crate::lvos::bsdsocket`'s table) -- well within the standard `0x1B0`
-/// (432 byte) headroom a normal-size chunk provides. Unlike every other
-/// real-library base above, this one is **not** registered
+/// `bsdsocket.library` base address -- a double `0x3E04`..`0x4204` chunk
+/// past [`SCSI_DEVICE_BASE`]'s, base `0x3AC` into it: the deepest LVO is
+/// `getnameinfo` at `-822` (see `crate::lvos::bsdsocket`'s table), which
+/// a single chunk's `0x1AC` bytes of negative-offset room can't hold. Its
+/// first chunk, `0x2600`..`0x2800`, did, until the resolver calls put
+/// their vectors in [`INTUITION_LIBRARY_BASE`]'s header. Unlike every
+/// other real-library base above, this one is **not** registered
 /// unconditionally by [`Runtime::new`] -- see [`crate::bsdsocket`]'s
 /// module docs ("Opt-in, not always-on") and [`Runtime::
 /// enable_bsdsocket`].
-pub const BSDSOCKET_LIBRARY_BASE: u32 = 0x27B0;
+pub const BSDSOCKET_LIBRARY_BASE: u32 = 0x41B0;
 
 /// `graphics.library` base address -- same chunked layout idea as
-/// [`BSDSOCKET_LIBRARY_BASE`], in the `0x2800`..`0x2A00` chunk (right
-/// after it), base at the chunk's usual `+0x1B0` so its negative LVO
+/// [`MATHTRANS_LIBRARY_BASE`], in the `0x2800`..`0x2A00` chunk (right
+/// after bsdsocket.library's first one), base at the chunk's usual
+/// `+0x1B0` so its negative LVO
 /// slots stay inside its *own* chunk. (The first version of this
 /// constant sat at the chunk *start*, `0x2800` -- which put
 /// `OpenFont`(-72)/`CloseFont`(-78)'s trap words at `0x27B8`/`0x27B2`,

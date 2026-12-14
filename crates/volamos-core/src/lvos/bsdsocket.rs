@@ -409,6 +409,73 @@ pub static BSDSOCKET_LVOS: &[LvoEntry] = &[
         ],
         private: false,
     },
+    // The address conversions and the getaddrinfo() family, offsets and
+    // registers from the NDK's bsdsocket_lib.sfd.
+    LvoEntry {
+        name: "inet_aton",
+        lvo: -594,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "inet_ntop",
+        lvo: -600,
+        args: &[
+            ArgReg::D(DataRegister(0)),
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::D(DataRegister(1)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "inet_pton",
+        lvo: -606,
+        args: &[
+            ArgReg::D(DataRegister(0)),
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "freeaddrinfo",
+        lvo: -804,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "getaddrinfo",
+        lvo: -810,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::A(AddressRegister(2)),
+            ArgReg::A(AddressRegister(3)),
+        ],
+        private: false,
+    },
+    // The error code comes in A0, not D0.
+    LvoEntry {
+        name: "gai_strerror",
+        lvo: -816,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "getnameinfo",
+        lvo: -822,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::D(DataRegister(1)),
+            ArgReg::A(AddressRegister(2)),
+            ArgReg::D(DataRegister(2)),
+            ArgReg::D(DataRegister(3)),
+        ],
+        private: false,
+    },
 ];
 
 #[cfg(test)]

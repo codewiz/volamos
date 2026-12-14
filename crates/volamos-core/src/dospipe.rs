@@ -808,14 +808,14 @@ mod tests {
     const JOIN: u32 = 0x0001_0000;
     /// Fixed addresses for the stdio cases' data, above the code and
     /// below the heap.
-    const NAME: u32 = 0x4000;
-    const HELLO: u32 = 0x4010;
-    const RSLOT: u32 = 0x4020;
-    const WSLOT: u32 = 0x4024;
-    const RES: u32 = 0x4028;
-    const TAGS: u32 = 0x4040;
-    const CHUNKS: u32 = 0x4080;
-    const BUF: u32 = 0x4100;
+    const NAME: u32 = 0x4400;
+    const HELLO: u32 = 0x4410;
+    const RSLOT: u32 = 0x4420;
+    const WSLOT: u32 = 0x4424;
+    const RES: u32 = 0x4428;
+    const TAGS: u32 = 0x4440;
+    const CHUNKS: u32 = 0x4480;
+    const BUF: u32 = 0x4500;
     const BIG: u32 = 0x6000;
 
     /// A call to a `dos.library` function (A6 = dos.library).

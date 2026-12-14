@@ -2634,6 +2634,10 @@ TCP/IP stack running.
     address and the host table's `localhost` and `loopback`, and fails with
     `TRY_AGAIN` for any other name; `gethostbyaddr()` answers only
     `127.0.0.1`;
+  - `getaddrinfo()` does the same, failing with `EAI_AGAIN`, and finds no
+    IPv4 address for `AI_ADDRCONFIG`; `getnameinfo()` names only
+    `127.0.0.1`, and answers other addresses numerically, or with
+    `NI_NAMEREQD` fails with `EAI_AGAIN`;
   - `gethostname()` answers `localhost`, and `gethostid()` 0.
 
 The value goes after `=`: in `--net loopback`, `loopback` is the program.
