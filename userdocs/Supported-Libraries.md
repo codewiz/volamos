@@ -725,7 +725,13 @@ error codes and messages).
   sets the break and event signal masks, and accepts the urgent-data mask
   without acting on it, as no out-of-band data is detected.
 - Waiting: `WaitSelect`, on `poll(2)` (Unix hosts only).
-- Errors: `Errno`, `SetErrnoPtr`, `SocketBaseTagList`, `vsyslog`.
+- Errors and state: `Errno`, `SetErrnoPtr`, `vsyslog`, and `SocketBaseTagList`,
+  which reads the tags it knows by value (`SBTM_GETVAL`) as well as by
+  reference. The `SBTC_HAVE_*` tags, which a program asks before calling an
+  extension, say `1` for `SBTC_HAVE_LOCAL_DATABASE_API` and
+  `SBTC_HAVE_GETHOSTADDR_R_API` and `0` for the others: the address
+  conversion API has no `In_LocalAddr` yet, and the interface and DNS APIs
+  are not implemented.
 - Addresses: `inet_addr`, `inet_aton` and `inet_network` take the 4.3BSD
   forms (`0x7f.1`, `0177.0.0.1`, `10.1.2`); `inet_network` reads each part as
   a byte of the network number, so `192.168.1` is `0x00C0A801`. `inet_pton`
@@ -747,12 +753,20 @@ error codes and messages).
   after up to three bytes to align it; one that is too small, or a `NULL`
   `hostent` or buffer, makes the call fail with `*he` `-1` and `Errno()`
   `ERANGE` or `EFAULT`. The library's own `h_errno` is left alone.
+- `getservent`, `getprotoent`, `setservent`, `setprotoent`, `endservent`
+  and `endprotoent` step through the host's `services` and `protocols`
+  files (`/etc` on Unix hosts), one entry a line as the files have them,
+  aliases included. `setservent`/`setprotoent` rewind; `endservent`/
+  `endprotoent` close the database, so that the next call reads the file
+  again. A line with no name or no `port/proto` is skipped, and a file that
+  can't be read is an empty database. `getnetent` returns `NULL`, as there
+  is no network database, and `setnetent`/`endnetent` do nothing.
 - `getnetbyname` and `getnetbyaddr` return `NULL`. `ObtainSocket`,
   `ReleaseSocket` and `ReleaseCopyOfSocket` fail with `EOPNOTSUPP`.
 
 Every other vector is an unknown call, as for any library. That includes
-the `get*ent` database iterators, the interface, route and Roadshow data
-calls, and the packet-level `bpf_*` and `mbuf_*` ones; [#604](https://github.com/sidick/volamos/issues/604)
+the interface, route and Roadshow data calls, and the packet-level `bpf_*`
+and `mbuf_*` ones; [#604](https://github.com/sidick/volamos/issues/604)
 lists what is missing.
 
 ## timer.device

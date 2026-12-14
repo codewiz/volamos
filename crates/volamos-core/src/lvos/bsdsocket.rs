@@ -476,6 +476,62 @@ pub static BSDSOCKET_LVOS: &[LvoEntry] = &[
         ],
         private: false,
     },
+    // The local database iterators, offsets and registers from the NDK's
+    // bsdsocket_lib.sfd.
+    LvoEntry {
+        name: "setnetent",
+        lvo: -540,
+        args: &[ArgReg::D(DataRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "endnetent",
+        lvo: -546,
+        args: &[],
+        private: false,
+    },
+    LvoEntry {
+        name: "getnetent",
+        lvo: -552,
+        args: &[],
+        private: false,
+    },
+    LvoEntry {
+        name: "setprotoent",
+        lvo: -558,
+        args: &[ArgReg::D(DataRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "endprotoent",
+        lvo: -564,
+        args: &[],
+        private: false,
+    },
+    LvoEntry {
+        name: "getprotoent",
+        lvo: -570,
+        args: &[],
+        private: false,
+    },
+    LvoEntry {
+        name: "setservent",
+        lvo: -576,
+        args: &[ArgReg::D(DataRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "endservent",
+        lvo: -582,
+        args: &[],
+        private: false,
+    },
+    LvoEntry {
+        name: "getservent",
+        lvo: -588,
+        args: &[],
+        private: false,
+    },
     // The reentrant lookups, offsets and registers from the NDK's
     // bsdsocket_lib.sfd.
     LvoEntry {

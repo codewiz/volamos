@@ -4117,6 +4117,13 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.dos.libs_dir_override = true;
     }
 
+    /// The `bsdsocket.library` state, for tests that set up what a call
+    /// reads or check what it left.
+    #[cfg(test)]
+    pub(crate) fn bsdsocket_state_mut(&mut self) -> &mut BsdSocketState {
+        &mut self.bsdsocket
+    }
+
     /// Registers `bsdsocket.library` as a real, `OpenLibrary`-able
     /// library on [`BSDSOCKET_LIBRARY_BASE`] -- see [`crate::bsdsocket`]'s
     /// module docs for why this isn't done unconditionally by

@@ -11,8 +11,10 @@
 //! `inet_ntop`, which also convert IPv6 addresses), and `getaddrinfo`,
 //! `freeaddrinfo`, `gai_strerror` and `getnameinfo`, which answer IPv4
 //! addresses only. `ObtainSocket` and its release variants return
-//! `EOPNOTSUPP`; network database lookups return `NULL`. Other
-//! unimplemented LVOs remain unknown calls.
+//! `EOPNOTSUPP`; network database lookups return `NULL`, and
+//! `getservent()` and `getprotoent()` step through the host's `services` and
+//! `protocols` files ([`crate::netdb`]). Other unimplemented LVOs remain
+//! unknown calls.
 //!
 //! The newer calls behave as AmiNetXDuo's `bsdsocket.library` does in a
 //! build without IPv6, down to its parsers, error codes and messages.
@@ -173,6 +175,35 @@ const SBTC_DTABLESIZE: u32 = 8;
 const SBTC_ERRNOLONGPTR: u32 = 24;
 const SBTC_HERRNOLONGPTR: u32 = 25;
 const SBTC_RELEASESTRPTR: u32 = 29;
+
+/// The `SBTC_HAVE_*` tags, which ask whether an API is there (the numbers are
+/// those of the Roadshow SDK's `netinclude/libraries/bsdsocket.h`, NDK 3.2,
+/// checked against it), and what this library answers: `true`
+/// only when every call the API covers is implemented, so that a program that
+/// probes first neither skips what is here nor calls what isn't. The
+/// calls are listed in the autodoc of each, under "NOTES".
+///
+/// - `SBTC_HAVE_LOCAL_DATABASE_API`: `getservent()`, `getprotoent()`,
+///   `getnetent()` and their `set` and `end` calls.
+/// - `SBTC_HAVE_GETHOSTADDR_R_API`: `gethostbyname_r()`, `gethostbyaddr_r()`.
+///
+/// Not yet: the address conversion API (`In_LocalAddr()` and
+/// `In_CanForward()` are not implemented, though `inet_aton()`, `inet_pton()`
+/// and `inet_ntop()`, which the autodoc puts under it, are), the interface and
+/// DNS APIs, and the rest, which this library does not have at all.
+const SBTC_HAVE_TAGS: [(u32, bool); 11] = [
+    (41, false), // SBTC_HAVE_ROUTING_API
+    (47, false), // SBTC_HAVE_INTERFACE_API
+    (50, false), // SBTC_HAVE_MONITORING_API
+    (53, false), // SBTC_HAVE_STATUS_API
+    (54, false), // SBTC_HAVE_DNS_API
+    (59, true),  // SBTC_HAVE_LOCAL_DATABASE_API
+    (60, false), // SBTC_HAVE_ADDRESS_CONVERSION_API
+    (61, false), // SBTC_HAVE_KERNEL_MEMORY_API
+    (63, false), // SBTC_HAVE_SERVER_API
+    (67, false), // SBTC_HAVE_ROADSHOWDATA_API
+    (69, true),  // SBTC_HAVE_GETHOSTADDR_R_API
+];
 
 // --- GetSocketEvents()/SO_EVENTMASK event bits -- a real
 // <libraries/bsdsocket.h> (Roadshow) value set, not invented. See
@@ -417,6 +448,15 @@ pub struct BsdSocketState {
     /// targets.
     #[cfg_attr(not(unix), allow(dead_code))]
     protoent_allocs: Vec<u32>,
+    /// The host's `services` database and the next entry `getservent()`
+    /// returns: read when the first is asked for, and dropped, with the
+    /// position, by `endservent()` (`setservent()` only rewinds). See
+    /// [`crate::netdb`].
+    services: Option<Vec<crate::netdb::ServiceEntry>>,
+    service_cursor: usize,
+    /// As [`Self::services`], for `getprotoent()`.
+    protocols: Option<Vec<crate::netdb::ProtocolEntry>>,
+    protocol_cursor: usize,
     /// Guest heap address of a small, lazily-allocated buffer holding
     /// this library's version/release identifier string, returned by
     /// `SocketBaseTagList`'s `SBTC_RELEASESTRPTR` query -- see
@@ -501,6 +541,10 @@ impl BsdSocketState {
             hostent_allocs: Vec::new(),
             servent_allocs: Vec::new(),
             protoent_allocs: Vec::new(),
+            services: None,
+            service_cursor: 0,
+            protocols: None,
+            protocol_cursor: 0,
             release_str_buf: None,
             last_herrno: 0,
             sigeventmask: 0,
@@ -3073,6 +3117,31 @@ fn getnetbyaddr_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     Ok(())
 }
 
+/// Builds the `NULL`-terminated `char *` array of `aliases` (each a guest
+/// string) with `alloc`, the allocator of [`build_servent`] and
+/// [`build_protoent`] that records the blocks to free at the next call, and
+/// returns its address. An empty list is a bare `NULL`: callers walk the
+/// aliases without checking for `NULL` first.
+fn build_alias_list<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    alloc: &mut impl FnMut(&mut HandlerContext<'_, C>, u32) -> Result<u32, DispatchError>,
+    aliases: &[&[u8]],
+) -> Result<u32, DispatchError> {
+    let mut strings = Vec::with_capacity(aliases.len());
+    for alias in aliases {
+        let at = alloc(ctx, alias.len() as u32 + 1)?;
+        crate::guestmem::write_c_string(ctx.mem, at, alias);
+        strings.push(at);
+    }
+    let list = alloc(ctx, (strings.len() as u32 + 1) * 4)?;
+    for (i, &at) in strings.iter().enumerate() {
+        ctx.mem.write_u32(list.wrapping_add(i as u32 * 4), at);
+    }
+    ctx.mem
+        .write_u32(list.wrapping_add(strings.len() as u32 * 4), 0);
+    Ok(list)
+}
+
 /// Shared `struct servent` builder for [`getservbyname_handler`]/
 /// [`getservbyport_handler`] -- same "free the previous call's blocks,
 /// build a fresh result" pattern as [`build_hostent`], separate result
@@ -3086,10 +3155,10 @@ fn getnetbyaddr_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
 /// [`getservbyname_handler`]'s doc for why callers must decode the raw
 /// host `libc::servent::s_port` value before passing it here, not pass
 /// it through untouched.
-#[cfg(unix)]
 fn build_servent<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     name_bytes: &[u8],
+    aliases: &[&[u8]],
     port: u16,
     proto_bytes: &[u8],
     lvo: i32,
@@ -3114,8 +3183,7 @@ fn build_servent<C: Cpu>(
 
     let name_buf = alloc(ctx, name_bytes.len() as u32 + 1)?;
     crate::guestmem::write_c_string(ctx.mem, name_buf, name_bytes);
-    let aliases_arr = alloc(ctx, 4)?;
-    ctx.mem.write_u32(aliases_arr, 0);
+    let aliases_arr = build_alias_list(ctx, &mut alloc, aliases)?;
     let proto_buf = alloc(ctx, proto_bytes.len() as u32 + 1)?;
     crate::guestmem::write_c_string(ctx.mem, proto_buf, proto_bytes);
 
@@ -3171,7 +3239,15 @@ fn getservbyname_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
         return Ok(());
     }
     let port = u16::from_be(unsafe { (*raw).s_port } as u16);
-    let servent = build_servent(ctx, &name_bytes, port, &proto_bytes, -234, "getservbyname")?;
+    let servent = build_servent(
+        ctx,
+        &name_bytes,
+        &[],
+        port,
+        &proto_bytes,
+        -234,
+        "getservbyname",
+    )?;
     ctx.cpu.set_data_register(DataRegister(0), servent);
     Ok(())
 }
@@ -3208,6 +3284,7 @@ fn getservbyport_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     let servent = build_servent(
         ctx,
         &name_bytes,
+        &[],
         real_port,
         &proto_bytes,
         -240,
@@ -3220,10 +3297,10 @@ fn getservbyport_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
 /// Shared `struct protoent` builder for [`getprotobyname_handler`]/
 /// [`getprotobynumber_handler`] -- same pattern as [`build_servent`],
 /// separate result buffer (see [`BsdSocketState::protoent_allocs`]).
-#[cfg(unix)]
 fn build_protoent<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     name_bytes: &[u8],
+    aliases: &[&[u8]],
     proto: i32,
     lvo: i32,
     handler_name: &str,
@@ -3247,8 +3324,7 @@ fn build_protoent<C: Cpu>(
 
     let name_buf = alloc(ctx, name_bytes.len() as u32 + 1)?;
     crate::guestmem::write_c_string(ctx.mem, name_buf, name_bytes);
-    let aliases_arr = alloc(ctx, 4)?;
-    ctx.mem.write_u32(aliases_arr, 0);
+    let aliases_arr = build_alias_list(ctx, &mut alloc, aliases)?;
 
     let protoent = alloc(ctx, 12)?;
     ctx.mem.write_u32(protoent, name_buf); // p_name
@@ -3274,7 +3350,7 @@ fn getprotobyname_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
         return Ok(());
     }
     let proto = unsafe { (*raw).p_proto };
-    let protoent = build_protoent(ctx, &name_bytes, proto, -246, "getprotobyname")?;
+    let protoent = build_protoent(ctx, &name_bytes, &[], proto, -246, "getprotobyname")?;
     ctx.cpu.set_data_register(DataRegister(0), protoent);
     Ok(())
 }
@@ -3291,8 +3367,115 @@ fn getprotobynumber_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(
         return Ok(());
     }
     let name_bytes = unsafe { std::ffi::CStr::from_ptr((*raw).p_name).to_bytes().to_vec() };
-    let protoent = build_protoent(ctx, &name_bytes, proto, -252, "getprotobynumber")?;
+    let protoent = build_protoent(ctx, &name_bytes, &[], proto, -252, "getprotobynumber")?;
     ctx.cpu.set_data_register(DataRegister(0), protoent);
+    Ok(())
+}
+
+/// `getservent()`. `D0` = the next entry of the host's `services` database
+/// as a `struct servent*` (the shared result of [`build_servent`], with its
+/// aliases), or `NULL` at the end. The database is read when the first entry
+/// is asked for ([`crate::netdb`]); `setservent()` rewinds it, `endservent()`
+/// closes it.
+fn getservent_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if ctx.bsdsocket.services.is_none() {
+        ctx.bsdsocket.services = Some(crate::netdb::read_services());
+    }
+    let entry = ctx
+        .bsdsocket
+        .services
+        .as_ref()
+        .and_then(|db| db.get(ctx.bsdsocket.service_cursor))
+        .cloned();
+    let Some(entry) = entry else {
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    };
+    ctx.bsdsocket.service_cursor += 1;
+    let aliases: Vec<&[u8]> = entry.aliases.iter().map(|a| a.as_bytes()).collect();
+    let servent = build_servent(
+        ctx,
+        entry.name.as_bytes(),
+        &aliases,
+        entry.port,
+        entry.proto.as_bytes(),
+        -588,
+        "getservent",
+    )?;
+    ctx.cpu.set_data_register(DataRegister(0), servent);
+    Ok(())
+}
+
+/// `setservent(stay_open)`: rewinds the `services` database. `stay_open`
+/// (`D0`) is for a database file kept open between lookups; this one is read
+/// whole, so it makes no difference.
+fn setservent_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    ctx.bsdsocket.service_cursor = 0;
+    Ok(())
+}
+
+/// `endservent()`: closes the `services` database, so that the next
+/// `getservent()` reads it again from the first entry.
+fn endservent_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    ctx.bsdsocket.service_cursor = 0;
+    ctx.bsdsocket.services = None;
+    Ok(())
+}
+
+/// `getprotoent()`: [`getservent_handler`] for the `protocols` database,
+/// answering a `struct protoent*`.
+fn getprotoent_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if ctx.bsdsocket.protocols.is_none() {
+        ctx.bsdsocket.protocols = Some(crate::netdb::read_protocols());
+    }
+    let entry = ctx
+        .bsdsocket
+        .protocols
+        .as_ref()
+        .and_then(|db| db.get(ctx.bsdsocket.protocol_cursor))
+        .cloned();
+    let Some(entry) = entry else {
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    };
+    ctx.bsdsocket.protocol_cursor += 1;
+    let aliases: Vec<&[u8]> = entry.aliases.iter().map(|a| a.as_bytes()).collect();
+    let protoent = build_protoent(
+        ctx,
+        entry.name.as_bytes(),
+        &aliases,
+        entry.number,
+        -570,
+        "getprotoent",
+    )?;
+    ctx.cpu.set_data_register(DataRegister(0), protoent);
+    Ok(())
+}
+
+/// `setprotoent(stay_open)`: see [`setservent_handler`].
+fn setprotoent_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    ctx.bsdsocket.protocol_cursor = 0;
+    Ok(())
+}
+
+/// `endprotoent()`: see [`endservent_handler`].
+fn endprotoent_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    ctx.bsdsocket.protocol_cursor = 0;
+    ctx.bsdsocket.protocols = None;
+    Ok(())
+}
+
+/// `getnetent()`. `D0` = `NULL`: the network database is empty, as
+/// [`getnetbyname_handler`] and [`getnetbyaddr_handler`] already treat it
+/// (`/etc/networks` is rarely populated on a modern host, and isn't read).
+fn getnetent_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    ctx.cpu.set_data_register(DataRegister(0), 0);
+    Ok(())
+}
+
+/// `setnetent(stay_open)` and `endnetent()`: there is no position to move in
+/// an empty database.
+fn setnetent_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     Ok(())
 }
 
@@ -4069,6 +4252,32 @@ fn getnameinfo_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     Ok(())
 }
 
+/// What [`SBTC_HAVE_TAGS`] says of the `SBTC_HAVE_*` tag `code`, `None` if it
+/// is not one of them.
+fn have_tag(code: u32) -> Option<bool> {
+    SBTC_HAVE_TAGS
+        .iter()
+        .find(|&&(tag, _)| tag == code)
+        .map(|&(_, have)| have)
+}
+
+/// Stores the answer to a `SocketBaseTagList()` `GET` tag: through the
+/// pointer in `ti_Data` if the tag is `by_ref` (`SBTM_GETREF()`), and, as
+/// the autodoc's "by value" has it (`SBTM_GETVAL()`), into the tag item's own
+/// `ti_Data` otherwise. `item` is the address of the tag item. A `NULL`
+/// reference is nowhere to store, and ignored.
+fn store_tag_value(mem: &mut dyn AddressSpace, item: u32, by_ref: bool, value: u32) {
+    let data = item.wrapping_add(4);
+    if by_ref {
+        let target = mem.read_u32(data);
+        if target != 0 {
+            mem.write_u32(target, value);
+        }
+    } else {
+        mem.write_u32(data, value);
+    }
+}
+
 /// `SocketBaseTagList(tags)`. `D0` = `0` on success, or (real
 /// `SocketBaseTagList`'s own documented `RESULT` contract, a real
 /// Roadshow Autodoc, not invented) the positive 1-based index of the
@@ -4099,8 +4308,15 @@ fn getnameinfo_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 ///   round-trip storage, shared with [`set_socket_signals_handler`]'s
 ///   older `int_mask`/`io_mask` parameters.
 /// - `SBTC_DTABLESIZE` (`SET`/`GET`): see [`BsdSocketState::dtablesize`].
-/// - `SBTC_RELEASESTRPTR` (`GET` by reference only): writes the address
-///   of this library's own version-identifier string into `*ti_Data`.
+/// - `SBTC_RELEASESTRPTR` (`GET`): the address of this library's own
+///   version-identifier string.
+/// - The `SBTC_HAVE_*` tags (`GET`): whether an API is there, `1` or `0`
+///   ([`SBTC_HAVE_TAGS`] says which are).
+///
+/// A `GET` is by reference (`SBTM_GETREF()`: `ti_Data` points at the place
+/// to store the answer) or by value (`SBTM_GETVAL()`: the answer replaces
+/// `ti_Data`, in the caller's tag list), as the autodoc has it
+/// ([`store_tag_value`]).
 ///
 /// Every other tag code is silently accepted as a no-op (not a failure)
 /// -- the whole point of AmigaOS tag lists is forward/backward
@@ -4138,6 +4354,7 @@ fn socket_base_tag_list_handler<C: Cpu>(
 
         if ti_tag & TAG_USER != 0 {
             let code = (ti_tag >> 1) & 0x3FFF;
+            let have = have_tag(code);
             let by_ref = ti_tag & SBTF_REF != 0;
             let is_set = ti_tag & SBTF_SET != 0;
 
@@ -4151,7 +4368,7 @@ fn socket_base_tag_list_handler<C: Cpu>(
                     ctx.bsdsocket.errno_ptr = if ptr == 0 { None } else { Some(ptr) };
                     ctx.bsdsocket.errno_ptr_size = 4; // the "LONG" in ERRNOLONGPTR
                 }
-                (SBTC_ERRNOLONGPTR, false) if by_ref => {
+                (SBTC_ERRNOLONGPTR, false) => {
                     // Real bsdsocket.library always has a valid internal
                     // errno storage location, even before a caller ever
                     // calls SetErrnoPtr/sets this tag explicitly -- a
@@ -4178,7 +4395,7 @@ fn socket_base_tag_list_handler<C: Cpu>(
                             addr
                         }
                     };
-                    ctx.mem.write_u32(ti_data, ptr);
+                    store_tag_value(ctx.mem, tags_ptr, by_ref, ptr);
                 }
                 (SBTC_HERRNOLONGPTR, true) => {
                     let ptr = if by_ref {
@@ -4188,7 +4405,7 @@ fn socket_base_tag_list_handler<C: Cpu>(
                     };
                     ctx.bsdsocket.herrno_ptr = if ptr == 0 { None } else { Some(ptr) };
                 }
-                (SBTC_HERRNOLONGPTR, false) if by_ref => {
+                (SBTC_HERRNOLONGPTR, false) => {
                     // Same lazy-adoption pattern as SBTC_ERRNOLONGPTR's
                     // GET above, for the separate h_errno channel.
                     let ptr = match ctx.bsdsocket.herrno_ptr {
@@ -4209,7 +4426,7 @@ fn socket_base_tag_list_handler<C: Cpu>(
                             addr
                         }
                     };
-                    ctx.mem.write_u32(ti_data, ptr);
+                    store_tag_value(ctx.mem, tags_ptr, by_ref, ptr);
                 }
                 (SBTC_BREAKMASK, true) => {
                     ctx.bsdsocket.breakmask = if by_ref {
@@ -4218,8 +4435,8 @@ fn socket_base_tag_list_handler<C: Cpu>(
                         ti_data
                     };
                 }
-                (SBTC_BREAKMASK, false) if by_ref => {
-                    ctx.mem.write_u32(ti_data, ctx.bsdsocket.breakmask);
+                (SBTC_BREAKMASK, false) => {
+                    store_tag_value(ctx.mem, tags_ptr, by_ref, ctx.bsdsocket.breakmask);
                 }
                 (SBTC_SIGEVENTMASK, true) => {
                     ctx.bsdsocket.sigeventmask = if by_ref {
@@ -4228,8 +4445,8 @@ fn socket_base_tag_list_handler<C: Cpu>(
                         ti_data
                     };
                 }
-                (SBTC_SIGEVENTMASK, false) if by_ref => {
-                    ctx.mem.write_u32(ti_data, ctx.bsdsocket.sigeventmask);
+                (SBTC_SIGEVENTMASK, false) => {
+                    store_tag_value(ctx.mem, tags_ptr, by_ref, ctx.bsdsocket.sigeventmask);
                 }
                 (SBTC_DTABLESIZE, true) => {
                     let requested = if by_ref {
@@ -4248,10 +4465,10 @@ fn socket_base_tag_list_handler<C: Cpu>(
                         .min(4096)
                         .max(ctx.bsdsocket.dtablesize);
                 }
-                (SBTC_DTABLESIZE, false) if by_ref => {
-                    ctx.mem.write_u32(ti_data, ctx.bsdsocket.dtablesize);
+                (SBTC_DTABLESIZE, false) => {
+                    store_tag_value(ctx.mem, tags_ptr, by_ref, ctx.bsdsocket.dtablesize);
                 }
-                (SBTC_RELEASESTRPTR, false) if by_ref => {
+                (SBTC_RELEASESTRPTR, false) => {
                     let buf = match ctx.bsdsocket.release_str_buf {
                         Some(addr) => addr,
                         None => {
@@ -4274,7 +4491,10 @@ fn socket_base_tag_list_handler<C: Cpu>(
                             addr
                         }
                     };
-                    ctx.mem.write_u32(ti_data, buf);
+                    store_tag_value(ctx.mem, tags_ptr, by_ref, buf);
+                }
+                (_, false) if have.is_some() => {
+                    store_tag_value(ctx.mem, tags_ptr, by_ref, u32::from(have == Some(true)));
                 }
                 // Every other recognized-vs-unrecognized combination
                 // (a GET on a SET-only tag, or a tag code this backend
@@ -4564,6 +4784,15 @@ pub fn register_bsdsocket_handlers<C: Cpu + 'static>(
     reg!("getaddrinfo", getaddrinfo_handler::<C>);
     reg!("gai_strerror", gai_strerror_handler::<C>);
     reg!("getnameinfo", getnameinfo_handler::<C>);
+    reg!("getservent", getservent_handler::<C>);
+    reg!("setservent", setservent_handler::<C>);
+    reg!("endservent", endservent_handler::<C>);
+    reg!("getprotoent", getprotoent_handler::<C>);
+    reg!("setprotoent", setprotoent_handler::<C>);
+    reg!("endprotoent", endprotoent_handler::<C>);
+    reg!("getnetent", getnetent_handler::<C>);
+    reg!("setnetent", setnetent_handler::<C>);
+    reg!("endnetent", setnetent_handler::<C>);
     reg!("gethostbyname_r", gethostbyname_r_handler::<C>);
     reg!("gethostbyaddr_r", gethostbyaddr_r_handler::<C>);
 }
@@ -8479,5 +8708,295 @@ mod tests {
         assert_eq!(loopback(Ipv4Addr::LOCALHOST).unwrap(), b"localhost");
         assert_eq!(loopback(Ipv4Addr::new(127, 0, 0, 2)), Err(TRY_AGAIN));
         assert_eq!(loopback(Ipv4Addr::new(8, 8, 8, 8)), Err(TRY_AGAIN));
+    }
+
+    // --- the local database iterators and the SBTC_HAVE_* tags ---
+
+    /// A loopback program whose runtime has `setup` applied to its
+    /// bsdsocket state first; the guest's `D0` at its end, and the runtime.
+    fn run_with_state(
+        words: &[u16],
+        setup_state: impl FnOnce(&mut BsdSocketState),
+        setup_mem: impl FnOnce(&mut FlatMemory),
+    ) -> (i32, Runtime<M68kCpu>) {
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load_words(&mut mem, entry, words);
+        setup_mem(&mut mem);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x400,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.enable_bsdsocket(NetAccess::Loopback);
+        setup_state(rt.bsdsocket_state_mut());
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        (code, rt)
+    }
+
+    fn service(name: &str, aliases: &[&str], port: u16, proto: &str) -> crate::netdb::ServiceEntry {
+        crate::netdb::ServiceEntry {
+            name: name.into(),
+            aliases: aliases.iter().map(|a| (*a).into()).collect(),
+            port,
+            proto: proto.into(),
+        }
+    }
+
+    /// The `struct servent` at `at`: name, aliases, port, protocol.
+    fn read_servent(mem: &dyn AddressSpace, at: u32) -> (String, Vec<String>, u32, String) {
+        let string = |p: u32| String::from_utf8(crate::guestmem::read_c_string(mem, p)).unwrap();
+        let mut aliases = Vec::new();
+        let mut list = mem.read_u32(at + 4);
+        while mem.read_u32(list) != 0 {
+            aliases.push(string(mem.read_u32(list)));
+            list += 4;
+        }
+        (
+            string(mem.read_u32(at)),
+            aliases,
+            mem.read_u32(at + 8),
+            string(mem.read_u32(at + 12)),
+        )
+    }
+
+    /// Calls the vectors in `lvos` in order (each with `D0` = 1, `setXent`'s
+    /// argument), leaving the last's `D0` as the program's result.
+    fn call_vectors(lvos: &[i32]) -> Vec<u16> {
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        for &lvo in lvos {
+            push_move_imm_d(&mut words, 0, 1);
+            words.extend_from_slice(&jsr_disp16_a6(lvo));
+        }
+        words.push(RTS);
+        words
+    }
+
+    fn sample_services() -> Vec<crate::netdb::ServiceEntry> {
+        vec![
+            service("echo", &[], 7, "tcp"),
+            service("http", &["www", "www-http"], 80, "tcp"),
+            service("domain", &[], 53, "udp"),
+        ]
+    }
+
+    #[test]
+    fn end_to_end_getservent_steps_through_the_database_and_ends_with_null() {
+        // getservent x3 then x1 more: the fourth is past the end.
+        for (calls, expected) in [
+            (1, Some(("echo", vec![], 7, "tcp"))),
+            (2, Some(("http", vec!["www", "www-http"], 80, "tcp"))),
+            (3, Some(("domain", vec![], 53, "udp"))),
+            (4, None),
+        ] {
+            let (ptr, rt) = run_with_state(
+                &call_vectors(&vec![-588; calls]),
+                |state| state.services = Some(sample_services()),
+                |_| {},
+            );
+            match expected {
+                Some((name, aliases, port, proto)) => {
+                    let got = read_servent(rt.memory(), ptr as u32);
+                    let aliases: Vec<String> = aliases.into_iter().map(String::from).collect();
+                    assert_eq!(
+                        got,
+                        (name.into(), aliases, port, proto.into()),
+                        "call {calls}"
+                    );
+                }
+                None => assert_eq!(ptr, 0, "the end of the database is NULL"),
+            }
+        }
+    }
+
+    #[test]
+    fn end_to_end_setservent_rewinds_and_endservent_closes_the_database() {
+        // get, get, setservent: the next is the first again.
+        let mut words = call_vectors(&[-588, -588, -576, -588]);
+        let (ptr, mut rt) = run_with_state(
+            &words,
+            |state| state.services = Some(sample_services()),
+            |_| {},
+        );
+        assert_eq!(read_servent(rt.memory(), ptr as u32).0, "echo");
+        assert_eq!(rt.bsdsocket_state_mut().service_cursor, 1);
+
+        // endservent drops the database (it is read again on the next call)
+        // and the position with it.
+        words = call_vectors(&[-588, -582]);
+        let (_, mut rt) = run_with_state(
+            &words,
+            |state| state.services = Some(sample_services()),
+            |_| {},
+        );
+        let state = rt.bsdsocket_state_mut();
+        assert_eq!(state.service_cursor, 0);
+        assert!(state.services.is_none());
+    }
+
+    #[test]
+    fn end_to_end_getprotoent_steps_through_the_protocols() {
+        let protocols = || {
+            vec![
+                crate::netdb::ProtocolEntry {
+                    name: "ip".into(),
+                    aliases: vec!["IP".into()],
+                    number: 0,
+                },
+                crate::netdb::ProtocolEntry {
+                    name: "tcp".into(),
+                    aliases: vec![],
+                    number: 6,
+                },
+            ]
+        };
+        for (calls, name, aliases, number) in [(1, "ip", vec!["IP"], 0), (2, "tcp", vec![], 6)] {
+            let (ptr, rt) = run_with_state(
+                &call_vectors(&vec![-570; calls]),
+                |state| state.protocols = Some(protocols()),
+                |_| {},
+            );
+            let mem = rt.memory();
+            let at = ptr as u32;
+            let got_name =
+                String::from_utf8(crate::guestmem::read_c_string(mem, mem.read_u32(at))).unwrap();
+            let mut got_aliases = Vec::new();
+            let mut list = mem.read_u32(at + 4);
+            while mem.read_u32(list) != 0 {
+                got_aliases.push(
+                    String::from_utf8(crate::guestmem::read_c_string(mem, mem.read_u32(list)))
+                        .unwrap(),
+                );
+                list += 4;
+            }
+            assert_eq!(
+                (got_name.as_str(), got_aliases, mem.read_u32(at + 8)),
+                (
+                    name,
+                    aliases.iter().map(|a| a.to_string()).collect(),
+                    number
+                ),
+                "call {calls}"
+            );
+        }
+        let (ptr, _) = run_with_state(
+            &call_vectors(&[-570, -570, -570]),
+            |state| state.protocols = Some(protocols()),
+            |_| {},
+        );
+        assert_eq!(ptr, 0, "past the end");
+        // setprotoent rewinds.
+        let (ptr, rt) = run_with_state(
+            &call_vectors(&[-570, -570, -558, -570]),
+            |state| state.protocols = Some(protocols()),
+            |_| {},
+        );
+        assert_eq!(
+            rt.memory().read_u32(rt.memory().read_u32(ptr as u32)),
+            u32::from_be_bytes(*b"ip\0\0")
+        );
+    }
+
+    #[test]
+    fn end_to_end_the_network_database_is_empty() {
+        let (ptr, _) = run_with_state(&call_vectors(&[-540, -552, -546, -552]), |_| {}, |_| {});
+        assert_eq!(ptr, 0);
+    }
+
+    const TAG_GETVAL: fn(u32) -> u32 = |code| TAG_USER | (code << 1);
+
+    /// `SocketBaseTagList(tags)` over `(tag, ti_Data)` pairs written at
+    /// `0x1_8000`; returns the runtime to read the pairs back.
+    fn socket_base_tags(pairs: &[(u32, u32)]) -> Runtime<M68kCpu> {
+        let tags: u32 = 0x1_8000;
+        let mut words = movea_bsdsocket_base_to_a6().to_vec();
+        push_move_imm_a(&mut words, 0, tags);
+        words.extend_from_slice(&jsr_disp16_a6(-294));
+        words.push(RTS);
+        let (_, rt) = run_with_state(
+            &words,
+            |_| {},
+            |mem| {
+                for (i, &(tag, data)) in pairs.iter().enumerate() {
+                    mem.write_u32(tags + i as u32 * 8, tag);
+                    mem.write_u32(tags + i as u32 * 8 + 4, data);
+                }
+                mem.write_u32(tags + pairs.len() as u32 * 8, TAG_DONE);
+            },
+        );
+        rt
+    }
+
+    #[test]
+    fn end_to_end_the_have_tags_say_which_apis_are_there() {
+        // By value, the answer replaces ti_Data. Local database and
+        // gethostbyname_r are there; the interface and DNS APIs are not.
+        let by_value = [
+            (59, 1),
+            (69, 1),
+            (47, 0),
+            (54, 0),
+            (60, 0),
+            (67, 0),
+            (41, 0),
+        ];
+        let pairs: Vec<(u32, u32)> = by_value
+            .iter()
+            .map(|&(code, _)| (TAG_GETVAL(code), 0xDEAD))
+            .collect();
+        let rt = socket_base_tags(&pairs);
+        for (i, &(code, expected)) in by_value.iter().enumerate() {
+            assert_eq!(
+                rt.memory().read_u32(0x1_8004 + i as u32 * 8),
+                expected,
+                "SBTC code {code}"
+            );
+        }
+        // By reference, through the pointer in ti_Data; a NULL one is ignored.
+        let slot: u32 = 0x1_9000;
+        let rt = socket_base_tags(&[
+            (TAG_GETVAL(69) | SBTF_REF, slot),
+            (TAG_GETVAL(59) | SBTF_REF, 0),
+        ]);
+        assert_eq!(rt.memory().read_u32(slot), 1);
+    }
+
+    #[test]
+    fn end_to_end_the_errno_tags_can_be_read_by_value() {
+        // SBTM_GETVAL of the errno and h_errno pointers: the address of the
+        // library's own storage, which then follows the library's errno.
+        let rt = socket_base_tags(&[
+            (TAG_GETVAL(SBTC_ERRNOLONGPTR), 0xDEAD),
+            (TAG_GETVAL(SBTC_HERRNOLONGPTR), 0xDEAD),
+        ]);
+        for i in 0..2 {
+            let ptr = rt.memory().read_u32(0x1_8004 + i * 8);
+            assert_ne!(ptr, 0xDEAD, "tag {i} was answered");
+            assert_ne!(ptr, 0, "tag {i} is the address of storage");
+        }
+    }
+
+    #[test]
+    fn end_to_end_socket_base_tags_can_be_read_by_value_as_well_as_by_reference() {
+        // SBTM_SETVAL(SBTC_BREAKMASK) then SBTM_GETVAL / GETREF of it.
+        let slot: u32 = 0x1_9000;
+        let rt = socket_base_tags(&[
+            (TAG_GETVAL(SBTC_BREAKMASK) | SBTF_SET, 0x1234),
+            (TAG_GETVAL(SBTC_BREAKMASK), 0xDEAD),
+            (TAG_GETVAL(SBTC_BREAKMASK) | SBTF_REF, slot),
+            (TAG_GETVAL(SBTC_DTABLESIZE), 0xDEAD),
+        ]);
+        assert_eq!(rt.memory().read_u32(0x1_8000 + 8 + 4), 0x1234, "by value");
+        assert_eq!(rt.memory().read_u32(slot), 0x1234, "by reference");
+        assert_eq!(
+            rt.memory().read_u32(0x1_8000 + 24 + 4),
+            MAX_OPEN_SOCKETS as u32
+        );
     }
 }
