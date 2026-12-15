@@ -533,9 +533,10 @@ pub struct RegisterSnapshot {
     /// D0-D7.
     pub d: [u32; NUM_DATA_REGISTERS],
     /// A0-A7 (A7 is whichever stack -- user or supervisor -- was active
-    /// when captured; this runtime never models supervisor/user stack
-    /// separation, so there is only ever the one `A7` [`Cpu::
-    /// address_register`] already reports).
+    /// when captured, the one [`Cpu::address_register`] reports; a task is
+    /// only ever switched out in user mode, so it is the user stack, and
+    /// [`restore`] puts the status register back first so the stack pointer
+    /// lands in the right bank).
     pub a: [u32; NUM_ADDRESS_REGISTERS],
     /// The program counter.
     pub pc: u32,

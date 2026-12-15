@@ -4366,11 +4366,9 @@ mod loaded_library_e2e {
         let (fast, chip) = (&headers[0], &headers[1]);
         assert_eq!((fast.lower, fast.upper), (0x20_0040, 0x30_0000));
         assert_eq!(chip.upper, 0x20_0000);
-        assert!(
-            chip.lower >= 0x3204,
-            "chip RAM managed from past the program: {:#x}",
-            chip.lower
-        );
+        // As on a real Kickstart 3.1: the chip header starts at $420, the
+        // program image and volamos's own low memory inside it as allocated.
+        assert_eq!(chip.lower, 0x420);
         for h in &headers {
             assert!(!h.chunks.is_empty(), "{h:?}");
             let sum: u32 = h.chunks.iter().map(|&(_, n)| n).sum();

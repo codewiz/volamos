@@ -47,8 +47,9 @@
 //!     UBYTE  tc_Flags;            +14  (never written; stays 0)
 //!     UBYTE  tc_State;            +15  TS_READY written by AddTask;
 //!                                       otherwise never written
-//!     BYTE   tc_IDNestCnt;        +16  (never written; stays 0)
-//!     BYTE   tc_TDNestCnt;        +17  (never written; stays 0)
+//!     BYTE   tc_IDNestCnt;        +16  written only for a tc_Launch hook
+//!                                       (crate::execlaunch); else 0
+//!     BYTE   tc_TDNestCnt;        +17  as tc_IDNestCnt
 //!     ULONG  tc_SigAlloc;         +18  MAINTAINED (AllocSignal/FreeSignal)
 //!     ULONG  tc_SigWait;          +22  MAINTAINED (Wait, best-effort)
 //!     ULONG  tc_SigRecvd;         +26  MAINTAINED (SetSignal/Wait/Signal/
@@ -287,6 +288,10 @@ use crate::taskswitch::TaskScheduler;
 // --- struct Task field offsets (bytes from the task's own address) ---
 // tc_Node (struct Node, offset 0..14) reuses execlist.rs's LN_* offsets
 // -- struct Task literally embeds struct Node as its first member.
+
+/// The status register a new task starts with: user mode, no condition codes,
+/// all interrupts enabled (issue #422).
+pub(crate) const USER_SR: u16 = 0x0000;
 
 /// `tc_Flags`: `UBYTE`, offset 14. Never written by this module.
 pub const TC_FLAGS: u32 = 14;
@@ -1660,15 +1665,10 @@ pub(crate) fn spawn_process<C: Cpu>(
         d,
         a,
         pc: spec.entry,
-        // The parent's own current SR, not a hardcoded value: this
-        // runtime never models the user/supervisor distinction
-        // itself (every task just inherits whatever `CpuCore`'s own
-        // reset default is), and the `m68k` crate's `set_sr` banks
-        // the stack pointer on an S-bit change (see
-        // `crate::cpu::restore`'s doc) -- a child whose SR differs
-        // from everything else this runtime assumes would be a
-        // needless, confusing special case for no benefit.
-        sr: ctx.cpu.sr(),
+        // A new task starts in user mode with a clear status register, as
+        // exec's `AddTask` and DOS's `CreateNewProc` make it (issue #422),
+        // not with whatever status the spawning task is calling from.
+        sr: USER_SR,
         // A reset FPU (FPCR 0: round to nearest, no exceptions enabled),
         // not whatever the spawning task left in the registers: `None`
         // would make the child's first restore skip the FPU and inherit
@@ -2510,7 +2510,7 @@ fn add_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         d: [0; 8],
         a,
         pc: initial_pc,
-        sr: ctx.cpu.sr(),
+        sr: USER_SR,
         fpu: Some(crate::cpu::FpuState::default()),
     };
     ctx.tasks.spawn_ready(task, snapshot, sp_lower, sp_upper);
@@ -2853,11 +2853,12 @@ const SFB_SAR: u16 = 1 << 15;
 /// yield and a deferred preemption wait for the outermost `Permit` the
 /// way real exec's do.
 ///
-/// The count is deliberately *not* mirrored into the guest-visible
-/// `ExecBase.TDNestCnt`/`Task.tc_TDNestCnt` bytes (nor is `Disable`'s
-/// `IDNestCnt`, see [`disable_handler`]): a guest that reads those
-/// directly rather than calling `Forbid`/`Permit` is relying on more
-/// than this API-level runtime promises.
+/// The count is mirrored into the guest-visible `ExecBase.TDNestCnt` (and
+/// `Disable`'s into `IDNestCnt`, see [`disable_handler`]) after every call
+/// ([`crate::dispatch::sync_nest_counts`], issue #615): `ixemul`'s `setrun()`
+/// reads them to decide whether it may force a task switch. A task's own
+/// `tc_TDNestCnt`/`tc_IDNestCnt` are written only for a `tc_Launch` hook
+/// ([`crate::execlaunch`]).
 fn forbid_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     ctx.tasks.enter_forbid();
     // The idiom for walking `ExecBase.MemList` is Forbid()..Permit():
@@ -6421,6 +6422,108 @@ mod tests {
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0x1234, "the child's Input() should be NP_Input");
+    }
+
+    #[test]
+    fn create_new_proc_child_starts_in_user_mode() {
+        // A new process starts in user mode with a clear status register, as
+        // exec's `AddTask` and DOS's `CreateNewProc` make it (issue #422), not
+        // in the supervisor state of its parent's (here, every volamos task
+        // used to be): the child stores the S bit of its SR (`MOVE from SR` is
+        // allowed in user mode on the 68000 this runs on), and the parent
+        // exits with it.
+        let _guard = lock_host_break();
+        let mut words = Vec::new();
+
+        // --- parent: CreateNewProc(tags); Wait(SIGNAL); read marker ---
+        words.push(move_imm_to_a(6)); // A6 = DOS_LIBRARY_BASE
+        words.push((DOS_LIBRARY_BASE >> 16) as u16);
+        words.push(DOS_LIBRARY_BASE as u16);
+        let tags_imm_idx = words.len();
+        words.push(move_imm_to_d(1)); // D1 = tags (patched below)
+        words.push(0);
+        words.push(0);
+        words.extend_from_slice(&jsr_disp16_a6(-498)); // CreateNewProc
+        words.push(move_imm_to_a(6)); // A6 = EXEC_LIBRARY_BASE
+        words.push((EXEC_LIBRARY_BASE >> 16) as u16);
+        words.push(EXEC_LIBRARY_BASE as u16);
+        words.push(move_imm_to_d(0)); // D0 = 0x00010000 (the join signal)
+        words.push(0x0001);
+        words.push(0x0000);
+        words.extend_from_slice(&jsr_disp16_a6(-318)); // Wait
+        let marker_imm_idx_parent = words.len();
+        words.push(move_imm_to_a(0)); // A0 = marker_addr (patched below)
+        words.push(0);
+        words.push(0);
+        words.push(move_a_indirect_to_d0(0)); // D0 = *marker_addr
+        words.push(RTS);
+
+        // --- child: *marker = Input(); Signal(parent, join signal) ---
+        let child_entry = TRAP_TABLE_END + (words.len() as u32) * 2;
+        words.push(move_imm_to_a(6)); // A6 = DOS_LIBRARY_BASE
+        words.push((DOS_LIBRARY_BASE >> 16) as u16);
+        words.push(DOS_LIBRARY_BASE as u16);
+        words.push(0x40C0); // move.w sr,d0
+        words.extend_from_slice(&[0x0280, 0x0000, 0x2000]); // andi.l #$2000,d0
+        let marker_imm_idx_child = words.len();
+        words.push(move_imm_to_a(0)); // A0 = marker_addr (patched below)
+        words.push(0);
+        words.push(0);
+        words.push(move_d0_to_a_indirect(0)); // *marker_addr = D0
+        words.push(move_imm_to_a(6)); // A6 = EXEC_LIBRARY_BASE
+        words.push((EXEC_LIBRARY_BASE >> 16) as u16);
+        words.push(EXEC_LIBRARY_BASE as u16);
+        let parent_task_imm_idx = words.len();
+        words.push(move_imm_to_a(1)); // A1 = parent task (patched below)
+        words.push(0);
+        words.push(0);
+        words.push(move_imm_to_d(0)); // D0 = 0x00010000
+        words.push(0x0001);
+        words.push(0x0000);
+        words.extend_from_slice(&jsr_disp16_a6(-324)); // Signal
+        words.push(RTS); // -> TASK_EXIT_STUB_ADDR
+
+        let entry = TRAP_TABLE_END;
+        let code_end = entry + (words.len() as u32) * 2;
+        let marker_addr = code_end + 16;
+        let tags_addr = marker_addr + 16;
+        let load_end = tags_addr + 32;
+
+        words[tags_imm_idx + 1] = (tags_addr >> 16) as u16;
+        words[tags_imm_idx + 2] = tags_addr as u16;
+        words[marker_imm_idx_parent + 1] = (marker_addr >> 16) as u16;
+        words[marker_imm_idx_parent + 2] = marker_addr as u16;
+        words[marker_imm_idx_child + 1] = (marker_addr >> 16) as u16;
+        words[marker_imm_idx_child + 2] = marker_addr as u16;
+
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, entry, &words);
+        mem.write_u32(marker_addr, 0);
+        mem.write_u32(marker_addr, 0xFFFF);
+        // tags: [NP_ENTRY, child_entry], [TAG_DONE, 0]
+        mem.write_u32(tags_addr, NP_ENTRY);
+        mem.write_u32(tags_addr + 4, child_entry);
+        mem.write_u32(tags_addr + 8, 0);
+        mem.write_u32(tags_addr + 12, 0);
+
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        let parent_task = rt.current_task();
+        let parent_task_patch_addr = entry + (parent_task_imm_idx as u32) * 2 + 2;
+        rt.memory_mut()
+            .write_u32(parent_task_patch_addr, parent_task);
+
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, 0, "the child ran in user mode");
     }
 
     #[test]

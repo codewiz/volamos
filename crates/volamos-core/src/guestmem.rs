@@ -376,6 +376,10 @@ struct MemHeaderSlot {
     region: usize,
 }
 
+/// `mh_Lower` of the chip RAM `MemHeader` on a real Kickstart 3.1 (measured):
+/// just past the exception vectors and exec's own bookkeeping.
+const CHIP_HEADER_LOWER: u32 = 0x420;
+
 /// `sizeof(struct MemHeader)` (`<exec/memory.h>`): a 14-byte `Node`,
 /// `mh_Attributes` (`UWORD`), `mh_First`, `mh_Lower`, `mh_Upper` and
 /// `mh_Free` (4 bytes each). Confirmed `32` on Kickstart 3.1.
@@ -517,10 +521,17 @@ impl GuestHeap {
             mem.write_u8(addr + crate::execlist::LN_PRI, r.kind.priority() as u8);
             mem.write_u32(addr + crate::execlist::LN_NAME, name_addr);
             mem.write_u16(addr + MH_ATTRIBUTES, r.attributes() as u16);
-            // The lowest address the header manages: past the loaded
-            // program for chip, past the prologue for the others.
+            // The lowest address the header manages: the start of the RAM it
+            // describes, allocated or not, as on a real machine, where the
+            // chip header's `mh_Lower` is `$420` whatever has been allocated
+            // since (measured on Kickstart 3.1 with `tools/memprobe`); past
+            // the prologue for the others. The program image and volamos's
+            // own low memory are inside it, as allocated memory:
+            // `mmu.library` builds its page tables from these bounds, and
+            // with tasks in user mode (issue #422) a page outside every
+            // header is one the program cannot fetch from.
             let lower = if r.kind == crate::memmap::RegionKind::Chip {
-                self.heap_start.max(r.base)
+                r.base.max(CHIP_HEADER_LOWER)
             } else {
                 r.base + MEMHEADER_PROLOGUE
             };

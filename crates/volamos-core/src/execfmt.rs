@@ -451,27 +451,27 @@ fn supervisor_handler<C: Cpu + 'static>(
     let sp = ctx.cpu.address_register(AddressRegister(7));
     let return_pc = ctx.mem.read_u32(sp);
     let caller_sp = sp.wrapping_add(4);
+    // That return address is popped here, not by an `rts` the sanitizer's call
+    // stack would see (the generic epilogue is skipped in supervisor mode):
+    // the call is over as far as it is concerned.
+    // (Only if it was made from user mode: a call from supervisor mode is not
+    // one the sanitizer's call stack saw, as its stack is not the tracked one.)
+    if ctx.cpu.sr() & 0x2000 == 0
+        && let Some(shadow) = ctx.mem.shadow_mut()
+    {
+        shadow.check_return(sp, return_pc);
+    }
     ctx.cpu.set_address_register(AddressRegister(7), caller_sp);
     ctx.cpu.push_exception_frame(ctx.mem, return_pc);
-    // Real exec does not switch a task out of supervisor mode: note where the
-    // frame is, so the scheduler can tell a task inside the routine from one
-    // that is not (`TaskScheduler::in_supervisor_routine`).
-    let frame = ctx.cpu.address_register(AddressRegister(7));
-    let frame_size = if ctx.cpu.cpu_type() == crate::backend::CpuType::M68000 {
-        6
-    } else {
-        8
-    };
-    ctx.tasks
-        .begin_supervisor_routine(ctx.current_task, frame, frame_size);
     // The post-dispatch `rts` enters the routine, on top of the frame.
     let sp = ctx.cpu.address_register(AddressRegister(7)).wrapping_sub(4);
     ctx.cpu.set_address_register(AddressRegister(7), sp);
     if let Some(shadow) = ctx.mem.shadow_mut() {
-        shadow.update_stack_pointer(sp);
         // The routine runs as supervisor code until its `RTE` pops the
         // frame back to the caller's stack: see
-        // `ShadowMap::begin_supervisor`.
+        // `ShadowMap::begin_supervisor`. Its stack, the supervisor stack, is
+        // not the one the sanitizer tracks, which is left as the caller had
+        // it (issue #422).
         shadow.begin_supervisor(caller_sp);
     }
     ctx.mem.write_u32(sp, routine);
@@ -995,19 +995,12 @@ mod tests {
 
     #[test]
     fn supervisor_from_user_mode_runs_the_routine_in_supervisor_mode() {
-        // Drop to user mode on a stack of its own (USP), call Supervisor,
-        // and return the routine's SR & S: the routine must run in
-        // supervisor mode, and its RTE must bring the program back to user
-        // mode on the user stack, where the final rts finds its address.
+        // A program starts in user mode, on a stack of its own (issue #422).
+        // It calls Supervisor and returns the routine's SR & S: the routine
+        // must run in supervisor mode, and its RTE must bring the program
+        // back to user mode on the user stack, where the final rts finds its
+        // address.
         let mut words = movea_exec_base_to_a6().to_vec();
-        words.extend_from_slice(&[
-            0x2417, // move.l (sp),d2 -- the program's return address
-            0x204F, // movea.l sp,a0
-            0x90FC, 0x0400, // suba.w #$400,a0
-            0x2102, // move.l d2,-(a0)
-            0x4E60, // move.l a0,usp
-            0x027C, 0xDFFF, // andi.w #$dfff,sr -- user mode, A7 = USP
-        ]);
         let routine_idx = words.len();
         words.push(move_imm_to_a(5)); // A5 = routine (patched)
         words.push(0);

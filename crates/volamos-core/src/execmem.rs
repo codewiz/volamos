@@ -2162,6 +2162,7 @@ mod tests {
                 ..StartConfig::default()
             },
         );
+        rt.start_in_supervisor_mode(); // for the MOVEC
         let cacr = rt.run(&mut Vec::new(), None).expect("run should succeed") as u32;
         assert_eq!(cacr & (CACR_060_EIC | CACR_060_EDC), 0, "{cacr:#010x}");
         assert_ne!(cacr & CACR_060_EBC, 0, "CacheControl must not touch EBC");

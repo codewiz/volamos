@@ -130,7 +130,6 @@
 use crate::cpu::{Cpu, FpuState, RegisterSnapshot};
 use crate::memory::AddressSpace;
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 /// Why a known, non-running task isn't running right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,9 +219,14 @@ struct TaskRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deadlock;
 
+/// Bytes of the supervisor stack (issue #422): what exec's `ssp` holds the
+/// exception frames, `Supervisor()` routines and `tc_Launch` hooks of the
+/// whole system on. `ixemul`'s `sig_launch()` and the signal code it calls run
+/// on it.
+pub const SUPERVISOR_STACK_BYTES: u32 = 8 * 1024;
+
 /// A `tc_Launch` call that has been started and not yet finished
-/// ([`crate::execlaunch`]): the task it is for, where its context frame is,
-/// and where its context frame is.
+/// ([`crate::execlaunch`]): the task it is for, and where its context frame is.
 #[derive(Debug, Clone)]
 pub struct LaunchInFlight {
     /// The task getting the CPU.
@@ -230,20 +234,6 @@ pub struct LaunchInFlight {
     /// The context frame on that task's stack, `tc_SPReg` while the hook
     /// runs.
     pub frame: u32,
-}
-
-/// A `Supervisor()` routine that has been entered and whose exception frame
-/// has not been popped yet ([`TaskScheduler::begin_supervisor_routine`]).
-#[derive(Debug, Clone, Copy)]
-pub struct SupervisorRoutine {
-    /// The task that called `Supervisor()`.
-    pub task: u32,
-    /// Where the exception frame it will `RTE` through sits.
-    pub frame: u32,
-    /// The frame's size: 6 bytes on a 68000, 8 later.
-    pub size: u32,
-    /// When it was entered.
-    pub since: Instant,
 }
 
 /// Owns every task this runtime knows about except the one currently
@@ -300,12 +290,13 @@ pub struct TaskScheduler {
     /// Each task's FPU registers, kept with the address of the context frame
     /// they go back with ([`Self::save_launch_fpu`]).
     launch_fpu: BTreeMap<u32, (u32, FpuState)>,
-    /// The `Supervisor()` routine the running task is inside, if any: see
-    /// [`Self::in_supervisor_routine`].
-    supervisor_routine: Option<SupervisorRoutine>,
-    /// The guest address of the supervisor stack `tc_Launch` hooks run on,
-    /// allocated at the first one ([`crate::execlaunch`]).
-    launch_stack: Option<u32>,
+    /// The guest address of the supervisor stack ([`SUPERVISOR_STACK_BYTES`]
+    /// long): where the CPU's exceptions, `Supervisor()` routines and
+    /// `tc_Launch` hooks run, as exec's one `ssp` is. Set by
+    /// `Runtime::new`.
+    supervisor_stack: u32,
+    /// The nest counts `ExecBase` was last told ([`Self::nest_counts_if_changed`]).
+    nest_counts_shown: Option<(i8, i8)>,
     /// Set by [`Self::terminate_current`] until the switch it staged is
     /// committed: the task losing the CPU has exited and its `struct
     /// Process` and stack are already freed, so the caller must not read
@@ -438,8 +429,8 @@ impl TaskScheduler {
             switch_hook_active: false,
             launch: None,
             launch_fpu: BTreeMap::new(),
-            supervisor_routine: None,
-            launch_stack: None,
+            supervisor_stack: 0,
+            nest_counts_shown: None,
             exiting: false,
             yield_requested: false,
             reschedule_requested: None,
@@ -708,41 +699,14 @@ impl TaskScheduler {
         self.launch = Some(LaunchInFlight { task, frame });
     }
 
-    /// Records that `task` has entered a `Supervisor()` routine with its
-    /// exception frame at `frame`.
-    pub fn begin_supervisor_routine(&mut self, task: u32, frame: u32, size: u32) {
-        self.supervisor_routine = Some(SupervisorRoutine {
-            task,
-            frame,
-            size,
-            since: Instant::now(),
-        });
-    }
-
-    /// Whether the running task is still inside the `Supervisor()` routine it
-    /// entered, given its stack pointer `sp` and whether it is in supervisor
-    /// mode: real exec does not switch a task out of supervisor mode, and a
-    /// task here is always in supervisor mode, so this is how a routine that
-    /// has not yet done its `RTE` is told from the code that called it.
-    ///
-    /// It is inside until the frame is popped (the stack pointer reaches the
-    /// frame's end), it leaves supervisor mode (an `RTE` to user mode, which
-    /// is how a routine that rewrites its frame, like `ixemul`'s `longjmp`,
-    /// leaves), or has been in for a tenth of a second, which no routine
-    /// takes: one that left some other way. The record is dropped at any of
-    /// those.
-    pub fn in_supervisor_routine(&mut self, supervisor_mode: bool, sp: u32) -> bool {
-        let Some(routine) = self.supervisor_routine else {
-            return false;
-        };
-        let inside = routine.task == self.current
-            && supervisor_mode
-            && sp < routine.frame.wrapping_add(routine.size)
-            && routine.since.elapsed() < std::time::Duration::from_millis(100);
-        if !inside {
-            self.supervisor_routine = None;
-        }
-        inside
+    /// [`Self::nest_counts`] if they differ from what `ExecBase` was last told,
+    /// else `None`.
+    pub fn nest_counts_if_changed(&mut self) -> Option<(i8, i8)> {
+        let now = self.nest_counts();
+        (self.nest_counts_shown != Some(now)).then(|| {
+            self.nest_counts_shown = Some(now);
+            now
+        })
     }
 
     /// The running task's `tc_TDNestCnt` and `tc_IDNestCnt` as real exec
@@ -754,15 +718,15 @@ impl TaskScheduler {
         (count(self.forbid_nest), count(self.softints.disabled))
     }
 
-    /// The base of the supervisor stack for `tc_Launch` hooks, if one has
-    /// been allocated.
-    pub fn launch_stack(&self) -> Option<u32> {
-        self.launch_stack
+    /// The top of the supervisor stack: what the stack pointer is when no
+    /// exception, `Supervisor()` routine or `tc_Launch` hook is running.
+    pub fn supervisor_stack_top(&self) -> u32 {
+        self.supervisor_stack + SUPERVISOR_STACK_BYTES
     }
 
-    /// Records the supervisor stack for `tc_Launch` hooks.
-    pub fn set_launch_stack(&mut self, base: u32) {
-        self.launch_stack = Some(base);
+    /// Records the supervisor stack, whose block starts at `base`.
+    pub fn set_supervisor_stack(&mut self, base: u32) {
+        self.supervisor_stack = base;
     }
 
     /// The `tc_Launch` call in flight, if any.
@@ -1715,38 +1679,6 @@ mod tests {
         assert!(tasks.is_exiting());
         switch_now(&mut tasks);
         assert!(!tasks.is_exiting(), "committing the switch clears it");
-    }
-
-    #[test]
-    fn a_task_is_inside_a_supervisor_routine_until_its_frame_is_popped_or_it_leaves() {
-        let mut tasks = TaskScheduler::new(0x1000);
-        // No routine entered: not inside.
-        assert!(!tasks.in_supervisor_routine(true, 0x2000));
-        // The frame is 8 bytes at 0x1F00 (a 68020): inside while the stack
-        // pointer is below its end, whatever the routine pushes.
-        tasks.begin_supervisor_routine(0x1000, 0x1F00, 8);
-        assert!(tasks.in_supervisor_routine(true, 0x1F00));
-        assert!(tasks.in_supervisor_routine(true, 0x1EF0));
-        // The RTE popped it: out, and the record is gone.
-        assert!(!tasks.in_supervisor_routine(true, 0x1F08));
-        assert!(!tasks.in_supervisor_routine(true, 0x1F00));
-        // An RTE to user mode with a stack of its own (a longjmp) is out
-        // too, though the stack pointer is nowhere near the frame.
-        tasks.begin_supervisor_routine(0x1000, 0x1F00, 8);
-        assert!(!tasks.in_supervisor_routine(false, 0x1800));
-        assert!(!tasks.in_supervisor_routine(true, 0x1F00));
-        // Another task's routine does not hold this one.
-        tasks.begin_supervisor_routine(0x2000, 0x1F00, 8);
-        assert!(!tasks.in_supervisor_routine(true, 0x1F00));
-    }
-
-    #[test]
-    fn a_supervisor_routine_that_never_returns_is_dropped_after_a_while() {
-        let mut tasks = TaskScheduler::new(0x1000);
-        tasks.begin_supervisor_routine(0x1000, 0x1F00, 8);
-        tasks.supervisor_routine.as_mut().unwrap().since =
-            Instant::now() - std::time::Duration::from_millis(150);
-        assert!(!tasks.in_supervisor_routine(true, 0x1F00));
     }
 
     #[test]

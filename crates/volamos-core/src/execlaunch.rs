@@ -60,19 +60,19 @@
 //!
 //! # Supervisor mode
 //!
-//! Every volamos task runs in the CPU's reset (supervisor) state with one
-//! stack (see `crate::dispatch`'s note on `Preempted`), so `tc_Launch`
-//! already runs in supervisor mode, and `move a0,usp` works. The
-//! `ixemul` signal path leaves by an `RTE` to a user-mode `SR`, which makes
-//! the CPU's `A7` the `USP` it has just set; a later `RTE` back through
-//! [`LAUNCH_POINT_STUB_ADDR`] puts the task's own `SR` and stack back.
+//! A task runs in user mode, with exceptions, `Supervisor()` routines and
+//! `tc_Launch` on exec's one supervisor stack (issue #422), so `tc_Launch` is
+//! entered in supervisor mode as on a real machine: `move a0,usp` sets the
+//! `USP` the task will resume on, `sig_launch()` runs on the supervisor
+//! stack, and the `RTE` that `ixemul`'s signal path leaves by goes to a
+//! user-mode `SR` and the stack pointer it has just set. A later `RTE`
+//! back through [`LAUNCH_POINT_STUB_ADDR`] puts the task's own `SR` and stack
+//! back.
 //!
-//! Real exec never switches a task out of supervisor mode, and a task here
-//! is always in it, so a `Supervisor()` routine is told from the code
-//! around it by its exception frame being on the stack
-//! (`TaskScheduler::in_supervisor_routine`): no switch, and no relaunch,
-//! happens until it is popped. Without that `ixemul` builds a signal frame
-//! on top of the routine's, and the task resumes at garbage.
+//! Real exec never switches a task out of supervisor mode (its interrupt
+//! exit dispatches only from user mode), and neither does this: nothing is
+//! preempted, and no `tc_Launch` called, while a `Supervisor()` routine or an
+//! exception handler runs.
 //!
 //! # A task that keeps running
 //!
@@ -80,27 +80,20 @@
 //! `tc_Launch`, about ten times a second, because something else of the
 //! system wakes (19 calls in 2 s measured on an A4000, one every 105 ms).
 //! This runtime has no such tasks, so a task that has a `tc_Launch` has it
-//! called at the first library call after `LAUNCH_TICK` (100 ms) with the
-//! registers it made the call with, and resumes at the call: that is
-//! when a signal that became pending while it ran is delivered. Only at a
-//! call, so a task that spins without making one is not interrupted.
-//! `ExecBase.DispCount` counts every dispatch, as `ixemul`'s
-//! `force_task_switch()` waits for it to change, and `tc_TDNestCnt`/
-//! `tc_IDNestCnt` are written for the call.
+//! called every `LAUNCH_TICK` (100 ms) at the instruction it has reached, in
+//! user mode, with the registers it has: that is when a signal that became
+//! pending while it ran is delivered. `ExecBase.DispCount` counts every
+//! dispatch, as `ixemul`'s `force_task_switch()` waits for it to change.
 //!
-//! What this does not do: `ixemul` forces a switch after a signal a task
-//! sends itself (and `wait4()` after one it has pending) only from user
-//! mode, which it learns by reading the `SR` through `Supervisor()`, and
-//! the `SR` a task has here is a supervisor one. So such a signal waits for
-//! the next relaunch instead of being delivered before the call returns.
+//! # What `ixemul` reads
 //!
-//! # `tc_TDNestCnt` and `tc_IDNestCnt`
-//!
-//! The nest counts are written into the task for the call, from the
-//! scheduler's, as -1 (not inside `Forbid()`/`Disable()`) or the depth minus
-//! one. The task's own bytes are otherwise never written (see
-//! `crate::exectask`'s struct notes), so `ixemul` would always see 0, "in a
-//! `Forbid()`", and never deliver.
+//! `setrun()` asks `Supervisor()` for the `SR` the caller had (user mode:
+//! the exception frame holds it) and reads `ExecBase.IDNestCnt`/`TDNestCnt`
+//! (kept by `crate::dispatch::sync_nest_counts`), and forces a task switch
+//! through its high-priority task and `DispCount` only from user mode outside
+//! `Forbid()`/`Disable()`: that is what delivers a `SIGCHLD` before `waitpid()`
+//! returns (issue #615). `sig_launch()` itself tests the task's own
+//! `tc_TDNestCnt`/`tc_IDNestCnt`, written for the call.
 //!
 //! # Limits
 //!
@@ -108,15 +101,17 @@
 //!   state, and the 68040/68060's null FPU frame. A 68881/68882 on a 68020
 //!   or 68030 gets the plain frame, which is unmeasured. A frame whose FPU
 //!   state is not null is not restored: it is a run-stopping error.
-//! - A relaunch is not made inside a `Supervisor()` routine, a trampolined
-//!   hook or any other call of guest code from a handler: the call it would
-//!   resume has no frame to retry from.
+//! - A relaunch is not made while the task is in a trampolined hook or any
+//!   other call of guest code from a handler (a `tc_Switch`, a software
+//!   interrupt): there is nothing to resume it from.
 //! - The switch hook is "in flight" (no task switch is staged) from entry
 //!   until the context is restored, or until the CPU leaves supervisor mode,
 //!   which is how `ixemul`'s signal path leaves (it never returns here).
 //!   `Runtime::run` ends it then ([`crate::dispatch`]'s `settle_launch`).
 //!   A `tc_Launch` that never returns and never leaves supervisor mode
 //!   keeps the switch hook in flight.
+//! - `tc_Switch` is called in user mode, as a subroutine, where exec calls it
+//!   in supervisor mode; a hook that needs a privilege is not supported.
 
 use crate::cpu::{AddressRegister, DataRegister};
 use crate::cpu::{Cpu, FpuState, RegisterSnapshot};
@@ -125,13 +120,8 @@ use crate::dispatch::{
     LAUNCH_RETURN_STUB_ADDR,
 };
 use crate::exectask;
-use crate::guestmem::GuestHeap;
 use crate::memory::AddressSpace;
 use crate::taskswitch::TaskScheduler;
-
-/// Bytes of the supervisor stack `tc_Launch` hooks run on. `ixemul`'s
-/// `sig_launch()` and the signal-delivery code it calls run on it.
-const LAUNCH_STACK_BYTES: u32 = 16 * 1024;
 
 /// Byte offset of `ExecBase.ex_LaunchPoint` from [`EXEC_LIBRARY_BASE`]:
 /// 560 on a real Kickstart 3.1 (`offsetof` in the NDK header, and the value
@@ -183,7 +173,6 @@ fn failed(handler: &str, message: String) -> DispatchError {
 pub(crate) fn enter_tc_launch<C: Cpu>(
     cpu: &mut C,
     mem: &mut C::Memory,
-    heap: &mut GuestHeap,
     tasks: &mut TaskScheduler,
     next: u32,
     snapshot: &RegisterSnapshot,
@@ -228,25 +217,12 @@ pub(crate) fn enter_tc_launch<C: Cpu>(
     // The supervisor stack is not the task's: the hook's own pushes (and
     // `ixemul`'s, which use `tc_SPReg` as the user stack and push signal
     // frames below it) must not land on the return addresses.
-    let base = match tasks.launch_stack() {
-        Some(base) => base,
-        None => {
-            let base = heap.alloc(mem, LAUNCH_STACK_BYTES).expect(
-                "the guest heap has 16 KiB for the tc_Launch supervisor stack (--ram too small?)",
-            );
-            tasks.set_launch_stack(base);
-            base
-        }
-    };
-    let mut sp = base + LAUNCH_STACK_BYTES;
+    let mut sp = tasks.supervisor_stack_top();
     for _ in 0..2 {
         sp -= 4;
         mem.write_u32(sp, LAUNCH_RETURN_STUB_ADDR);
     }
     cpu.set_address_register(AddressRegister(7), sp);
-    if let Some(shadow) = mem.shadow_mut() {
-        shadow.update_stack_pointer(sp);
-    }
     cpu.set_pc(tc_launch);
     // The null FPU frame does not hold the registers: kept on the side, and
     // put back whenever the frame is restored, which is after a handler has
@@ -329,7 +305,11 @@ fn restore_context<C: Cpu + 'static>(
     if let Some(fpu) = &fpu {
         ctx.cpu.set_fpu_state(fpu);
     }
-    if let Some(shadow) = ctx.mem.shadow_mut() {
+    // Back in user mode on the task's own stack, whose pointer the sanitizer
+    // follows; in supervisor mode it does not look.
+    if sr & 0x2000 == 0
+        && let Some(shadow) = ctx.mem.shadow_mut()
+    {
         shadow.update_stack_pointer(sp);
     }
     // The frame was the task's own `tc_SPReg`; a running task's is stale.
@@ -419,15 +399,10 @@ mod tests {
     ) -> Runtime<M68kCpu> {
         let entry = TRAP_TABLE_END;
         let mut main = before;
-        // The spin makes a library call each time round, FindTask(NULL):
-        // a task is launched at a call.
-        let spin_start = main.len();
-        main.extend_from_slice(&movea_l_imm(6, EXEC_LIBRARY_BASE));
-        main.push(0x93C9); // suba.l a1,a1
-        main.extend_from_slice(&[0x4EAE, 0xFEDA]); // jsr -294(a6)
+        // The spin is interrupted at an instruction, in user mode, as exec
+        // interrupts a task.
         main.extend_from_slice(&tst_l_abs(DONE));
-        let back = -(((main.len() - spin_start) * 2 + 2) as i32);
-        main.push(0x6700 | (back as u16 & 0xFF)); // beq.s spin
+        main.push(0x67F8); // beq.s back to the tst.l (6 bytes + 2)
         main.extend_from_slice(&after);
         main.push(RTS);
         assert!(
@@ -524,11 +499,9 @@ mod tests {
         // pointer, and the hook's own stack is somewhere else.
         let task_sp = mem.read_u32(OUT + 40);
         let spreg = mem.read_u32(OUT + 36);
-        // The task was interrupted at its library call, so a return address
-        // (the call's `jsr`) is on its stack.
         assert_eq!(
             spreg + 66,
-            task_sp - 4,
+            task_sp,
             "tc_SPReg is a 66 byte frame below the task's sp"
         );
         let ssp = mem.read_u32(OUT + 16);
@@ -537,11 +510,9 @@ mod tests {
             "the hook runs on a supervisor stack of its own: {ssp:#x} vs {task_sp:#x}"
         );
         let pc = mem.read_u32(OUT + 44);
-        // The call is retried: the task resumes at its vector.
-        assert_eq!(
-            pc,
-            EXEC_LIBRARY_BASE - 294,
-            "the frame's PC is the FindTask vector the spin called"
+        assert!(
+            (TRAP_TABLE_END..HOOK_AT).contains(&pc),
+            "the frame's PC is in the spin: {pc:#x}"
         );
         assert_eq!(
             mem.read_u8(task + exectask::TC_TDNESTCNT),
@@ -610,10 +581,7 @@ mod tests {
         hook.extend_from_slice(&long(REDIRECT_AT));
         hook.extend_from_slice(&[0x508F]); // addq.l #8,sp
         hook.extend_from_slice(&[0x4ED4]); // jmp (a4)
-        // The task was interrupted at its library call, with the call's
-        // return address on the stack: dropped, to return to exec's exit.
-        let mut redirect = vec![0x588F]; // addq.l #4,sp
-        redirect.extend_from_slice(&set_done());
+        let mut redirect = set_done();
         redirect.extend_from_slice(&move_l_imm_d(0, 0x77));
         redirect.push(RTS);
         let mut rt = guest(Vec::new(), move_l_imm_d(0, 0x11), hook, redirect);
@@ -656,8 +624,7 @@ mod tests {
             hook.extend_from_slice(&long(REDIRECT_AT));
             hook.extend_from_slice(&[0x3F3C, 0x0000]); // move.w #0,-(sp): a user SR
             hook.push(RTE);
-            let mut resume = vec![0x588F]; // addq.l #4,sp: the call's return address
-            resume.extend_from_slice(&set_done());
+            let mut resume = set_done();
             resume.extend_from_slice(&move_l_imm_d(0, 0x55));
             resume.push(RTS); // to the exit stub, in user mode
             let cpu = M68kCpu::with_config(cpu_type, true);
@@ -694,10 +661,13 @@ mod tests {
         assert_eq!(mem.read_u32(OUT), 0, "the null FPU frame");
         assert_eq!(
             mem.read_u32(OUT + 36) + 70,
-            mem.read_u32(OUT + 40) - 4,
+            mem.read_u32(OUT + 40),
             "the frame is 70 bytes below the task's sp"
         );
         let pc = mem.read_u32(OUT + 44);
-        assert_eq!(pc, EXEC_LIBRARY_BASE - 294, "the PC follows it");
+        assert!(
+            (TRAP_TABLE_END..HOOK_AT).contains(&pc),
+            "the PC follows it: {pc:#x}"
+        );
     }
 }

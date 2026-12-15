@@ -1091,6 +1091,16 @@ impl M68kCpu {
             }
         }
 
+        // Supervisor-mode code (an exception handler, a `Supervisor()`
+        // routine, `tc_Launch`) runs on the supervisor stack, not the one the
+        // sanitizer tracks, and rearranges frames as the CPU libraries do
+        // (issue #422): its calls and stack pointer are not the program's, and
+        // looking at them would drop the program's own call stack every time
+        // it entered one.
+        if self.core.get_sr() & 0x2000 != 0 {
+            return ControlFlowOp::Other;
+        }
+
         // Where the return address sits relative to A7 differs per
         // instruction, and getting it wrong would compare the wrong
         // bytes and invent corruption reports:
@@ -1142,6 +1152,12 @@ impl M68kCpu {
         if let Some(shadow) = mem.shadow_mut() {
             shadow.set_clr_dummy_read_pending(false);
             shadow.set_movem_dummy_read(None);
+        }
+
+        // Only an instruction that finishes in user mode is published. See
+        // `sanitize_before_instruction`.
+        if self.core.get_sr() & 0x2000 != 0 {
+            return;
         }
 
         let sp = self.address_register(AddressRegister(7));
@@ -1666,11 +1682,8 @@ impl Cpu for M68kCpu {
         };
         let sp = top.wrapping_sub(size);
         self.set_address_register(AddressRegister(7), sp);
-        // Publish the push to the sanitizer before writing the frame,
-        // as its own per-instruction hook does for a guest push.
-        if let Some(shadow) = mem.shadow_mut() {
-            shadow.update_stack_pointer(sp);
-        }
+        // Not published to the sanitizer: the frame is on the supervisor
+        // stack, which is not the one it tracks (issue #422).
         AddressSpace::write_u16(mem, sp, old_sr);
         AddressSpace::write_u32(mem, sp.wrapping_add(2), return_pc);
         if size == 8 {
