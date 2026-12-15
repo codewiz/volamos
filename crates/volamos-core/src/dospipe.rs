@@ -309,6 +309,25 @@ pub(crate) fn park_on_pipe<C: Cpu>(
     lvo: i32,
     what: &str,
 ) -> Result<Parked, DispatchError> {
+    park_on(
+        ctx,
+        pipe,
+        lvo,
+        what,
+        "on a PIPE: would deadlock: the pipe has nothing to read / no room to write, and no \
+         other task is runnable and no pending timer could ever change that",
+    )
+}
+
+/// [`park_on_pipe`] for any wait target: `reason` completes the deadlock
+/// message (after `what`) when the wait can never end.
+pub(crate) fn park_on<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    pipe: u32,
+    lvo: i32,
+    what: &str,
+    reason: &str,
+) -> Result<Parked, DispatchError> {
     if ctx
         .tasks
         .block_current_on_pipe(ctx.cpu, ctx.mem, ctx.trap_pc, pipe)
@@ -323,10 +342,7 @@ pub(crate) fn park_on_pipe<C: Cpu>(
         library: "dos.library".to_string(),
         lvo,
         handler_name: what.to_string(),
-        message: format!(
-            "{what} on a PIPE: would deadlock: the pipe has nothing to read / no room to \
-             write, and no other task is runnable and no pending timer could ever change that"
-        ),
+        message: format!("{what} {reason}"),
     })
 }
 
@@ -349,6 +365,9 @@ pub(crate) fn read<C: Cpu>(
     lvo: i32,
     what: &str,
 ) -> Result<Outcome<Vec<u8>>, DispatchError> {
+    if let Some(port) = crate::dosguest::handler_port(ctx, addr) {
+        return crate::dosguest::read(ctx, addr, port, len, lvo, what);
+    }
     let Some(pipe) = ctx.dos.pipe_id(addr) else {
         return Ok(Outcome::Done(ctx.dos.read(addr, len)));
     };
@@ -379,6 +398,9 @@ pub(crate) fn write<C: Cpu>(
     lvo: i32,
     what: &str,
 ) -> Result<Outcome<usize>, DispatchError> {
+    if let Some(port) = crate::dosguest::handler_port(ctx, addr) {
+        return crate::dosguest::write(ctx, addr, port, data, lvo, what);
+    }
     let Some(pipe) = ctx.dos.pipe_id(addr) else {
         return Ok(Outcome::Done(ctx.dos.write(addr, data)));
     };

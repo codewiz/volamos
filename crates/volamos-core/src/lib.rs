@@ -31,6 +31,7 @@ pub mod dosexall;
 pub mod dosfault;
 pub mod dosfile;
 pub mod dosfs;
+pub mod dosguest;
 pub mod doslock;
 pub mod dosmeta;
 pub mod dosnote;

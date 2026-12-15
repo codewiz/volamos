@@ -1820,7 +1820,9 @@ fn run_builtin<C: Cpu>(
             error: output,
             close,
         };
-        start_system_child(ctx, &run.command, 0, copy_vars, Some(streams)).map_err(RunError::Start)
+        start_system_child(ctx, &run.command, 0, copy_vars, Some(streams))
+            .map(|_| ())
+            .map_err(RunError::Start)
     })();
     if result.is_err() {
         for bptr in opened {
@@ -1876,7 +1878,11 @@ struct ChildStreams {
 /// runtime, concurrent with the caller ([`start_system_child`]).
 /// Everything else still takes the synchronous nested-runtime path the
 /// module docs describe, with the tag list read but not acted on --
-/// including a synchronous `SYS_Input`/`SYS_Output`. Both paths honor
+/// including a synchronous `SYS_Input`/`SYS_Output` -- except when one of
+/// those is a handle a guest handler serves ([`crate::dosguest`], issue #611):
+/// that command runs in this runtime like an asynchronous one, with those
+/// streams (left open: DOS closes only an asynchronous command's), and the
+/// caller is parked until it ends ([`crate::dosfile::SystemWait`]). Both paths honor
 /// `NP_CopyVars`, which real `SystemTagList` passes on to
 /// `CreateNewProc()`: the command gets a copy of the caller's local
 /// variables unless it is FALSE.
@@ -1886,6 +1892,19 @@ fn system_tag_list_handler<C: Cpu + 'static>(
     let cmd_ptr = ctx.cpu.data_register(DataRegister(1));
     let tags = ctx.cpu.data_register(DataRegister(2));
     let command_line = read_c_string(ctx.mem, cmd_ptr);
+
+    // Back from waiting for the command of an in-process synchronous run
+    // (below): the call is entered again from the start once it has ended.
+    if let Some(done) = ctx.dos.system_waits.get(&ctx.current_task).copied() {
+        match done.code {
+            Some(code) => {
+                ctx.dos.system_waits.remove(&ctx.current_task);
+                ctx.cpu.set_data_register(DataRegister(0), code as u32);
+            }
+            None => wait_for_system_child(ctx, done.wait_id)?,
+        }
+        return Ok(());
+    }
 
     let asynch =
         crate::exectask::tag_data(ctx.mem, tags, SYS_ASYNCH).is_some_and(|value| value != 0);
@@ -1900,7 +1919,32 @@ fn system_tag_list_handler<C: Cpu + 'static>(
         run_builtin_result(ctx, &run, copy_vars, output)
     } else if asynch {
         match start_system_child(ctx, &command_line, tags, copy_vars, None) {
-            Ok(()) => 0,
+            Ok(_) => 0,
+            Err(io_err) => {
+                ctx.dos.set_io_err(io_err);
+                -1
+            }
+        }
+    } else if let Some(streams) = guest_handler_streams(ctx, tags) {
+        // A synchronous command whose standard streams belong to a handler
+        // the program itself runs (`bebbosshd`'s command, issue #611) cannot
+        // go to a nested run, which is another address space: it runs here as
+        // a process of its own and the caller waits for it, as DOS does.
+        match start_system_child(ctx, &command_line, tags, copy_vars, Some(streams)) {
+            Ok(child) => {
+                let wait_id = ctx.dos.next_pipe_id;
+                ctx.dos.next_pipe_id += 1;
+                ctx.dos.system_waits.insert(
+                    ctx.current_task,
+                    crate::dosfile::SystemWait {
+                        child,
+                        wait_id,
+                        code: None,
+                    },
+                );
+                wait_for_system_child(ctx, wait_id)?;
+                return Ok(());
+            }
             Err(io_err) => {
                 ctx.dos.set_io_err(io_err);
                 -1
@@ -1918,6 +1962,62 @@ fn system_tag_list_handler<C: Cpu + 'static>(
     };
     ctx.cpu.set_data_register(DataRegister(0), code as u32);
     Ok(())
+}
+
+/// The standard streams of a synchronous `SystemTagList` when `SYS_Input` or
+/// `SYS_Output` is a handle a guest handler serves ([`crate::dosguest`]); a
+/// stream not given is the caller's own. None if neither is. DOS does not
+/// close what a synchronous command was given.
+fn guest_handler_streams<C: Cpu>(ctx: &HandlerContext<'_, C>, tags: u32) -> Option<ChildStreams> {
+    let tag = |id| crate::exectask::tag_data(ctx.mem, tags, id).filter(|&bptr| bptr != 0);
+    let (input, output) = (tag(SYS_INPUT), tag(SYS_OUTPUT));
+    let is_guest = |bptr: Option<u32>| {
+        bptr.is_some_and(|bptr| {
+            crate::dosguest::handler_port(ctx, crate::guestmem::addr_from_bptr(bptr)).is_some()
+        })
+    };
+    if !is_guest(input) && !is_guest(output) {
+        return None;
+    }
+    let task = ctx.current_task;
+    let own = |offset| ctx.mem.read_u32(task + offset);
+    let output = output.unwrap_or_else(|| own(crate::exectask::PR_COS_OFFSET));
+    Some(ChildStreams {
+        input: input.unwrap_or_else(|| own(crate::exectask::PR_CIS_OFFSET)),
+        output,
+        error: tag(SYS_ERROR).unwrap_or(output),
+        close: 0,
+    })
+}
+
+/// Parks the caller of a synchronous in-process `SystemTagList` until its
+/// command's process ends ([`crate::dosfile::SystemWait`]); the call is entered
+/// again then.
+fn wait_for_system_child<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    wait_id: u32,
+) -> Result<(), DispatchError> {
+    let lvo = crate::dospipe::dos_lvo("SystemTagList");
+    let reason = "would deadlock: its command is blocked for good, no other task is \
+                  runnable and no pending timer could ever change that";
+    loop {
+        match crate::dospipe::park_on(ctx, wait_id, lvo, "SystemTagList", reason)? {
+            crate::dospipe::Parked::Switched => return Ok(()),
+            crate::dospipe::Parked::Retry => {
+                // The timer that fired let the command end: collect it.
+                if let Some(code) = ctx
+                    .dos
+                    .system_waits
+                    .get(&ctx.current_task)
+                    .and_then(|wait| wait.code)
+                {
+                    ctx.dos.system_waits.remove(&ctx.current_task);
+                    ctx.cpu.set_data_register(DataRegister(0), code as u32);
+                    return Ok(());
+                }
+            }
+        }
+    }
 }
 
 /// `SystemTagList(.., SYS_Asynch, TRUE, ..)`: loads the command's
@@ -1944,7 +2044,7 @@ fn start_system_child<C: Cpu>(
     tags: u32,
     copy_vars: bool,
     streams: Option<ChildStreams>,
-) -> Result<(), i32> {
+) -> Result<u32, i32> {
     let (program, args) = split_command_line(command_line)?;
     let source = ctx.dos.resolve_command(&program)?;
 
@@ -2016,7 +2116,7 @@ fn start_system_child<C: Cpu>(
     let dirs = ctx.dos.command_dirs.clone();
     ctx.dos.seed_command_dirs(ctx.heap, ctx.mem, child, &dirs);
     ctx.dos.command_dirs = dirs;
-    Ok(())
+    Ok(child)
 }
 
 /// `Execute` (`D1` = command `CString*`, `D2` = input `BPTR`, `D3` =

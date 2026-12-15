@@ -444,6 +444,16 @@ pub(crate) enum HostHandle {
     },
 }
 
+/// A synchronous `SystemTagList` whose command runs as a process of this
+/// runtime (see `dosseg::system_tag_list_handler`): the caller is parked on
+/// `wait_id` until `child` ends, which leaves its return code in `code`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SystemWait {
+    pub(crate) child: u32,
+    pub(crate) wait_id: u32,
+    pub(crate) code: Option<i32>,
+}
+
 /// Host-side dos.library state for one running guest program. See the
 /// module docs for the full design.
 pub struct DosState {
@@ -687,6 +697,11 @@ pub struct DosState {
     pub(crate) pipes: HashMap<String, crate::dospipe::PipeChannel>,
     /// The id the next channel created gets.
     pub(crate) next_pipe_id: u32,
+    /// Packets in flight to handlers the guest runs ([`crate::dosguest`]).
+    pub(crate) guest_io: crate::dosguest::GuestIo,
+    /// Callers of a synchronous `SystemTagList` waiting for a command that runs
+    /// in this runtime, by the calling task.
+    pub(crate) system_waits: HashMap<u32, SystemWait>,
     /// How many bytes of its data a blocked `Write` on a pipe has
     /// already put in the buffer, keyed by `(task, handle address)` --
     /// the call is re-entered from scratch when it wakes, and must carry
@@ -752,6 +767,8 @@ impl DosState {
             dos_object_filehandles: HashSet::new(),
             pipes: HashMap::new(),
             next_pipe_id: 0,
+            guest_io: crate::dosguest::GuestIo::default(),
+            system_waits: HashMap::new(),
             pipe_write_progress: HashMap::new(),
             process_seglists: HashMap::new(),
             resident_head: 0,
@@ -1310,6 +1327,11 @@ impl DosState {
         if addr == 0 || self.handles.contains_key(&addr) || !mem.is_mapped(addr, FILE_HANDLE_SIZE) {
             return addr;
         }
+        // A handle with a handler of the guest's own behind it is not a copy of
+        // anything here, whatever its `fh_Arg1` holds (issue #611).
+        if self.guest_handler_port(mem, addr).is_some() {
+            return addr;
+        }
         let original = mem.read_u32(addr.wrapping_add(FH_ARG1_OFFSET));
         if original != addr && self.handles.contains_key(&original) {
             original
@@ -1725,6 +1747,14 @@ fn open_from_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
 fn close_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(bptr);
+    // A handle the guest is the handler for gets `ACTION_END` and its answer
+    // (issue #611); the guest made the handle and keeps it.
+    if let Some(port) = crate::dosguest::handler_port(ctx, addr) {
+        ctx.dos.ungetc_buf.remove(&addr);
+        ctx.dos.last_getc.remove(&addr);
+        crate::dosguest::bool_call(ctx, addr, port, crate::dosguest::ACTION_END, None, "Close")?;
+        return Ok(());
+    }
     let ok = crate::dospipe::close(ctx, addr);
     if !ok {
         ctx.dos.set_io_err(ERROR_INVALID_LOCK);
@@ -2093,6 +2123,21 @@ fn is_interactive_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
 fn set_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let mode = ctx.cpu.data_register(DataRegister(2)) as i32;
+    // A guest handler decides what a screen mode means (issue #611).
+    if bptr != 0
+        && let Some(port) = crate::dosguest::handler_port(ctx, addr_from_bptr(bptr))
+    {
+        let addr = addr_from_bptr(bptr);
+        crate::dosguest::bool_call(
+            ctx,
+            addr,
+            port,
+            crate::dosguest::ACTION_SCREEN_MODE,
+            Some(mode as u32),
+            "SetMode",
+        )?;
+        return Ok(());
+    }
     ctx.dos.set_io_err(0);
     let mut result = DOSTRUE;
     if bptr != 0 && ctx.dos.is_host_console(addr_from_bptr(bptr)) {
@@ -2136,6 +2181,22 @@ fn set_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 fn wait_for_char_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let timeout_us = ctx.cpu.data_register(DataRegister(2));
+    // Whether a key can be read from a guest handler's stream is its question
+    // to answer (issue #611).
+    if bptr != 0
+        && let Some(port) = crate::dosguest::handler_port(ctx, addr_from_bptr(bptr))
+    {
+        let addr = addr_from_bptr(bptr);
+        crate::dosguest::bool_call(
+            ctx,
+            addr,
+            port,
+            crate::dosguest::ACTION_WAIT_CHAR,
+            Some(timeout_us),
+            "WaitForChar",
+        )?;
+        return Ok(());
+    }
     ctx.dos.set_io_err(0);
     let mut ready = false;
     if bptr != 0 {

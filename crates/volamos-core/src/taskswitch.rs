@@ -295,6 +295,10 @@ pub struct TaskScheduler {
     /// `tc_Launch` hooks run, as exec's one `ssp` is. Set by
     /// `Runtime::new`.
     supervisor_stack: u32,
+    /// Reply ports a task is waiting on for a guest handler's answer
+    /// ([`crate::dosguest`]): port -> what it is parked on
+    /// ([`TaskState::BlockedOnPipe`]).
+    reply_waiters: BTreeMap<u32, u32>,
     /// The nest counts `ExecBase` was last told ([`Self::nest_counts_if_changed`]).
     nest_counts_shown: Option<(i8, i8)>,
     /// Set by [`Self::terminate_current`] until the switch it staged is
@@ -430,6 +434,7 @@ impl TaskScheduler {
             launch: None,
             launch_fpu: BTreeMap::new(),
             supervisor_stack: 0,
+            reply_waiters: BTreeMap::new(),
             nest_counts_shown: None,
             exiting: false,
             yield_requested: false,
@@ -1026,6 +1031,23 @@ impl TaskScheduler {
         pipe: u32,
     ) -> Result<(), Deadlock> {
         self.block_current(cpu, mem, pc, TaskState::BlockedOnPipe { pipe })
+    }
+
+    /// Notes that a task parked on `wait` is waiting for a message on
+    /// `port` ([`crate::dosguest`]): [`crate::execlist::signal_port_task`]
+    /// then wakes it instead of signalling.
+    pub fn watch_reply_port(&mut self, port: u32, wait: u32) {
+        self.reply_waiters.insert(port, wait);
+    }
+
+    /// Ends [`Self::watch_reply_port`] for `port`.
+    pub fn unwatch_reply_port(&mut self, port: u32) {
+        self.reply_waiters.remove(&port);
+    }
+
+    /// What a task waiting for a message on `port` is parked on, if any.
+    pub fn reply_waiter(&self, port: u32) -> Option<u32> {
+        self.reply_waiters.get(&port).copied()
     }
 
     /// Makes every task blocked on `pipe` [`TaskState::Ready`] (it

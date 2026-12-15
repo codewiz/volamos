@@ -1832,6 +1832,24 @@ fn leave_ended_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 /// switches to the next task -- see [`finish_task_exit`].
 fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let task = ctx.current_task;
+    // A caller of a synchronous `SystemTagList` waiting for this process gets
+    // its return code and is woken.
+    let cli_bptr = ctx.mem.read_u32(task + PR_CLI_OFFSET);
+    let code = match crate::guestmem::addr_from_bptr(cli_bptr) {
+        0 => 0,
+        cli => ctx.mem.read_u32(cli + CLI_RETURN_CODE_OFFSET) as i32,
+    };
+    ctx.dos.guest_io.abandon(ctx.tasks, task);
+    let mut woken = Vec::new();
+    for wait in ctx.dos.system_waits.values_mut() {
+        if wait.child == task {
+            wait.code = Some(code);
+            woken.push(wait.wait_id);
+        }
+    }
+    for wait_id in woken {
+        ctx.tasks.wake_pipe(wait_id);
+    }
     let flags = ctx.mem.read_u32(task + PR_FLAGS_OFFSET);
     for (flag, offset) in [
         (PRF_CLOSEINPUT, PR_CIS_OFFSET),

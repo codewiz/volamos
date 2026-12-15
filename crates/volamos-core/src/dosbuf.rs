@@ -80,7 +80,7 @@ fn read_byte<C: Cpu>(
     if let Some(byte) = ctx.dos.buffered_input_byte(addr) {
         return Ok(Byte::Got(Some(byte)));
     }
-    if ctx.dos.pipe_id(addr).is_none() {
+    if ctx.dos.pipe_id(addr).is_none() && crate::dosguest::handler_port(ctx, addr).is_none() {
         return Ok(match ctx.dos.read(addr, 1) {
             Ok(bytes) => Byte::Got(bytes.first().copied()),
             Err(code) => Byte::Failed(code),
