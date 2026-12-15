@@ -125,6 +125,16 @@ const UAELIB_SLOT: u16 = MAX_LIBRARY_SLOTS - 4;
 /// to [`LibraryTable::register`].
 const TASK_EXIT_SLOT: u16 = MAX_LIBRARY_SLOTS - 5;
 
+/// The slot index reserved for the stub a `tc_Launch` hook returns to
+/// ([`LAUNCH_RETURN_STUB_ADDR`], issue #615). Bound once via
+/// `register_fixed_slot`. Not available to [`LibraryTable::register`].
+const LAUNCH_RETURN_SLOT: u16 = MAX_LIBRARY_SLOTS - 6;
+
+/// The slot index reserved for `ex_LaunchPoint`, exec's context-restore
+/// routine ([`LAUNCH_POINT_STUB_ADDR`], issue #615). Bound once via
+/// `register_fixed_slot`. Not available to [`LibraryTable::register`].
+const LAUNCH_POINT_SLOT: u16 = MAX_LIBRARY_SLOTS - 7;
+
 /// Size in bytes of the jump-table block [`open_library_handler`] carves
 /// out of the guest heap for each newly auto-created fake library.
 /// Generous (matches [`crate::backend::TRAP_TABLE_SIZE`]) so any
@@ -290,7 +300,15 @@ pub const LVO_PUTSTR: i32 = -948;
 ///                     bound to TASK_EXIT_SLOT -- every CreateNewProc
 ///                     child task's initial stack return address (issue
 ///                     #121). See crate::taskswitch's module doc.
-/// 0x0508 .. 0x0600   unused headroom
+/// 0x0508 .. 0x050A   LAUNCH_RETURN_STUB_ADDR: an A-line opcode word bound
+///                     to LAUNCH_RETURN_SLOT -- the two return addresses a
+///                     tc_Launch hook finds on its stack (issue #615). See
+///                     crate::execlaunch.
+/// 0x050A .. 0x050C   LAUNCH_POINT_STUB_ADDR: an A-line opcode word bound
+///                     to LAUNCH_POINT_SLOT -- ex_LaunchPoint, exec's
+///                     context-restore routine, whose address is at
+///                     ExecBase +560 (issue #615).
+/// 0x050C .. 0x0600   unused headroom
 /// 0x0600 ..          VERSION_LIBRARY_BASE's header
 /// 0x0680 .. 0x06AE   SETPATCH_SEMAPHORE_ADDR: the `" SetPatch "` marker
 ///                     semaphore on SemaphoreList (see
@@ -851,6 +869,19 @@ pub(crate) const EXEC_BASE_SYSFLAGS_OFFSET: u32 = 292;
 /// (`0x5c`) for its startup-time `WaitPort` call.
 pub(crate) const EXEC_BASE_THISTASK_OFFSET: u32 = 276;
 
+/// Byte offset of `ExecBase.DispCount` (`ULONG`, "dispatch count") from
+/// [`EXEC_LIBRARY_BASE`]: after `ThisTask` (276) and `IdleCount` (280).
+/// exec adds one each time its dispatcher loads a task, and `ixemul`'s
+/// `force_task_switch()` spins on it until it changes (issue #615).
+pub(crate) const EXEC_BASE_DISPCOUNT_OFFSET: u32 = 284;
+
+/// Counts a dispatch in `ExecBase.DispCount`.
+fn count_dispatch(mem: &mut dyn AddressSpace) {
+    let at = EXEC_LIBRARY_BASE + EXEC_BASE_DISPCOUNT_OFFSET;
+    let count = mem.read_u32(at);
+    mem.write_u32(at, count.wrapping_add(1));
+}
+
 /// Guest address of the `u32` cell holding the current `CACRF_*` cache-
 /// control bits -- see [`EXEC_LIBRARY_BASE`]'s "Reserved-region memory
 /// map" doc.
@@ -891,6 +922,19 @@ pub(crate) const QUANTUM: std::time::Duration = std::time::Duration::from_millis
 /// waits for the break.
 const HOST_BREAK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// How often a task that has a `tc_Launch` has it called while it runs
+/// without being switched out (issue #615). On a real machine something else
+/// of the system's wakes often enough that a running task is interrupted and
+/// resumed -- which is what calls its `tc_Launch`, and for `ixemul` delivers
+/// its pending signals -- about ten times a second even if it is the only
+/// task of the program's own: 19 calls in 2 s measured on Kickstart 3.1 on
+/// an A4000, one every 105 ms. This runtime has no such background tasks, so
+/// without this a signal that became pending while the task ran would be
+/// delivered at its next ordinary switch, which for a task that never waits
+/// may be never. It is called at the first library call after this long,
+/// not at an arbitrary instruction (see `Runtime::relaunch_at_call`).
+const LAUNCH_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Guest address of the task-exit stub (issue #121) -- see
 /// [`crate::taskswitch`]'s module doc and [`crate::exectask::
 /// create_task`]'s doc. Sits in the same unused headroom immediately
@@ -905,6 +949,17 @@ const HOST_BREAK_POLL: std::time::Duration = std::time::Duration::from_millis(10
 /// kinds of task apart.
 pub const TASK_EXIT_STUB_ADDR: u32 = 0x0506;
 
+/// Guest address of the stub a `tc_Launch` hook returns to (issue #615):
+/// the two return addresses [`crate::execlaunch::enter_tc_launch`] puts on
+/// its stack, like the `jsr`s of exec's dispatcher. In the same headroom,
+/// after [`TASK_EXIT_STUB_ADDR`].
+pub const LAUNCH_RETURN_STUB_ADDR: u32 = 0x0508;
+
+/// Guest address of `ex_LaunchPoint` (issue #615), exec's routine that
+/// restores a task's context from the frame `A5` points at: what
+/// ExecBase +560 holds, and `A4` when `tc_Launch` is entered.
+pub const LAUNCH_POINT_STUB_ADDR: u32 = 0x050A;
+
 // None of the runtime's own cells may sit in the exception vector table: a
 // real `68040.library`/`68060.library` writes handler pointers into vectors
 // 48-55 (`0xC0..0xE0`), which once overwrote the continuation stub and the
@@ -915,6 +970,9 @@ const _: () = {
     assert!(CACHE_BITS_ADDR >= TRAP_TABLE_BASE);
     assert!(CONTINUATION_STUB_ADDR >= TRAP_TABLE_BASE);
     assert!(TASK_EXIT_STUB_ADDR >= TRAP_TABLE_BASE);
+    assert!(LAUNCH_RETURN_STUB_ADDR >= TRAP_TABLE_BASE);
+    assert!(LAUNCH_POINT_STUB_ADDR >= TRAP_TABLE_BASE);
+    assert!(LAUNCH_POINT_STUB_ADDR + 2 <= VERSION_LIBRARY_BASE);
     assert!(DOS_LIBRARY_BASE >= TRAP_TABLE_BASE);
     assert!(VERSION_LIBRARY_BASE >= TRAP_TABLE_BASE);
     // The highest base, plus the room its header and tables need, must
@@ -1553,16 +1611,17 @@ impl<C: Cpu> LibraryTable<C> {
         handler: impl LibraryHandler<C> + 'static,
     ) -> u16 {
         let slot = self.next_slot;
-        // < TASK_EXIT_SLOT, not just < FAKE_LIB_SLOT: UAELIB_SLOT,
-        // CONTINUATION_SLOT, and TASK_EXIT_SLOT all sit below FAKE_LIB_SLOT
+        // < LAUNCH_POINT_SLOT, not just < FAKE_LIB_SLOT: UAELIB_SLOT,
+        // CONTINUATION_SLOT, TASK_EXIT_SLOT and the two tc_Launch stubs all
+        // sit below FAKE_LIB_SLOT
         // (MAX_LIBRARY_SLOTS - 2) and are bound via register_fixed_slot,
         // not through this counter -- an unbounded run of ordinary
         // registrations must stop short of all of them, or next_slot could
         // eventually collide with and silently overwrite their entries.
         assert!(
-            slot < TASK_EXIT_SLOT,
+            slot < LAUNCH_POINT_SLOT,
             "LibraryTable: too many registered handlers (max {})",
-            TASK_EXIT_SLOT - 1
+            LAUNCH_POINT_SLOT - 1
         );
         self.next_slot += 1;
 
@@ -2246,6 +2305,20 @@ impl<C: Cpu> ContinuationStack<C> {
         std::mem::take(&mut self.skip_epilogue)
     }
 
+    /// Whether `task` has a trampolined call in progress: a `tc_Switch`
+    /// hook, a software interrupt, a callback into guest code.
+    pub(crate) fn has_pending_for(&self, task: u32) -> bool {
+        self.pending.iter().any(|entry| entry.1 == task)
+    }
+
+    /// Asks the post-dispatch epilogue to leave `pc` and `sp` alone this
+    /// once, for a stub handler that has set them itself and is not one
+    /// whose continuation was pushed by [`Self::trampoline_now`] (the
+    /// `tc_Launch` stubs of [`crate::execlaunch`]).
+    pub(crate) fn skip_epilogue_once(&mut self) {
+        self.skip_epilogue = true;
+    }
+
     /// Arranges for `subroutine_entry` to run next -- via
     /// [`Runtime::run`]'s generic post-dispatch `rts`, see this type's
     /// docs -- and for `continuation` to run, host-side, once that
@@ -2820,7 +2893,12 @@ pub struct DebugLimits<'a> {
 pub fn is_runtime_stub(pc: u32) -> bool {
     matches!(
         pc,
-        EXIT_STUB_ADDR | CONTINUATION_STUB_ADDR | TASK_EXIT_STUB_ADDR | DEFAULT_TRAP_CODE_ADDR
+        EXIT_STUB_ADDR
+            | CONTINUATION_STUB_ADDR
+            | TASK_EXIT_STUB_ADDR
+            | LAUNCH_RETURN_STUB_ADDR
+            | LAUNCH_POINT_STUB_ADDR
+            | DEFAULT_TRAP_CODE_ADDR
     ) || trap_entry_vector(pc).is_some()
 }
 
@@ -3037,6 +3115,11 @@ pub struct Runtime<C: Cpu> {
     /// stays the same from one library call to the next: a changed one
     /// costs the backend a deadline check at its next batch.
     host_break_poll: Option<Instant>,
+    /// When the running task's `tc_Launch` is next called as if exec had
+    /// interrupted and resumed it ([`LAUNCH_TICK`], issue #615).
+    launch_poll: Option<Instant>,
+    /// [`LAUNCH_TICK`], or what a test sets.
+    launch_tick: std::time::Duration,
     /// Opt-in (see [`Self::enable_host_break_folding`]) for whether
     /// [`Self::run`]'s dispatch loop calls
     /// [`exectask::fold_pending_host_break`] on every trap. Defaults to
@@ -3256,6 +3339,7 @@ pub(crate) fn end_command_line(mut line: Vec<u8>) -> Vec<u8> {
 fn commit_task_switch<C: Cpu + 'static>(
     cpu: &mut C,
     mem: &mut C::Memory,
+    heap: &mut GuestHeap,
     tasks: &mut TaskScheduler,
     continuations: &mut ContinuationStack<C>,
     dos: &mut DosState,
@@ -3274,6 +3358,7 @@ fn commit_task_switch<C: Cpu + 'static>(
     tasks.commit(next);
     crate::cpu::restore(cpu, &snapshot);
     mem.write_u32(EXEC_LIBRARY_BASE + EXEC_BASE_THISTASK_OFFSET, next);
+    count_dispatch(mem);
     if let Some(shadow) = mem.shadow_mut() {
         shadow.reset_stack_tracking(sp_lower, sp_upper, snapshot.a[7]);
     }
@@ -3282,17 +3367,13 @@ fn commit_task_switch<C: Cpu + 'static>(
     if incoming_flags & exectask::TF_LAUNCH != 0 {
         let tc_launch = mem.read_u32(next + exectask::TC_LAUNCH_OFFSET);
         if tc_launch != 0 {
-            // See `TaskScheduler::switch_hook_active`'s doc: guarded for
-            // the same reason as `tc_Switch`'s own trampoline below,
-            // just for the incoming task's hook instead of the
-            // outgoing one's.
-            tasks.begin_switch_hook();
+            // Called the way exec's dispatcher calls it, not as a
+            // subroutine (issue #615): see `crate::execlaunch`. Guarded
+            // like `tc_Switch`'s trampoline below (see
+            // `TaskScheduler::switch_hook_active`'s doc), until the
+            // context is restored.
             continuations.set_owner(next);
-            continuations.trampoline_now(cpu, mem, tc_launch, move |ctx| {
-                ctx.tasks.end_switch_hook();
-                crate::cpu::restore(ctx.cpu, &snapshot);
-                Ok(())
-            });
+            crate::execlaunch::enter_tc_launch(cpu, mem, heap, tasks, next, &snapshot, tc_launch);
         }
     }
 }
@@ -3629,6 +3710,24 @@ impl<C: Cpu + 'static> Runtime<C> {
         // stack.
         table.register_fixed_slot(TASK_EXIT_SLOT, exectask::task_exit_stub_handler::<C>);
         mem.write_u16(TASK_EXIT_STUB_ADDR, 0xA000 | TASK_EXIT_SLOT);
+
+        // tc_Launch as exec's dispatcher calls it (issue #615): the stub
+        // the hook returns to, and `ex_LaunchPoint` -- whose address
+        // ExecBase +560 holds, where ixemul's launch_glue reads it.
+        table.register_fixed_slot(
+            LAUNCH_RETURN_SLOT,
+            crate::execlaunch::launch_return_stub_handler::<C>,
+        );
+        mem.write_u16(LAUNCH_RETURN_STUB_ADDR, 0xA000 | LAUNCH_RETURN_SLOT);
+        table.register_fixed_slot(
+            LAUNCH_POINT_SLOT,
+            crate::execlaunch::launch_point_stub_handler::<C>,
+        );
+        mem.write_u16(LAUNCH_POINT_STUB_ADDR, 0xA000 | LAUNCH_POINT_SLOT);
+        mem.write_u32(
+            EXEC_LIBRARY_BASE + crate::execlaunch::EXEC_BASE_LAUNCHPOINT_OFFSET,
+            LAUNCH_POINT_STUB_ADDR,
+        );
 
         // AbsExecBase: guest address 4 holds EXEC_LIBRARY_BASE, the
         // pointer real startup code reads via `move.l 4,a6`. Written
@@ -4018,6 +4117,8 @@ impl<C: Cpu + 'static> Runtime<C> {
             devices,
             disks: crate::scsidev::ScsiDevice::new(),
             quantum_end: None,
+            launch_poll: None,
+            launch_tick: LAUNCH_TICK,
             host_break_poll: None,
             host_break_folding: false,
             stack_report_enabled: false,
@@ -5575,6 +5676,95 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.table.call_counts()
     }
 
+    /// Whether the running task has a `tc_Launch` to call
+    /// ([`LAUNCH_TICK`]) and none is in progress.
+    fn running_task_wants_launch(&self) -> bool {
+        // The flag first: almost no task has one, and this runs at every call.
+        self.mem.read_u8(self.task + exectask::TC_FLAGS) & exectask::TF_LAUNCH != 0
+            && self.mem.read_u32(self.task + exectask::TC_LAUNCH_OFFSET) != 0
+            && self.tasks.launch_in_flight().is_none()
+            && !self.tasks.switch_hook_in_flight()
+    }
+
+    /// Whether the running task is inside a `Supervisor()` routine whose frame
+    /// is still on its stack ([`TaskScheduler::in_supervisor_routine`]).
+    fn in_supervisor_routine(&mut self) -> bool {
+        let supervisor = self.cpu.sr() & 0x2000 != 0;
+        let sp = self.cpu.address_register(AddressRegister(7));
+        self.tasks.in_supervisor_routine(supervisor, sp)
+    }
+
+    /// Whether it is time to call the running task's `tc_Launch` as if exec
+    /// had interrupted and resumed it ([`LAUNCH_TICK`]).
+    fn launch_is_due(&mut self) -> bool {
+        if !self.running_task_wants_launch()
+            || self.continuations.has_pending_for(self.task)
+            || self.in_supervisor_routine()
+        {
+            self.launch_poll = None;
+            return false;
+        }
+        let now = Instant::now();
+        let due = *self.launch_poll.get_or_insert(now + self.launch_tick);
+        if now < due {
+            return false;
+        }
+        self.launch_poll = None;
+        true
+    }
+
+    /// Calls the running task's `tc_Launch` as exec's dispatcher would on
+    /// resuming it after an interruption ([`LAUNCH_TICK`]), at the library
+    /// call whose trap at `pc` was just taken: the task resumes at `pc`, so the
+    /// call is made after the hook, with the registers it had.
+    ///
+    /// Taken at a call, never between arbitrary instructions: real exec does
+    /// not switch a task that is in supervisor mode, and nothing here tells a
+    /// `Supervisor()` routine from the code that called it. A call is made
+    /// from the ordinary code, and a task that makes none for a long time
+    /// is not interrupted.
+    fn relaunch_at_call(&mut self, pc: u32) {
+        let tc_launch = self.mem.read_u32(self.task + exectask::TC_LAUNCH_OFFSET);
+        let mut snapshot = crate::cpu::capture(&self.cpu);
+        snapshot.pc = pc;
+        // exec's dispatcher ran to resume the task.
+        count_dispatch(&mut self.mem);
+        crate::execlaunch::enter_tc_launch(
+            &mut self.cpu,
+            &mut self.mem,
+            &mut self.heap,
+            &mut self.tasks,
+            self.task,
+            &snapshot,
+            tc_launch,
+        );
+    }
+
+    /// Test hook: [`LAUNCH_TICK`] shortened.
+    #[cfg(test)]
+    pub(crate) fn set_launch_tick(&mut self, tick: std::time::Duration) {
+        self.launch_tick = tick;
+    }
+
+    /// Test hook: whether a `tc_Launch` call (or any switch hook) is in
+    /// flight.
+    #[cfg(test)]
+    pub(crate) fn launch_in_flight(&self) -> bool {
+        self.tasks.launch_in_flight().is_some() || self.tasks.switch_hook_in_flight()
+    }
+
+    /// Ends the `tc_Launch` call in flight if the task has left supervisor
+    /// mode since it started (issue #615): `ixemul`'s signal delivery
+    /// leaves `tc_Launch` by an `RTE` to the handler, in user mode, and never
+    /// returns to the stubs that would end it. exec's dispatcher is done by
+    /// then, so a task running its handler can be switched out like any
+    /// other. See [`crate::execlaunch`]'s "Limits".
+    fn settle_launch(&mut self) {
+        if self.tasks.launch_in_flight().is_some() && self.cpu.sr() & 0x2000 == 0 {
+            self.tasks.end_launch();
+        }
+    }
+
     /// Applies a switch [`TaskScheduler::block_current_on_signal`]/
     /// [`TaskScheduler::yield_to_ready`]/[`TaskScheduler::
     /// terminate_current`] has already decided on (issue #121), honoring
@@ -5630,6 +5820,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                         commit_task_switch(
                             ctx.cpu,
                             ctx.mem,
+                            ctx.heap,
                             ctx.tasks,
                             ctx.continuations,
                             ctx.dos,
@@ -5644,6 +5835,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         commit_task_switch(
             &mut self.cpu,
             &mut self.mem,
+            &mut self.heap,
             &mut self.tasks,
             &mut self.continuations,
             &mut self.dos,
@@ -6222,19 +6414,30 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // `PA_SOFTINT` reply port) runs at the next library
                     // call, as one queued by any other host-side
                     // completion does.
+                    self.settle_launch();
                     self.timers.fire_due(&mut self.mem, &mut self.tasks);
                     if self.host_break_folding {
                         exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
                     }
                     let quantum_over = self.quantum_end.is_some_and(|end| Instant::now() >= end);
+                    // Not out of a `Supervisor()` routine, as real exec
+                    // does not (`TaskScheduler::in_supervisor_routine`):
+                    // the task keeps the CPU and starts a new slice. Left
+                    // over instead, the next stop would switch it out the
+                    // instant the routine ends, and `ixemul` then reached
+                    // `tc_Launch` in a state exec never gives it (seen as
+                    // about one run in six failing, against none).
+                    let in_routine = self.in_supervisor_routine();
                     if quantum_over {
                         self.quantum_end = None;
                     }
-                    if self.tasks.preempt_if_ready_outranks_or_ties(
-                        &self.cpu,
-                        &self.mem,
-                        quantum_over,
-                    ) {
+                    if !in_routine
+                        && self.tasks.preempt_if_ready_outranks_or_ties(
+                            &self.cpu,
+                            &self.mem,
+                            quantum_over,
+                        )
+                    {
                         self.apply_pending_task_switch();
                     }
                     handled_trap = false;
@@ -6251,6 +6454,19 @@ impl<C: Cpu + 'static> Runtime<C> {
                     });
                 }
                 StopReason::Trap(info) => {
+                    self.settle_launch();
+                    // A task with a `tc_Launch` has it called as if exec had
+                    // interrupted and resumed it, at its next library call
+                    // once `LAUNCH_TICK` is up: see `relaunch_at_call`.
+                    if debug.is_none()
+                        && matches!(info.kind, TrapKind::ALine { .. })
+                        && !is_runtime_stub(info.pc)
+                        && self.launch_is_due()
+                    {
+                        self.relaunch_at_call(info.pc);
+                        handled_trap = false;
+                        continue;
+                    }
                     self.trap_pc = info.pc;
                     queued_before_trap = self.mem.shadow().map(|s| s.new_sites_len());
                     // The stub's trap has run: remove the extra
@@ -6429,8 +6645,9 @@ impl<C: Cpu + 'static> Runtime<C> {
 
                     // A continuation just ran that was pushed via
                     // `ContinuationStack::trampoline_now` (issue #237's
-                    // task-switch commit, possibly chained into a
-                    // `tc_Launch` call) -- it already set `pc`/`sp` to
+                    // task-switch commit after a `tc_Switch` call), or one
+                    // of the `tc_Launch` stubs ([`crate::execlaunch`]) --
+                    // it already set `pc`/`sp` to
                     // the exact correct resume state itself, so there is
                     // nothing left on the guest stack for the generic
                     // epilogue below to correctly pop. Unlike the check

@@ -470,7 +470,31 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   incoming task's `tc_Launch` (`tc_Flags`' `TF_SWITCH`/`TF_LAUNCH`) are
   called on every switch, as real guest subroutines, matching real
   `exec.library` — real thread-local storage and newlib's per-task
-  `errno` rely on this. A task's FPU registers (`FP0`-`FP7`, `FPCR`,
+  `errno` rely on this. `tc_Launch` is called as exec's dispatcher calls
+  it, which `ixemul.library` needs to deliver its signals (a `SIGCHLD`
+  handler, say): in supervisor mode, on a supervisor stack of its own
+  with the two return addresses of the dispatcher's `jsr`s, with `A3` =
+  the task, `A4` = `ex_LaunchPoint` (the address at `ExecBase` +560),
+  `A5` = `tc_Launch`, and the task's context in a frame at `tc_SPReg`.
+  A hook can build another frame and leave through `ex_LaunchPoint`
+  with `A5` pointing at it, which resumes the task there, as `ixemul`
+  does to run a handler. The frame is the layout measured on Kickstart 3.1
+  for the 68020 and the 68040/68060 (`[PC][SR][D0-D7/A0-A6]`, and a null FPU
+  save frame in front of it on the 68040/68060); a frame with FPU
+  state in it is not supported and stops the run. `ExecBase.DispCount`
+  counts the dispatches, `tc_TDNestCnt`/`tc_IDNestCnt` hold the task's
+  `Forbid`/`Disable` nesting for the hook (-1 outside them), and a task that
+  has a `tc_Launch` has it called at its first library call after a tenth of
+  a second, as on a real machine, where other tasks interrupt a running one
+  about that often (19 calls in 2 s measured on an A4000): that is when a
+  signal that became pending while it ran is delivered, and the call is made
+  after the hook. A task that makes no call is not interrupted, and none is
+  switched out of a `Supervisor()` routine before its `RTE`, as on exec. A
+  task still runs in the CPU's supervisor state, so `ixemul`'s own test for
+  it (it forces a task switch after a signal to itself only from user mode)
+  says it is in supervisor mode, and a signal a program sends to itself is
+  delivered at the next of those calls rather than before the call returns.
+  A task's FPU registers (`FP0`-`FP7`, `FPCR`,
   `FPSR`, `FPIAR`) are saved and restored across a switch too, and an
   exiting task's `tc_Switch` runs before its `struct Process` and stack
   are freed.

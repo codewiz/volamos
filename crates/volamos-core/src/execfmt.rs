@@ -453,6 +453,17 @@ fn supervisor_handler<C: Cpu + 'static>(
     let caller_sp = sp.wrapping_add(4);
     ctx.cpu.set_address_register(AddressRegister(7), caller_sp);
     ctx.cpu.push_exception_frame(ctx.mem, return_pc);
+    // Real exec does not switch a task out of supervisor mode: note where the
+    // frame is, so the scheduler can tell a task inside the routine from one
+    // that is not (`TaskScheduler::in_supervisor_routine`).
+    let frame = ctx.cpu.address_register(AddressRegister(7));
+    let frame_size = if ctx.cpu.cpu_type() == crate::backend::CpuType::M68000 {
+        6
+    } else {
+        8
+    };
+    ctx.tasks
+        .begin_supervisor_routine(ctx.current_task, frame, frame_size);
     // The post-dispatch `rts` enters the routine, on top of the frame.
     let sp = ctx.cpu.address_register(AddressRegister(7)).wrapping_sub(4);
     ctx.cpu.set_address_register(AddressRegister(7), sp);

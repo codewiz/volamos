@@ -121,14 +121,16 @@
 //! actually happens, called by `crate::dispatch`'s switch-completion
 //! logic only once the outgoing task's `tc_Switch` (if any) has
 //! already run to completion on the outgoing task's own identity.
-//! `tc_Launch` runs the other way around: after `commit`, on the
-//! incoming task's newly-restored registers, with its real resume `pc`
-//! stashed in the trampoline's continuation closure and restored once
-//! `tc_Launch` itself returns.
+//! `tc_Launch` runs the other way around: after `commit`, as exec's
+//! dispatcher calls it (issue #615, `crate::execlaunch`): the task's
+//! registers are written as a context frame on its stack, `tc_SPReg` points
+//! at it, and `tc_Launch` returns to the stubs that restore the task from
+//! that frame (or leaves through `ex_LaunchPoint` with another).
 
-use crate::cpu::{Cpu, RegisterSnapshot};
+use crate::cpu::{Cpu, FpuState, RegisterSnapshot};
 use crate::memory::AddressSpace;
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 /// Why a known, non-running task isn't running right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +220,32 @@ struct TaskRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deadlock;
 
+/// A `tc_Launch` call that has been started and not yet finished
+/// ([`crate::execlaunch`]): the task it is for, where its context frame is,
+/// and where its context frame is.
+#[derive(Debug, Clone)]
+pub struct LaunchInFlight {
+    /// The task getting the CPU.
+    pub task: u32,
+    /// The context frame on that task's stack, `tc_SPReg` while the hook
+    /// runs.
+    pub frame: u32,
+}
+
+/// A `Supervisor()` routine that has been entered and whose exception frame
+/// has not been popped yet ([`TaskScheduler::begin_supervisor_routine`]).
+#[derive(Debug, Clone, Copy)]
+pub struct SupervisorRoutine {
+    /// The task that called `Supervisor()`.
+    pub task: u32,
+    /// Where the exception frame it will `RTE` through sits.
+    pub frame: u32,
+    /// The frame's size: 6 bytes on a 68000, 8 later.
+    pub size: u32,
+    /// When it was entered.
+    pub since: Instant,
+}
+
 /// Owns every task this runtime knows about except the one currently
 /// running (whose registers are simply whatever's live in the actual
 /// [`Cpu`] -- there would be nothing meaningful to store here for it
@@ -267,6 +295,17 @@ pub struct TaskScheduler {
     /// [`Self::yield_to_ready`]/[`Self::terminate_current`] instead of
     /// letting that happen.
     switch_hook_active: bool,
+    /// The `tc_Launch` call in flight, if one is: see [`LaunchInFlight`].
+    launch: Option<LaunchInFlight>,
+    /// Each task's FPU registers, kept with the address of the context frame
+    /// they go back with ([`Self::save_launch_fpu`]).
+    launch_fpu: BTreeMap<u32, (u32, FpuState)>,
+    /// The `Supervisor()` routine the running task is inside, if any: see
+    /// [`Self::in_supervisor_routine`].
+    supervisor_routine: Option<SupervisorRoutine>,
+    /// The guest address of the supervisor stack `tc_Launch` hooks run on,
+    /// allocated at the first one ([`crate::execlaunch`]).
+    launch_stack: Option<u32>,
     /// Set by [`Self::terminate_current`] until the switch it staged is
     /// committed: the task losing the CPU has exited and its `struct
     /// Process` and stack are already freed, so the caller must not read
@@ -397,6 +436,10 @@ impl TaskScheduler {
             others: BTreeMap::new(),
             pending_restore: None,
             switch_hook_active: false,
+            launch: None,
+            launch_fpu: BTreeMap::new(),
+            supervisor_routine: None,
+            launch_stack: None,
             exiting: false,
             yield_requested: false,
             reschedule_requested: None,
@@ -655,6 +698,107 @@ impl TaskScheduler {
     /// Clears what [`Self::begin_switch_hook`] set.
     pub fn end_switch_hook(&mut self) {
         self.switch_hook_active = false;
+    }
+
+    /// Records that `task`'s `tc_Launch` is being called with its context
+    /// frame at `frame` ([`crate::execlaunch`]), and marks the switch hook
+    /// in flight like [`Self::begin_switch_hook`].
+    pub fn begin_launch(&mut self, task: u32, frame: u32) {
+        self.switch_hook_active = true;
+        self.launch = Some(LaunchInFlight { task, frame });
+    }
+
+    /// Records that `task` has entered a `Supervisor()` routine with its
+    /// exception frame at `frame`.
+    pub fn begin_supervisor_routine(&mut self, task: u32, frame: u32, size: u32) {
+        self.supervisor_routine = Some(SupervisorRoutine {
+            task,
+            frame,
+            size,
+            since: Instant::now(),
+        });
+    }
+
+    /// Whether the running task is still inside the `Supervisor()` routine it
+    /// entered, given its stack pointer `sp` and whether it is in supervisor
+    /// mode: real exec does not switch a task out of supervisor mode, and a
+    /// task here is always in supervisor mode, so this is how a routine that
+    /// has not yet done its `RTE` is told from the code that called it.
+    ///
+    /// It is inside until the frame is popped (the stack pointer reaches the
+    /// frame's end), it leaves supervisor mode (an `RTE` to user mode, which
+    /// is how a routine that rewrites its frame, like `ixemul`'s `longjmp`,
+    /// leaves), or has been in for a tenth of a second, which no routine
+    /// takes: one that left some other way. The record is dropped at any of
+    /// those.
+    pub fn in_supervisor_routine(&mut self, supervisor_mode: bool, sp: u32) -> bool {
+        let Some(routine) = self.supervisor_routine else {
+            return false;
+        };
+        let inside = routine.task == self.current
+            && supervisor_mode
+            && sp < routine.frame.wrapping_add(routine.size)
+            && routine.since.elapsed() < std::time::Duration::from_millis(100);
+        if !inside {
+            self.supervisor_routine = None;
+        }
+        inside
+    }
+
+    /// The running task's `tc_TDNestCnt` and `tc_IDNestCnt` as real exec
+    /// holds them: -1 when not in `Forbid()`/`Disable()`, the nesting depth
+    /// minus one otherwise. See [`crate::execlaunch`]'s doc for who reads
+    /// them.
+    pub fn nest_counts(&self) -> (i8, i8) {
+        let count = |depth: u32| (depth as i32 - 1).clamp(-1, 127) as i8;
+        (count(self.forbid_nest), count(self.softints.disabled))
+    }
+
+    /// The base of the supervisor stack for `tc_Launch` hooks, if one has
+    /// been allocated.
+    pub fn launch_stack(&self) -> Option<u32> {
+        self.launch_stack
+    }
+
+    /// Records the supervisor stack for `tc_Launch` hooks.
+    pub fn set_launch_stack(&mut self, base: u32) {
+        self.launch_stack = Some(base);
+    }
+
+    /// The `tc_Launch` call in flight, if any.
+    pub fn launch_in_flight(&self) -> Option<&LaunchInFlight> {
+        self.launch.as_ref()
+    }
+
+    /// Ends the `tc_Launch` call in flight, returning what was recorded for
+    /// it and clearing the switch-hook guard it set.
+    pub fn end_launch(&mut self) -> Option<LaunchInFlight> {
+        // Only the guard this launch set: a `tc_Switch` hook may be in flight
+        // when a guest jumps through `ex_LaunchPoint` for its own reasons.
+        let launch = self.launch.take();
+        if launch.is_some() {
+            self.switch_hook_active = false;
+        }
+        launch
+    }
+
+    /// Keeps `task`'s FPU registers for the context frame at `frame`, to be
+    /// put back when that frame is restored ([`Self::take_launch_fpu`]), which
+    /// may be after the launch itself is over (`ixemul` runs a handler first).
+    pub fn save_launch_fpu(&mut self, task: u32, frame: u32, fpu: FpuState) {
+        self.launch_fpu.insert(task, (frame, fpu));
+    }
+
+    /// The FPU registers kept for `task`'s frame at `frame`, if that is the
+    /// frame they belong to.
+    pub fn take_launch_fpu(&mut self, task: u32, frame: u32) -> Option<FpuState> {
+        match self.launch_fpu.get(&task) {
+            Some(&(f, fpu)) if f == frame => {
+                self.launch_fpu.remove(&task);
+                Some(fpu)
+            }
+            _ => None,
+        }
     }
 
     /// Whether `task` is a known *non-running* task (created via
@@ -1571,5 +1715,69 @@ mod tests {
         assert!(tasks.is_exiting());
         switch_now(&mut tasks);
         assert!(!tasks.is_exiting(), "committing the switch clears it");
+    }
+
+    #[test]
+    fn a_task_is_inside_a_supervisor_routine_until_its_frame_is_popped_or_it_leaves() {
+        let mut tasks = TaskScheduler::new(0x1000);
+        // No routine entered: not inside.
+        assert!(!tasks.in_supervisor_routine(true, 0x2000));
+        // The frame is 8 bytes at 0x1F00 (a 68020): inside while the stack
+        // pointer is below its end, whatever the routine pushes.
+        tasks.begin_supervisor_routine(0x1000, 0x1F00, 8);
+        assert!(tasks.in_supervisor_routine(true, 0x1F00));
+        assert!(tasks.in_supervisor_routine(true, 0x1EF0));
+        // The RTE popped it: out, and the record is gone.
+        assert!(!tasks.in_supervisor_routine(true, 0x1F08));
+        assert!(!tasks.in_supervisor_routine(true, 0x1F00));
+        // An RTE to user mode with a stack of its own (a longjmp) is out
+        // too, though the stack pointer is nowhere near the frame.
+        tasks.begin_supervisor_routine(0x1000, 0x1F00, 8);
+        assert!(!tasks.in_supervisor_routine(false, 0x1800));
+        assert!(!tasks.in_supervisor_routine(true, 0x1F00));
+        // Another task's routine does not hold this one.
+        tasks.begin_supervisor_routine(0x2000, 0x1F00, 8);
+        assert!(!tasks.in_supervisor_routine(true, 0x1F00));
+    }
+
+    #[test]
+    fn a_supervisor_routine_that_never_returns_is_dropped_after_a_while() {
+        let mut tasks = TaskScheduler::new(0x1000);
+        tasks.begin_supervisor_routine(0x1000, 0x1F00, 8);
+        tasks.supervisor_routine.as_mut().unwrap().since =
+            Instant::now() - std::time::Duration::from_millis(150);
+        assert!(!tasks.in_supervisor_routine(true, 0x1F00));
+    }
+
+    #[test]
+    fn ending_a_launch_that_is_not_in_flight_leaves_another_switch_hook_alone() {
+        let mut tasks = TaskScheduler::new(0x1000);
+        tasks.begin_switch_hook(); // a tc_Switch hook
+        assert!(tasks.end_launch().is_none());
+        assert!(
+            tasks.switch_hook_in_flight(),
+            "tc_Switch is still in flight"
+        );
+        tasks.begin_launch(0x1000, 0x2000);
+        assert!(tasks.end_launch().is_some());
+        assert!(!tasks.switch_hook_in_flight());
+    }
+
+    #[test]
+    fn a_tasks_fpu_registers_are_kept_for_the_frame_they_go_back_with() {
+        let mut tasks = TaskScheduler::new(0x1000);
+        let fpu = FpuState {
+            fpcr: 0x1234,
+            ..FpuState::default()
+        };
+        tasks.save_launch_fpu(0x1000, 0x2000, fpu);
+        // Not another frame's, and not another task's.
+        assert!(tasks.take_launch_fpu(0x1000, 0x2004).is_none());
+        assert!(tasks.take_launch_fpu(0x3000, 0x2000).is_none());
+        assert_eq!(tasks.take_launch_fpu(0x1000, 0x2000), Some(fpu));
+        assert!(
+            tasks.take_launch_fpu(0x1000, 0x2000).is_none(),
+            "taken once"
+        );
     }
 }

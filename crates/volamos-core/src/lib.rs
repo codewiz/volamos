@@ -53,6 +53,7 @@ pub mod execchunk;
 pub mod execfmt;
 pub mod execint;
 pub mod execio;
+pub mod execlaunch;
 pub mod execlib;
 pub mod execlist;
 pub mod execmem;
