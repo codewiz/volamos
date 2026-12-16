@@ -3345,18 +3345,33 @@ mod tests {
     }
 
     #[test]
-    fn the_fetch_stall_hook_does_not_move_other_models() {
-        // The crate documents that 020/030/060 ignore the reported stall
-        // (they select a cached/uncached table case from residency
-        // themselves). Compared against a zero fill cost, not against no
+    fn the_fetch_stall_hook_moves_the_68020_and_68030_but_not_the_68060() {
+        // m68k 0.19.0: the 68020 and 68030 models add the reported fetch
+        // stall too (it is for the wait states of a slow bus on top of the
+        // cached/uncached table case they pick from residency), where
+        // 0.18's documented only the 68040 doing so. The 68060 still
+        // ignores it. Compared against a zero fill cost, not against no
         // model at all: installing the 16-byte-line cache changes what
         // those models see as resident, which is a separate effect from
-        // the stall value this checks is ignored.
-        for cpu in [CpuType::M68020, CpuType::M68030, CpuType::M68060] {
-            assert_eq!(
+        // the stall value.
+        //
+        // The CLI installs the fill cost for the 68040 family alone
+        // (`enable_fetch_stall_for_cpu`), so this is not reachable from the
+        // flags: a 68020/68030 never has a stall reported.
+        assert_eq!(
+            nop_run_cycles(CpuType::M68060, 64, Some(0.0)),
+            nop_run_cycles(CpuType::M68060, 64, Some(10.0)),
+            "M68060"
+        );
+        for cpu in [CpuType::M68020, CpuType::M68030] {
+            let (base, billed) = (
                 nop_run_cycles(cpu, 64, Some(0.0)),
                 nop_run_cycles(cpu, 64, Some(10.0)),
-                "{cpu:?}"
+            );
+            assert_eq!(
+                billed - base,
+                90,
+                "{cpu:?}: 9 line fills at 10 clocks, got {base} -> {billed}"
             );
         }
     }

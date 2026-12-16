@@ -2493,7 +2493,9 @@ fn check_mem_wait_clock_mhz(
 /// 4 KiB, four-way set-associative, 16-byte-line instruction cache --
 /// because pricing a fill needs a real line, not the 4-byte residency
 /// approximation the other models use. A no-op for every other part
-/// (the crate's 020/030/060 models take cache residency themselves) and
+/// (the crate's 020/030/060 models take cache residency themselves, and
+/// since m68k 0.19 the 020/030 would add a reported stall as bus wait
+/// states, which a line-fill cost is not) and
 /// without both flags: the fill cost is `--mem-wait`'s read-line figure,
 /// so without it there is nothing to charge, and `--cache` stays the
 /// residency-only model it was.
@@ -6781,6 +6783,37 @@ mod tests {
         parse_mem_wait("a3640")
             .expect("preset")
             .in_clocks(Some(25.0))
+    }
+
+    #[test]
+    fn the_fetch_fill_cost_is_installed_for_the_68040_family_alone() {
+        // m68k 0.19's 68020 and 68030 would add a reported stall as bus wait
+        // states, which a 16-byte line fill is not: only the 68040 family
+        // (the one whose table assumes every fetch hits) gets the cost, and
+        // only with both --cache and --mem-wait.
+        let installed = |cpu, cache, model: Option<MemWaitModel>| {
+            let mut mem = FlatMemory::new(4096);
+            enable_fetch_stall_for_cpu(&mut mem, cpu, cache, model);
+            mem.fetch_fill_clocks() > 0.0
+        };
+        for cpu in [CpuType::M68040, CpuType::M68LC040, CpuType::M68EC040] {
+            assert!(installed(cpu, true, Some(a3640_model())), "{cpu:?}");
+            assert!(
+                !installed(cpu, false, Some(a3640_model())),
+                "{cpu:?}: no --cache"
+            );
+            assert!(!installed(cpu, true, None), "{cpu:?}: no --mem-wait");
+        }
+        for cpu in [
+            CpuType::M68000,
+            CpuType::M68020,
+            CpuType::M68EC020,
+            CpuType::M68030,
+            CpuType::M68EC030,
+            CpuType::M68060,
+        ] {
+            assert!(!installed(cpu, true, Some(a3640_model())), "{cpu:?}");
+        }
     }
 
     #[test]

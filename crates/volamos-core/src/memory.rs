@@ -1614,9 +1614,12 @@ impl FlatMemory {
     ///
     /// Only meaningful on the 68040 family: the crate's other timing
     /// models select a cached or uncached table case from fetch
-    /// residency themselves and ignore the stall value. That is also why
-    /// this exists beside [`Self::enable_icache`] instead of changing
-    /// it: those models want [`IcacheModel`]'s 4-byte "lines" (a
+    /// residency themselves. The 68060 ignores the stall value; since
+    /// m68k 0.19 the 68020 and 68030 add it as the wait states of a slow
+    /// bus, which a line fill is not, so it is not installed for them.
+    ///
+    /// This exists beside [`Self::enable_icache`] instead of changing
+    /// it because those models want [`IcacheModel`]'s 4-byte "lines" (a
     /// residency approximation), while pricing a *fill* needs the real
     /// 16-byte line -- charging 32.6 clocks per longword would
     /// overcharge a sequential fetch stream fourfold, the same error
@@ -1630,6 +1633,12 @@ impl FlatMemory {
     ) {
         self.icache = Some(IcacheModel::new(size_bytes, line_bytes, ways));
         self.fetch_fill_clocks = fill_clocks;
+    }
+
+    /// The clocks each instruction-cache line fill is billed
+    /// ([`Self::enable_fetch_stall`]); `0.0` when none is installed.
+    pub fn fetch_fill_clocks(&self) -> f64 {
+        self.fetch_fill_clocks
     }
 
     /// Installs the modeled data cache and memory latency
