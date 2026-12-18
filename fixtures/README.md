@@ -1501,6 +1501,16 @@ Exits 0 if each `Write` returned its own length, 10 otherwise. Used by
 `crates/volamos/tests/term_e2e.rs` with `--term-escapes` and
 `--term-charset`.
 
+## Public-port fixture: `publicports`
+
+`AddPort`, `FindPort` and `RemPort` (issue #629, ARI's server asks `FindPort` whether
+it is already running): two ports of one name at different priorities and one of another,
+what `FindPort` returns for each (the higher priority first, case-sensitive), a message
+`PutMsg`'d to a port found by name, a lookup from a second process, and the lookups
+after each `RemPort`. Prints one line per step, the same on a real Kickstart 3.1.
+Source of truth: `publicports.c`, built with m68k-amigaos-gcc by
+`fixtures/build_publicports.sh`. Used by `crates/volamos/tests/publicports_e2e.rs`.
+
 ## Guest-handler fixture: `guesthandler`
 
 A program that is the DOS handler for a `FileHandle` of its own (issue

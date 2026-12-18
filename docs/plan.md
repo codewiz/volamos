@@ -683,8 +683,9 @@ above. Stage commits:
   (guest code that walks the structures itself sees real-AmigaOS bytes);
   single-threaded `CreateMsgPort`/`DeleteMsgPort`/`PutMsg`/`GetMsg`/
   `ReplyMsg` (non-blocking `GetMsg`, no signaling). `AddPort`/`RemPort`/
-  `FindPort` are minimal (no public port registry; `FindPort` returns
-  NULL) per the fixed "no cross-process IPC" non-goal. `init_list_header`
+  `FindPort` were minimal here (no public port registry; `FindPort` returned
+  NULL, per the fixed "no cross-process IPC" non-goal); a real public port
+  list followed with issue #629. `init_list_header`
   is the public `NewList` equivalent.
 - **T19 (`3fb371a`)** — `exectask.rs`: a real 92-byte guest `struct
   Task` allocated at `Runtime::new` time (guest memory is the sole
@@ -803,7 +804,7 @@ end-to-end test).
 
 Known deviations/deferrals, all documented in-module: no
 `MemHeader`/`MemChunk` guest structures (flat allocator, per plan); no
-public message-port registry (`FindPort` → NULL); signal exceptions
+public message-port registry (`FindPort` → NULL; since added, #629); signal exceptions
 (`SetExcept`) tracked but never delivered; stack/host-break checks
 happen at library-call granularity only; `NewStackSwap` and
 `System()` I/O-redirection tags unimplemented pending corpus need.

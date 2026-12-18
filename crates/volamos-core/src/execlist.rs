@@ -100,22 +100,24 @@
 //! signal the reply port too, so a client may `Wait` on its bit as well
 //! as `WaitPort`.
 //!
-//! # `AddPort`/`RemPort`/`FindPort`: no public port registry
+//! # `AddPort`/`RemPort`/`FindPort`: the public port list
 //!
-//! Real `AddPort`/`RemPort` maintain Exec's own private, priority-ordered
-//! public port list (keyed by `mp_Node.ln_Name`), which `FindPort` then
-//! searches by name. This module takes the explicitly-sanctioned minimal
-//! fallback (see `docs/plan.md`'s task description for this stage): no
-//! host- or guest-side public port list is maintained at all.
-//! [`add_port_handler`] only sets `ln_Type` = [`NT_MSGPORT`] on the port
-//! (matching what real `AddPort` does to the node before enqueueing it) so
-//! a guest that inspects its own port's type sees the right value;
-//! [`rem_port_handler`] is a pure no-op; [`find_port_handler`] always
-//! returns `NULL`, as if the name were never found -- documented,
-//! acceptable behavior per the task brief for single-threaded CLI tools
-//! that don't rely on cross-process port discovery (explicitly out of
-//! scope: `docs/plan.md`'s "Out of scope" section already rules out
-//! "cross-process IPC/message-port bridging").
+//! `AddPort` puts a port on `ExecBase.PortList` (at the real offset, so
+//! guest code may walk it), ordered by `ln_Pri` like every other exec
+//! list, and `FindPort` searches it by name (`ln_Name`, case-sensitive,
+//! first match) -- the rendezvous a program such as a server uses to see
+//! whether another instance of itself is running. Once, this was a
+//! minimal stand-in (`FindPort` always returned `NULL`), on the reasoning
+//! that a single-process CLI runtime has no one to find; with several
+//! tasks in one run (`CreateNewProc`, `SystemTagList` with `SYS_Asynch`) a
+//! program and its own background server do rendezvous, so the list is
+//! real. `AddPort` also initializes the port's message list, as the
+//! autodoc says ("automatically handled by AddPort()"). `RemPort` takes
+//! the port off only if it is on the list, so a second `RemPort` (or one
+//! of a port never added) leaves the list alone where real exec would
+//! corrupt it. The ports this runtime makes itself (a process's
+//! `pr_MsgPort`, the file system handler's) are not public and are not
+//! on the list.
 
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{
@@ -799,24 +801,72 @@ fn delete_io_request_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
         })
 }
 
-/// `AddPort` (LVO -354): see the module docs' "no public port registry"
-/// section -- sets `ln_Type` to [`NT_MSGPORT`] (matching what real
-/// `AddPort` does to the node before enqueueing it) but doesn't maintain
-/// any actual searchable port list.
+/// Guest address of `ExecBase.PortList`.
+const PORT_LIST_ADDR: u32 = EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_PORTLIST_OFFSET;
+
+/// `AddPort`'s work: makes `port` a `NT_MSGPORT`, initializes its message
+/// list (autodoc: "This is automatically handled by AddPort()") and
+/// enqueues it by priority on `list`.
+pub(crate) fn add_port_impl<M: AddressSpace>(mem: &mut M, list: u32, port: u32) {
+    // A port already on the list stays as it is: enqueueing it again would
+    // link the node to itself, and re-initializing its message list would
+    // drop what is queued on it. (Real exec corrupts the list here.)
+    if is_on_list(mem, list, port) {
+        return;
+    }
+    mem.write_u8(port + LN_TYPE, NT_MSGPORT);
+    init_list_header(mem, port + MP_MSGLIST);
+    enqueue_impl(mem, list, port);
+}
+
+/// Whether `node` is on `list`.
+fn is_on_list<M: AddressSpace>(mem: &M, list: u32, node: u32) -> bool {
+    let mut at = mem.read_u32(list + LH_HEAD);
+    for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
+        let succ = mem.read_u32(at.wrapping_add(LN_SUCC));
+        if succ == 0 {
+            return false;
+        }
+        if at == node {
+            return true;
+        }
+        at = succ;
+    }
+    false
+}
+
+/// `RemPort`'s work: takes `port` off `list` if it is on it, and says
+/// whether it was. Real exec unlinks blindly, which corrupts the list for a
+/// port that is not on it; the walk costs a few reads.
+pub(crate) fn rem_port_impl<M: AddressSpace>(mem: &mut M, list: u32, port: u32) -> bool {
+    if !is_on_list(mem, list, port) {
+        return false;
+    }
+    remove_impl(mem, port);
+    true
+}
+
+/// `AddPort` (LVO -354, `A1` = port): see the module docs' "public port
+/// list" section.
 fn add_port_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let port = ctx.cpu.address_register(AddressRegister(1));
-    ctx.mem.write_u8(port + LN_TYPE, NT_MSGPORT);
+    add_port_impl(ctx.mem, PORT_LIST_ADDR, port);
     Ok(())
 }
 
-/// `RemPort` (LVO -360): a no-op -- see the module docs.
-fn rem_port_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+/// `RemPort` (LVO -360, `A1` = port).
+fn rem_port_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let port = ctx.cpu.address_register(AddressRegister(1));
+    rem_port_impl(ctx.mem, PORT_LIST_ADDR, port);
     Ok(())
 }
 
-/// `FindPort` (LVO -390): always returns `NULL` -- see the module docs.
+/// `FindPort` (LVO -390, `A1` = name): `D0` = the first public port of
+/// that name, or `NULL`.
 fn find_port_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    ctx.cpu.set_data_register(DataRegister(0), 0);
+    let name = read_c_string(ctx.mem, ctx.cpu.address_register(AddressRegister(1)));
+    let port = find_name_impl(ctx.mem, PORT_LIST_ADDR, &name);
+    ctx.cpu.set_data_register(DataRegister(0), port);
     Ok(())
 }
 
@@ -1456,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn find_port_always_returns_null() {
+    fn find_port_of_an_unknown_name_returns_null() {
         let mut words = Vec::new();
         words.push(move_imm_to_a(1)); // A1 = some name pointer (content irrelevant)
         words.push((TRAP_TABLE_END >> 16) as u16);
@@ -1470,47 +1520,89 @@ mod tests {
         assert_eq!(code, 0);
     }
 
+    /// A name, a priority and a message list's worth of bytes at `addr`.
+    fn make_port(mem: &mut FlatMemory, addr: u32, name_addr: u32, name: &[u8], pri: i8) {
+        for (i, &b) in name.iter().chain(&[0u8]).enumerate() {
+            mem.write_u8(name_addr + i as u32, b);
+        }
+        mem.write_u32(addr + LN_NAME, name_addr);
+        mem.write_u8(addr + LN_PRI, pri as u8);
+    }
+
     #[test]
-    fn add_port_sets_ln_type_and_rem_port_is_a_no_op() {
-        let mut mem = FlatMemory::new(0x1000);
-        let port = 0x100u32;
-        mem.write_u8(port + LN_TYPE, 0);
-        mem.write_u8(port + LN_TYPE, NT_MSGPORT); // mirrors add_port_handler's body
-        assert_eq!(mem.read_u8(port + LN_TYPE), NT_MSGPORT);
-        // RemPort has nothing to assert beyond "doesn't panic" -- covered
-        // by rem_port_handler's triviality; exercised via dispatch below.
-
-        let mut words = Vec::new();
-        words.push(move_imm_to_a(1)); // A1 = port, patched
-        words.push(0);
-        words.push(0);
-        words.extend_from_slice(&jsr_disp16_a6(-360)); // RemPort
-        words.push(0x7000); // moveq #0,d0
-        words.push(RTS);
-        let entry = TRAP_TABLE_END;
-        let code_len = movea_exec_base_to_a6().len() + words.len();
-        let port_addr = entry + (code_len as u32) * 2;
-        words[1] = (port_addr >> 16) as u16;
-        words[2] = port_addr as u16;
-
-        let mut full = movea_exec_base_to_a6().to_vec();
-        full.extend_from_slice(&words);
-        let mut gm = FlatMemory::new(0x2_0000);
-        load_words(&mut gm, entry, &full);
-
-        let mut rt = Runtime::new(
-            M68kCpu::new(),
-            gm,
-            StartConfig {
-                entry,
-                load_end: port_addr + NODE_SIZE,
-                args: Vec::new(),
-                ..StartConfig::default()
-            },
+    fn add_port_makes_a_port_findable_by_name_in_priority_order() {
+        let mut mem = FlatMemory::new(0x2000);
+        let list = 0x100;
+        init_list_header(&mut mem, list);
+        let (low, high, same) = (0x200, 0x300, 0x400);
+        make_port(&mut mem, low, 0x500, b"shared", 0);
+        make_port(&mut mem, high, 0x520, b"server", 50);
+        make_port(&mut mem, same, 0x540, b"shared", 0);
+        for port in [low, high, same] {
+            add_port_impl(&mut mem, list, port);
+        }
+        assert_eq!(mem.read_u8(low + LN_TYPE), NT_MSGPORT);
+        // The message list is initialized by AddPort: empty, not garbage.
+        assert_eq!(
+            mem.read_u32(low + MP_MSGLIST + LH_TAILPRED),
+            low + MP_MSGLIST
         );
-        let mut out = Vec::new();
-        let code = rt.run(&mut out, None).expect("run should succeed");
-        assert_eq!(code, 0);
+        assert_eq!(find_name_impl(&mem, list, b"server"), high);
+        // First of the same name, in list order: enqueued FIFO at one priority.
+        assert_eq!(find_name_impl(&mem, list, b"shared"), low);
+        assert_eq!(find_name_impl(&mem, list, b"Shared"), 0, "case-sensitive");
+        assert_eq!(find_name_impl(&mem, list, b"absent"), 0);
+        // Priority order: the 50 comes first.
+        assert_eq!(mem.read_u32(list + LH_HEAD), high);
+    }
+
+    #[test]
+    fn a_second_add_port_changes_nothing() {
+        let mut mem = FlatMemory::new(0x2000);
+        let list = 0x100;
+        init_list_header(&mut mem, list);
+        let (a, b) = (0x200, 0x300);
+        make_port(&mut mem, a, 0x500, b"a", 0);
+        make_port(&mut mem, b, 0x520, b"b", 0);
+        add_port_impl(&mut mem, list, a);
+        add_port_impl(&mut mem, list, b);
+        // Something queued on `a`'s message list must survive a second AddPort.
+        let msg = 0x800;
+        let head = a + MP_MSGLIST;
+        mem.write_u32(head + LH_HEAD, msg);
+        mem.write_u32(head + LH_TAILPRED, msg);
+        mem.write_u32(msg + LN_SUCC, head + LH_TAIL);
+        mem.write_u32(msg + LN_PRED, head);
+        add_port_impl(&mut mem, list, a);
+        assert_eq!(mem.read_u32(head + LH_HEAD), msg, "queued message kept");
+        assert_eq!(find_name_impl(&mem, list, b"a"), a);
+        assert_eq!(find_name_impl(&mem, list, b"b"), b);
+        assert!(rem_port_impl(&mut mem, list, a));
+        assert_eq!(find_name_impl(&mem, list, b"a"), 0, "not linked twice");
+        assert_eq!(find_name_impl(&mem, list, b"b"), b);
+    }
+
+    #[test]
+    fn rem_port_takes_a_port_off_and_ignores_one_that_is_not_on_the_list() {
+        let mut mem = FlatMemory::new(0x2000);
+        let list = 0x100;
+        init_list_header(&mut mem, list);
+        let (a, b, stranger) = (0x200, 0x300, 0x400);
+        make_port(&mut mem, a, 0x500, b"a", 0);
+        make_port(&mut mem, b, 0x520, b"b", 0);
+        make_port(&mut mem, stranger, 0x540, b"s", 0);
+        add_port_impl(&mut mem, list, a);
+        add_port_impl(&mut mem, list, b);
+        assert!(!rem_port_impl(&mut mem, list, stranger), "never added");
+        assert_eq!(find_name_impl(&mem, list, b"a"), a);
+        assert!(rem_port_impl(&mut mem, list, a));
+        assert_eq!(find_name_impl(&mem, list, b"a"), 0);
+        assert_eq!(find_name_impl(&mem, list, b"b"), b);
+        assert!(
+            !rem_port_impl(&mut mem, list, a),
+            "a second RemPort is harmless"
+        );
+        assert_eq!(find_name_impl(&mem, list, b"b"), b, "list intact");
     }
 
     // --- PutMsg/ReplyMsg signalling and WaitPort blocking (issue #359) ---

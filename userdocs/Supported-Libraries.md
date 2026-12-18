@@ -426,6 +426,13 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   port blocks and switches to another task (a deadlock, with nothing
   else runnable and no pending timer request, fails loudly instead of
   hanging), so tasks started with `CreateNewProc` can pass messages.
+  `AddPort`/`RemPort`/`FindPort` keep a real public port list
+  (`ExecBase.PortList`, ordered by priority; `FindPort` is case-sensitive and
+  returns the first match), so a program and a server it starts in the same run
+  (`CreateNewProc`, or `SystemTagList` with `SYS_Asynch`) can find each other
+  by name. A `RemPort` of a port that is not on the list does nothing. The
+  ports volamos makes for itself, such as a process's `pr_MsgPort`, are not
+  public.
 - Traps: `AllocTrap`/`FreeTrap` keep the task's `tc_TrapAlloc`, where
   `TRAP #15` is reserved from the start (`ExecBase.TaskTrapAlloc`), and
   `AllocTrap(-1)` hands out the highest free trap, as on AmigaOS. A CPU

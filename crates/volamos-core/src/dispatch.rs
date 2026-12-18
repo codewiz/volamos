@@ -707,6 +707,12 @@ pub(crate) fn write_library_node(mem: &mut dyn AddressSpace, base: u32) {
 /// direct source ([`EXEC_BASE_SOFTVER_OFFSET`]) rather than this list.
 pub(crate) const EXEC_BASE_LIBLIST_OFFSET: u32 = 378;
 
+/// Byte offset of `ExecBase.PortList` from [`EXEC_LIBRARY_BASE`]: the
+/// `struct List` right after `LibList` (378 + 14 = 392, NDK
+/// `exec/execbase.h`). `AddPort`/`RemPort`/`FindPort` (`crate::execlist`)
+/// keep a real, walkable list of public message ports here.
+pub(crate) const EXEC_BASE_PORTLIST_OFFSET: u32 = EXEC_BASE_LIBLIST_OFFSET + 14;
+
 /// Byte offset of `ExecBase.ResourceList` from [`EXEC_LIBRARY_BASE`]:
 /// `MemList` (14) sits at `LibList - 56` = 322, so `ResourceList` is
 /// 322 + 14 = 336. `OpenResource`/`AddResource`/`RemResource`
@@ -3690,7 +3696,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         // ports (Phase 3 stage 4): AddHead/AddTail/Remove/RemHead/
         // RemTail/Insert/Enqueue/FindName and CreateMsgPort/
         // DeleteMsgPort/PutMsg/GetMsg/ReplyMsg/AddPort/RemPort/FindPort
-        // -- see crate::execlist's module docs.
+        // (a real public port list) -- see crate::execlist's module docs.
         crate::execlist::register_execlist_handlers(&mut table, &mut mem);
 
         // exec.library library-construction primitives a hand-rolled
@@ -3847,6 +3853,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         );
         mem.write_u32(CACHE_BITS_ADDR, CACHE_BITS_DEFAULT);
         write_library_list_nodes(&mut mem);
+        crate::execlist::init_list_header(&mut mem, EXEC_LIBRARY_BASE + EXEC_BASE_PORTLIST_OFFSET);
         crate::execlist::init_list_header(
             &mut mem,
             EXEC_LIBRARY_BASE + EXEC_BASE_RESOURCELIST_OFFSET,
