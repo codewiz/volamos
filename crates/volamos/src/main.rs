@@ -3004,6 +3004,7 @@ fn vfs_config_from_opts(opts: &Options) -> Option<VfsConfig> {
         cwd: default_cwd(opts),
         lazy_volumes: opts.lazy_volumes.clone(),
         read_only: opts.read_only.clone(),
+        virtual_files: Default::default(),
     };
     // A directory no volume covers gets one of its own, so the program
     // has a `PROGDIR:` and home directory, and `--workbench` can lock

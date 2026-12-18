@@ -362,6 +362,109 @@ pub struct VfsConfig {
     /// the guest may read but not change -- see the module docs'
     /// "Read-only volumes". Each must resolve when the [`Vfs`] is built.
     pub read_only: Vec<String>,
+    /// Files the runtime provides at Amiga paths (issue #629), such as the
+    /// audio mode file `DEVS:AudioModes/VOLAMOS`: see [`VirtualFiles`].
+    pub virtual_files: VirtualFiles,
+}
+
+/// Files the runtime itself provides, that appear at Amiga paths whether
+/// or not the host has anything there (issue #629).
+///
+/// They live in a host directory ([`write_virtual_files`] makes one), laid
+/// out as the Amiga path says: `DEVS:AudioModes/VOLAMOS` is
+/// `<root>/AudioModes/VOLAMOS`. A path that does not exist on the volume
+/// or assign it names, and is one of these (or a directory above one), then
+/// resolves to the generated file or directory instead of failing:
+/// [`Vfs::resolve_with_amiga_path`]. So a real file always wins, and a
+/// directory the host has (a `DEVS:AudioModes` of its own) is not merged with
+/// the generated one: the generated files are reachable by their full path,
+/// not listed in it. Only the spelling given here is covered (`DEVS:...`, not
+/// `SYS:Devs/...`), case-insensitively. The root is read-only to the guest.
+#[derive(Debug, Clone, Default)]
+pub struct VirtualFiles {
+    /// The host directory the files are in, `None` for no virtual files.
+    pub root: Option<PathBuf>,
+    /// The Amiga path of each file, `NAME:dir/file`.
+    pub paths: Vec<String>,
+}
+
+/// What [`write_virtual_files`] made: the directory, to remove at the end of
+/// the run (the caller's job, as for `RAM:`: see [`VfsConfig::lazy_volumes`]),
+/// and the files' Amiga paths.
+#[derive(Debug, Clone)]
+pub struct VirtualFilesDir {
+    pub root: PathBuf,
+    pub files: VirtualFiles,
+}
+
+/// Writes `files` (an Amiga path `NAME:dir/file` and its contents) into a new
+/// private host directory, read-only, laid out as [`VirtualFiles`] says.
+pub fn write_virtual_files(files: &[(&str, &[u8])]) -> std::io::Result<VirtualFilesDir> {
+    write_virtual_files_in(&std::env::temp_dir(), files)
+}
+
+/// [`write_virtual_files`] in the host directory `parent`.
+fn write_virtual_files_in(
+    parent: &Path,
+    files: &[(&str, &[u8])],
+) -> std::io::Result<VirtualFilesDir> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let invalid = |reason: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason);
+    // Every path is checked before anything is made, so a bad one leaves no
+    // directory behind.
+    let mut layout: Vec<Vec<&str>> = Vec::new();
+    for (amiga_path, _) in files {
+        let Some((_, rest)) = amiga_path.split_once(':') else {
+            return Err(invalid(format!(
+                "virtual file '{amiga_path}' has no volume or assign name"
+            )));
+        };
+        let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+        if parts.is_empty() {
+            return Err(invalid(format!(
+                "virtual file '{amiga_path}' names no file"
+            )));
+        }
+        if let Some(part) = parts.iter().find(|part| !is_safe_component(part)) {
+            return Err(invalid(format!(
+                "virtual file '{amiga_path}' has an unusable component '{part}'"
+            )));
+        }
+        layout.push(parts);
+    }
+    let root = parent.join(format!(
+        "volamos-virtual-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write = || -> std::io::Result<()> {
+        fs::create_dir_all(&root)?;
+        for ((_, contents), parts) in files.iter().zip(&layout) {
+            let host = parts
+                .iter()
+                .fold(root.clone(), |path, part| path.join(part));
+            if let Some(parent) = host.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&host, contents)?;
+            let mut permissions = fs::metadata(&host)?.permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&host, permissions)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = write() {
+        let _ = fs::remove_dir_all(&root);
+        return Err(error);
+    }
+    Ok(VirtualFilesDir {
+        files: VirtualFiles {
+            root: Some(root.clone()),
+            paths: files.iter().map(|(path, _)| (*path).to_string()).collect(),
+        },
+        root,
+    })
 }
 
 impl VfsConfig {
@@ -494,6 +597,8 @@ impl Vfs {
         for name in &vfs.config.read_only {
             roots.extend(vfs.assign_targets(name.trim_end_matches(':'), 0)?);
         }
+        // The generated files are the runtime's, not the guest's to change.
+        roots.extend(vfs.config.virtual_files.root.clone());
         vfs.read_only_roots = roots
             .into_iter()
             .map(|root| (root, std::sync::OnceLock::new()))
@@ -754,6 +859,20 @@ impl Vfs {
         amiga_path: &str,
         mode: ResolveMode,
     ) -> Result<Resolved, VfsError> {
+        match self.resolve_on_host(amiga_path, mode) {
+            // What the host does not have, the runtime may provide: see
+            // [`VirtualFiles`].
+            Err(not_found @ VfsError::NotFound { .. })
+                if mode == ResolveMode::MustExist && self.config.virtual_files.root.is_some() =>
+            {
+                self.virtual_lookup(amiga_path).ok_or(not_found)
+            }
+            other => other,
+        }
+    }
+
+    /// [`Self::resolve_with_amiga_path`] for a path that is on the host.
+    fn resolve_on_host(&self, amiga_path: &str, mode: ResolveMode) -> Result<Resolved, VfsError> {
         let parsed = parse_path(amiga_path)?;
         let on_device = match parsed.volume.as_deref() {
             None | Some("") => self.cwd_on_device,
@@ -876,6 +995,45 @@ impl Vfs {
             host_path,
             amiga_path: format!("{vol_name}:{}", matched.join("/")),
         })
+    }
+
+    /// The generated file or directory at `amiga_path`, if it is one of the
+    /// [`VirtualFiles`] or a directory above one (never the volume root).
+    fn virtual_lookup(&self, amiga_path: &str) -> Option<Resolved> {
+        let root = self.config.virtual_files.root.as_ref()?;
+        let parsed = parse_path(amiga_path).ok()?;
+        let vol_name = self.leading_name(&parsed, amiga_path).ok()?;
+        let components = self.effective_components(&parsed).ok()?;
+        let named = apply_parent_pops(&components, amiga_path).ok()?;
+        if named.is_empty() {
+            return None;
+        }
+        for virtual_path in &self.config.virtual_files.paths {
+            let Some((volume, rest)) = virtual_path.split_once(':') else {
+                continue;
+            };
+            if !volume.eq_ignore_ascii_case(&vol_name) {
+                continue;
+            }
+            let own: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+            if named.len() > own.len()
+                || !named
+                    .iter()
+                    .zip(&own)
+                    .all(|(asked, own)| asked.eq_ignore_ascii_case(own))
+            {
+                continue;
+            }
+            let matched = &own[..named.len()];
+            let host_path = matched
+                .iter()
+                .fold(root.clone(), |path, part| path.join(part));
+            return Some(Resolved {
+                host_path,
+                amiga_path: format!("{vol_name}:{}", matched.join("/")),
+            });
+        }
+        None
     }
 
     /// Whether `name` is an assign (and not a volume): something with a
@@ -1386,6 +1544,177 @@ mod tests {
             ..Default::default()
         })
         .expect("build vfs")
+    }
+
+    /// A `Vfs` with `SYS:` over `tmp`, `DEVS:` assigned to `SYS:Devs` (which
+    /// exists), and the audio mode file as a virtual file.
+    fn virtual_vfs(tmp: &TempDir, cwd: &str) -> (Vfs, VirtualFilesDir) {
+        tmp.mkdir("Devs");
+        let generated =
+            write_virtual_files(&[("DEVS:AudioModes/VOLAMOS", b"mode".as_slice())]).unwrap();
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![("SYS".to_string(), tmp.path().to_path_buf())],
+            assigns: vec![("DEVS".to_string(), vec!["SYS:Devs".to_string()])],
+            cwd: cwd.to_string(),
+            virtual_files: generated.files.clone(),
+            ..Default::default()
+        })
+        .expect("build vfs");
+        (vfs, generated)
+    }
+
+    #[test]
+    fn a_virtual_file_resolves_where_the_host_has_nothing() {
+        let tmp = TempDir::new("virtual-basic");
+        let (vfs, generated) = virtual_vfs(&tmp, "SYS:");
+        let file = vfs
+            .resolve_with_amiga_path("DEVS:AudioModes/VOLAMOS", ResolveMode::MustExist)
+            .unwrap();
+        assert_eq!(file.host_path, generated.root.join("AudioModes/VOLAMOS"));
+        assert_eq!(fs::read(&file.host_path).unwrap(), b"mode");
+        assert_eq!(file.amiga_path, "DEVS:AudioModes/VOLAMOS");
+        // The directory above it is the generated one too, and the case
+        // of the name does not matter (the reply uses the file's own).
+        let dir = vfs
+            .resolve_with_amiga_path("devs:audiomodes", ResolveMode::MustExist)
+            .unwrap();
+        assert_eq!(dir.host_path, generated.root.join("AudioModes"));
+        assert_eq!(dir.amiga_path, "DEVS:AudioModes");
+        let lowercase = vfs
+            .resolve_with_amiga_path("devs:audiomodes/volamos", ResolveMode::MustExist)
+            .unwrap();
+        assert_eq!(lowercase.host_path, file.host_path);
+        // Not something it provides: still not found.
+        assert!(matches!(
+            vfs.resolve("DEVS:AudioModes/PAULA", ResolveMode::MustExist),
+            Err(VfsError::NotFound { .. })
+        ));
+        assert!(matches!(
+            vfs.resolve("DEVS:Other/VOLAMOS", ResolveMode::MustExist),
+            Err(VfsError::NotFound { .. })
+        ));
+        let _ = fs::remove_dir_all(&generated.root);
+    }
+
+    #[test]
+    fn a_relative_path_and_parent_steps_reach_a_virtual_file_too() {
+        let tmp = TempDir::new("virtual-relative");
+        let (mut vfs, generated) = virtual_vfs(&tmp, "SYS:");
+        vfs.set_cwd("DEVS:").unwrap();
+        let relative = vfs
+            .resolve("AudioModes/VOLAMOS", ResolveMode::MustExist)
+            .unwrap();
+        assert_eq!(relative, generated.root.join("AudioModes/VOLAMOS"));
+        let up = vfs
+            .resolve(
+                "DEVS:AudioModes//AudioModes/VOLAMOS",
+                ResolveMode::MustExist,
+            )
+            .unwrap();
+        assert_eq!(up, relative);
+        let _ = fs::remove_dir_all(&generated.root);
+    }
+
+    #[test]
+    fn a_real_file_wins_over_a_virtual_one_and_the_root_is_never_virtual() {
+        let tmp = TempDir::new("virtual-shadow");
+        let (vfs, generated) = virtual_vfs(&tmp, "SYS:");
+        let real = tmp.touch("Devs/AudioModes/VOLAMOS");
+        assert_eq!(
+            vfs.resolve("DEVS:AudioModes/VOLAMOS", ResolveMode::MustExist)
+                .unwrap(),
+            real
+        );
+        // The host's own AudioModes directory is the one reached, not merged
+        // with the generated one.
+        assert_eq!(
+            vfs.resolve("DEVS:AudioModes", ResolveMode::MustExist)
+                .unwrap(),
+            tmp.path().join("Devs/AudioModes")
+        );
+        assert_eq!(
+            vfs.resolve("DEVS:", ResolveMode::MustExist).unwrap(),
+            tmp.path().join("Devs")
+        );
+        let _ = fs::remove_dir_all(&generated.root);
+    }
+
+    #[test]
+    fn virtual_files_are_read_only_and_only_for_existing_lookups() {
+        let tmp = TempDir::new("virtual-readonly");
+        let (vfs, generated) = virtual_vfs(&tmp, "SYS:");
+        let file = vfs
+            .resolve("DEVS:AudioModes/VOLAMOS", ResolveMode::MustExist)
+            .unwrap();
+        assert!(vfs.is_read_only(&file));
+        assert!(matches!(
+            vfs.check_writable(&file),
+            Err(VfsError::ReadOnly { .. })
+        ));
+        assert!(vfs.is_read_only(&file.parent().unwrap().join("NEW")));
+        // Creating a file (the parent must exist) is not redirected: DEVS:
+        // is the host's.
+        assert_eq!(
+            vfs.resolve("DEVS:new", ResolveMode::ParentMustExist)
+                .unwrap(),
+            tmp.path().join("Devs/new")
+        );
+        assert!(!vfs.is_read_only(&tmp.path().join("Devs/new")));
+        let _ = fs::remove_dir_all(&generated.root);
+    }
+
+    #[test]
+    fn a_malformed_virtual_entry_does_not_hide_the_ones_after_it() {
+        let tmp = TempDir::new("virtual-malformed");
+        let (mut vfs, generated) = virtual_vfs(&tmp, "SYS:");
+        let mut files = generated.files.clone();
+        files.paths.insert(0, "no-colon-here".to_string());
+        vfs.config.virtual_files = files;
+        assert!(
+            vfs.resolve("DEVS:AudioModes/VOLAMOS", ResolveMode::MustExist)
+                .is_ok()
+        );
+        let _ = fs::remove_dir_all(&generated.root);
+    }
+
+    #[test]
+    fn a_refused_set_of_virtual_files_leaves_no_directory_behind() {
+        let tmp = TempDir::new("virtual-refused");
+        let result = write_virtual_files_in(
+            tmp.path(),
+            &[
+                ("DEVS:ok/file", b"x".as_slice()),
+                ("DEVS:bad/../file", b"x".as_slice()),
+            ],
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "left something behind"
+        );
+        // And one that fails while writing (a file where a directory is
+        // needed) removes what it had made.
+        let result = write_virtual_files_in(
+            tmp.path(),
+            &[("DEVS:a", b"x".as_slice()), ("DEVS:a/b", b"x".as_slice())],
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "left something behind"
+        );
+    }
+
+    #[test]
+    fn write_virtual_files_refuses_paths_that_would_leave_the_directory() {
+        for bad in ["noname", "DEVS:", "DEVS:../x", "DEVS:a/../../x"] {
+            assert!(
+                write_virtual_files(&[(bad, b"x".as_slice())]).is_err(),
+                "{bad} should be refused"
+            );
+        }
     }
 
     #[test]

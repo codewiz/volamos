@@ -3570,6 +3570,114 @@ mod tests {
         assert_eq!(code, 1);
     }
 
+    /// A runtime whose `SYS:` is `root` and whose `DEVS:` is `SYS:Devs`, with
+    /// the virtual file `DEVS:AudioModes/VOLAMOS` (issue #629) holding `mode`.
+    fn runtime_with_a_virtual_file(
+        words: &[u16],
+        extra_addr: u32,
+        extra: &[u8],
+        root: &Path,
+    ) -> (Runtime<M68kCpu>, crate::vfs::VirtualFilesDir) {
+        fs::create_dir_all(root.join("Devs")).unwrap();
+        let generated =
+            crate::vfs::write_virtual_files(&[("DEVS:AudioModes/VOLAMOS", b"mode".as_slice())])
+                .unwrap();
+        let mut rt = runtime_with_program_and_extra(words, extra_addr, extra, None);
+        rt.set_vfs(
+            Vfs::new(VfsConfig {
+                volumes: vec![("SYS".to_string(), root.to_path_buf())],
+                assigns: vec![("DEVS".to_string(), vec!["SYS:Devs".to_string()])],
+                cwd: "SYS:".to_string(),
+                virtual_files: generated.files.clone(),
+                ..Default::default()
+            })
+            .expect("build vfs"),
+        );
+        (rt, generated)
+    }
+
+    #[test]
+    fn end_to_end_a_virtual_file_can_be_opened_and_read() {
+        let tmp = TempDir::new("e2e-virtual-open");
+        let name = b"DEVS:AudioModes/VOLAMOS\0";
+        let mut words = Vec::new();
+        let name_idx = words.len();
+        words.push(move_imm_to_d(1)); // D1 = name (patched)
+        words.push(0);
+        words.push(0);
+        push_move_imm_to_d(&mut words, 2, 1005); // D2 = MODE_OLDFILE
+        push_jsr(&mut words, 6, -30); // Open(a6): D0 = fh
+        words.push(0x2200); // move.l d0,d1
+        push_move_imm_to_d(&mut words, 2, 0x10000); // D2 = buffer
+        push_move_imm_to_d(&mut words, 3, 4); // D3 = length
+        push_jsr(&mut words, 6, -42); // Read(a6): D0 = bytes read
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+
+        let (mut rt, generated) = runtime_with_a_virtual_file(&words, name_addr, name, tmp.path());
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        let _ = fs::remove_dir_all(&generated.root);
+        assert_eq!(code, 4, "Read should see the virtual file's four bytes");
+        let read: Vec<u8> = (0..4).map(|i| rt.memory().read_u8(0x10000 + i)).collect();
+        assert_eq!(read, b"mode");
+    }
+
+    #[test]
+    fn end_to_end_the_directory_above_a_virtual_file_lists_it() {
+        let tmp = TempDir::new("e2e-virtual-list");
+        let name = b"DEVS:AudioModes\0";
+        let mut words = Vec::new();
+        let name_idx = words.len();
+        words.push(move_imm_to_d(1)); // D1 = name (patched)
+        words.push(0);
+        words.push(0);
+        push_move_imm_to_d(&mut words, 2, SHARED_LOCK as u32);
+        push_jsr(&mut words, 6, -84); // Lock(a6): D0 = lock
+        words.push(0x2600); // move.l d0,d3 (kept)
+        words.push(0x2203); // move.l d3,d1
+        push_move_imm_to_d(&mut words, 2, 0x10000); // D2 = fib
+        push_jsr(&mut words, 6, -102); // Examine(a6)
+        words.push(0x2203); // move.l d3,d1
+        push_move_imm_to_d(&mut words, 2, 0x10000); // D2 = fib
+        push_jsr(&mut words, 6, -108); // ExNext(a6): D0 = DOSTRUE
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+
+        let (mut rt, generated) = runtime_with_a_virtual_file(&words, name_addr, name, tmp.path());
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        let _ = fs::remove_dir_all(&generated.root);
+        assert_eq!(code, DOSTRUE as i32, "ExNext should find an entry");
+        let entry = crate::guestmem::read_c_string(rt.memory(), 0x10000 + FIB_FILENAME_OFFSET);
+        assert_eq!(entry, b"VOLAMOS");
+    }
+
+    #[test]
+    fn end_to_end_a_virtual_file_cannot_be_deleted() {
+        let tmp = TempDir::new("e2e-virtual-delete");
+        let name = b"DEVS:AudioModes/VOLAMOS\0";
+        let mut words = Vec::new();
+        let name_idx = words.len();
+        words.push(move_imm_to_d(1)); // D1 = name (patched)
+        words.push(0);
+        words.push(0);
+        push_jsr(&mut words, 6, -72); // DeleteFile(a6): D0 = DOSTRUE/DOSFALSE
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+
+        let (mut rt, generated) = runtime_with_a_virtual_file(&words, name_addr, name, tmp.path());
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        let still_there = generated.root.join("AudioModes/VOLAMOS").exists();
+        let _ = fs::remove_dir_all(&generated.root);
+        assert_eq!(code, 0, "DeleteFile on a read-only generated file fails");
+        assert!(still_there);
+    }
+
     #[test]
     fn end_to_end_lock_and_examine_against_a_lazy_default_volume_creates_it() {
         // Full-pipeline coverage for issue #43: a guest program's own
