@@ -74,13 +74,19 @@ struct PutChLoopState {
     /// consumed) -- computed once, up front, and written to `D0` only
     /// once the last `PutChProc` call has returned.
     final_data_ptr: u32,
+    /// `RawDoFmt`'s own `A3` argument, which it gives back unchanged, as
+    /// every library function does: callers such as `stuffChar` users find
+    /// the start of their buffer there afterwards, while `PutChProc`
+    /// advances its own copy.
+    caller_a3: u32,
 }
 
 /// Runs one more step of the `PutChProc` chain [`start_put_ch_loop`]
 /// started: sends the next pending byte (or the final `NUL`) through a
 /// trampolined call to `PutChProc`, with this same function as the
 /// continuation for the *next* step -- or, once every byte (including the
-/// `NUL`) has been sent, writes `RawDoFmt`'s own `D0` result and finishes.
+/// `NUL`) has been sent, writes `RawDoFmt`'s own `D0` result, restores the
+/// caller's `A3` and finishes.
 /// `put_ch_data` is `PutChProc`'s own `A3` result from the previous call
 /// (or, for the very first call, `RawDoFmt`'s original `A3` argument) --
 /// real `PutChProc`s like `stuffChar` mutate it (`(a3)+`-style) and expect
@@ -93,6 +99,8 @@ fn put_ch_loop_step<C: Cpu + 'static>(
     if state.index > state.rendered.len() {
         ctx.cpu
             .set_data_register(DataRegister(0), state.final_data_ptr);
+        ctx.cpu
+            .set_address_register(AddressRegister(3), state.caller_a3);
         return Ok(());
     }
 
@@ -129,6 +137,7 @@ fn start_put_ch_loop<C: Cpu + 'static>(
         rendered,
         index: 0,
         final_data_ptr,
+        caller_a3: put_ch_data,
     };
     put_ch_loop_step(ctx, state, put_ch_data)
 }
@@ -749,6 +758,58 @@ mod tests {
         let mut out = Vec::new();
         rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(read_c_string(rt.memory(), out_addr), b"Fish have 2 eyes.");
+    }
+
+    /// `RawDoFmt` gives `A3` back as it got it, although `stuffChar`
+    /// advanced it once per character: libnix's `__checkstack` takes the
+    /// `strlen()` of the buffer through the `A3` it passed, and printed
+    /// what followed the string too.
+    #[test]
+    fn raw_do_fmt_preserves_a3() {
+        let mut words = movea_exec_base_to_a6().to_vec();
+        let fmt_idx = words.len();
+        words.extend_from_slice(&[move_imm_to_a(0), 0, 0]); // A0 = format string
+        let putch_idx = words.len();
+        words.extend_from_slice(&[move_imm_to_a(2), 0, 0]); // A2 = stuffChar
+        let out_idx = words.len();
+        words.extend_from_slice(&[move_imm_to_a(3), 0, 0]); // A3 = output buffer
+        words.extend_from_slice(&jsr_disp16_a6(-522)); // RawDoFmt
+        words.push(0x200B); // move.l a3,d0: the exit code
+        words.push(RTS);
+        let stuff_char_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        words.extend_from_slice(&STUFF_CHAR);
+
+        let fmt_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        let out_addr = (fmt_addr + 16) & !3;
+        for (idx, addr) in [
+            (fmt_idx, fmt_addr),
+            (putch_idx, stuff_char_addr),
+            (out_idx, out_addr),
+        ] {
+            words[idx + 1] = (addr >> 16) as u16;
+            words[idx + 2] = addr as u16;
+        }
+
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, TRAP_TABLE_END, &words);
+        write_c_string(&mut mem, fmt_addr, b"used 42");
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry: TRAP_TABLE_END,
+                load_end: out_addr + 64,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(read_c_string(rt.memory(), out_addr), b"used 42");
+        assert_eq!(
+            code as u32, out_addr,
+            "A3 must point at the buffer's start again"
+        );
     }
 
     // --- Supervisor ---
