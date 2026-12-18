@@ -1501,6 +1501,14 @@ Exits 0 if each `Write` returned its own length, 10 otherwise. Used by
 `crates/volamos/tests/term_e2e.rs` with `--term-escapes` and
 `--term-charset`.
 
+## Task-list fixture: `taskwalk`
+
+Where exec lists tasks (issue #629): a child blocked in `Wait()` is on `ExecBase->TaskWait` with
+`tc_State` `TS_WAIT`, one able to run is on `TaskReady` with `TS_READY`, the running task is on
+neither with `TS_RUN`, and one that has ended is on neither; `FindTask("name")` finds the children.
+Prints the same on a real Kickstart 3.1. Source of truth: `taskwalk.c`, built with
+m68k-amigaos-gcc by `fixtures/build_taskwalk.sh`. Used by `crates/volamos/tests/task_lists_e2e.rs`.
+
 ## AHI driver host fixture: `ahihost`
 
 The host side of an AHI audio driver, as `ahi.device` and ARI's server are for

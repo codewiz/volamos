@@ -426,6 +426,11 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   port blocks and switches to another task (a deadlock, with nothing
   else runnable and no pending timer request, fails loudly instead of
   hanging), so tasks started with `CreateNewProc` can pass messages.
+  Every task but the running one is on `ExecBase->TaskReady` (able to run,
+  by priority) or `TaskWait` (blocked), with `tc_State` to match (`TS_RUN`,
+  `TS_READY`, `TS_WAIT`), as in real exec, so a program that walks them to see
+  whether a task still exists finds it, and `FindTask("name")` searches the
+  running task and then those lists. A task that has ended is on neither.
   `AddPort`/`RemPort`/`FindPort` keep a real public port list
   (`ExecBase.PortList`, ordered by priority; `FindPort` is case-sensitive and
   returns the first match), so a program and a server it starts in the same run

@@ -128,6 +128,7 @@
 //! that frame (or leaves through `ex_LaunchPoint` with another).
 
 use crate::cpu::{Cpu, FpuState, RegisterSnapshot};
+use crate::exectask::{TS_READY, TS_RUN, TS_WAIT};
 use crate::memory::AddressSpace;
 use std::collections::BTreeMap;
 
@@ -180,6 +181,10 @@ pub enum TaskState {
     /// `BlockedOn*` state).
     BlockedOnDelay,
 }
+
+/// A task as [`TaskScheduler::sync_exec_lists`] last wrote it: its address,
+/// whether it was ready, and its priority.
+type SyncedTask = (u32, bool, i8);
 
 /// Everything known about one non-running task: its suspended registers
 /// and why it's suspended. Also carries its stack bounds (`tc_SPLower`/
@@ -295,6 +300,11 @@ pub struct TaskScheduler {
     /// `tc_Launch` hooks run, as exec's one `ssp` is. Set by
     /// `Runtime::new`.
     supervisor_stack: u32,
+    /// The scheduler's view as [`Self::sync_exec_lists`] last wrote it to
+    /// `ExecBase.TaskReady`/`TaskWait`: the running task, and each other
+    /// task with whether it was ready and its priority. A rewrite is only
+    /// made when this differs from what the scheduler holds now.
+    synced_lists: Option<(u32, Vec<SyncedTask>)>,
     /// Reply ports a task is waiting on for a guest handler's answer
     /// ([`crate::dosguest`]): port -> what it is parked on
     /// ([`TaskState::BlockedOnPipe`]).
@@ -435,6 +445,7 @@ impl TaskScheduler {
             launch_fpu: BTreeMap::new(),
             supervisor_stack: 0,
             reply_waiters: BTreeMap::new(),
+            synced_lists: None,
             nest_counts_shown: None,
             exiting: false,
             yield_requested: false,
@@ -1031,6 +1042,61 @@ impl TaskScheduler {
         pipe: u32,
     ) -> Result<(), Deadlock> {
         self.block_current(cpu, mem, pc, TaskState::BlockedOnPipe { pipe })
+    }
+
+    /// Makes `ExecBase.TaskReady` and `TaskWait` say what the scheduler
+    /// knows (issue #629): every task but the running one is on one of them,
+    /// the ready ones by priority and the blocked ones in arrival order, with
+    /// `tc_State` to match (`TS_RUN` for the running task, `TS_READY`,
+    /// `TS_WAIT`). Guest code walks these lists to tell whether a task still
+    /// exists (ARI's server drops a client it cannot find on either), and a
+    /// task that is on neither is dead to it.
+    ///
+    /// Called by the run loop before guest code runs. The lists are rebuilt
+    /// from nothing, but only when the set of tasks, who is running or who is
+    /// ready (or at what priority) has changed since the last call, so a run
+    /// with one task, or no change, costs a comparison.
+    pub fn sync_exec_lists<M: AddressSpace>(
+        &mut self,
+        mem: &mut M,
+        ready_list: u32,
+        wait_list: u32,
+    ) {
+        let pri = |mem: &M, task: u32| mem.read_u8(task + crate::execlist::LN_PRI) as i8;
+        // Compared in place: the common case, nothing changed, allocates
+        // nothing.
+        let unchanged = self.synced_lists.as_ref().is_some_and(|(current, tasks)| {
+            *current == self.current
+                && tasks.len() == self.others.len()
+                && tasks
+                    .iter()
+                    .zip(&self.others)
+                    .all(|(synced, (task, record))| {
+                        *synced == (*task, record.state == TaskState::Ready, pri(mem, *task))
+                    })
+        });
+        if unchanged {
+            return;
+        }
+        let now: Vec<SyncedTask> = self
+            .others
+            .iter()
+            .map(|(task, record)| (*task, record.state == TaskState::Ready, pri(mem, *task)))
+            .collect();
+        crate::execlist::init_list_header(mem, ready_list);
+        crate::execlist::init_list_header(mem, wait_list);
+        // The running task, whatever its list history, is on neither.
+        mem.write_u8(self.current + crate::exectask::TC_STATE, TS_RUN);
+        for &(task, ready, _) in &now {
+            if ready {
+                mem.write_u8(task + crate::exectask::TC_STATE, TS_READY);
+                crate::execlist::enqueue_impl(mem, ready_list, task);
+            } else {
+                mem.write_u8(task + crate::exectask::TC_STATE, TS_WAIT);
+                crate::execlist::add_tail_impl(mem, wait_list, task);
+            }
+        }
+        self.synced_lists = Some((self.current, now));
     }
 
     /// Notes that a task parked on `wait` is waiting for a message on

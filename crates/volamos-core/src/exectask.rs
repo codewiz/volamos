@@ -45,8 +45,9 @@
 //! struct Task {
 //!     struct Node tc_Node;        +0   (14 bytes; only ln_Type/ln_Name set)
 //!     UBYTE  tc_Flags;            +14  (never written; stays 0)
-//!     UBYTE  tc_State;            +15  TS_READY written by AddTask;
-//!                                       otherwise never written
+//!     UBYTE  tc_State;            +15  TS_READY written by AddTask, then
+//!                                       TS_RUN/TS_READY/TS_WAIT kept by
+//!                                       TaskScheduler::sync_exec_lists
 //!     BYTE   tc_IDNestCnt;        +16  written only for a tc_Launch hook
 //!                                       (crate::execlaunch); else 0
 //!     BYTE   tc_TDNestCnt;        +17  as tc_IDNestCnt
@@ -183,12 +184,13 @@
 //!
 //! # `FindTask`
 //!
-//! `FindTask(NULL)` (`A1` = 0) returns the fake current task's guest
-//! address. `FindTask("some name")` (`A1` != 0) always returns `0` (not
-//! found): this runtime doesn't maintain a named-task list at all --
-//! there is only ever the one, unnamed-from-the-caller's-perspective,
-//! current task, matching real `FindTask`'s "name of task to be found, or
-//! NULL for current task" contract in the degenerate single-task case.
+//! `FindTask(NULL)` (`A1` = 0) returns the current task's guest address.
+//! `FindTask("some name")` searches the running task's name, then
+//! `ExecBase->TaskReady` and `TaskWait` -- the order and lists real exec
+//! uses, case-sensitively, first match -- which
+//! [`crate::taskswitch::TaskScheduler::sync_exec_lists`] keeps holding every
+//! other task. It used to return `0` for every name, when those lists were
+//! empty.
 //!
 //! # `Wait`: trapping unrunnable blocking waits
 //!
@@ -360,9 +362,14 @@ pub const TC_LAUNCH_OFFSET: u32 = 70;
 pub const TC_MEMENTRY: u32 = 74;
 
 /// `tc_State` value `TS_READY` (`<exec/tasks.h>`): on a ready queue,
-/// not running. The one state this module writes, at `AddTask` -- see
-/// [`add_task_handler`].
+/// not running. Written at `AddTask` -- see [`add_task_handler`] -- and,
+/// with [`TS_RUN`] and [`TS_WAIT`], kept by
+/// [`crate::taskswitch::TaskScheduler::sync_exec_lists`].
 pub const TS_READY: u8 = 3;
+/// `tc_State` value `TS_RUN` (`<exec/tasks.h>`): the running task.
+pub const TS_RUN: u8 = 2;
+/// `tc_State` value `TS_WAIT`: on `ExecBase->TaskWait`, blocked.
+pub const TS_WAIT: u8 = 4;
 
 /// `TF_SWITCH` (bit 6, `0x40`) in `tc_Flags`, per `<exec/tasks.h>`:
 /// "call `tc_Switch` when this task loses the CPU." Real thread-local
@@ -1976,7 +1983,23 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// task. See the module docs' "`FindTask`" section.
 fn find_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.address_register(AddressRegister(1));
-    let result = if name_ptr == 0 { ctx.current_task } else { 0 };
+    let result = if name_ptr == 0 {
+        ctx.current_task
+    } else {
+        let name = crate::guestmem::read_c_string(ctx.mem, name_ptr);
+        let current_name = ctx.mem.read_u32(ctx.current_task + LN_NAME);
+        if current_name != 0 && crate::guestmem::read_c_string(ctx.mem, current_name) == name {
+            ctx.current_task
+        } else {
+            let base = crate::dispatch::EXEC_LIBRARY_BASE;
+            let ready = base + crate::dispatch::EXEC_BASE_TASKREADY_OFFSET;
+            let wait = base + crate::dispatch::EXEC_BASE_TASKWAIT_OFFSET;
+            match crate::execlist::find_name_impl(ctx.mem, ready, &name) {
+                0 => crate::execlist::find_name_impl(ctx.mem, wait, &name),
+                found => found,
+            }
+        }
+    };
     ctx.cpu.set_data_register(DataRegister(0), result);
     Ok(())
 }
@@ -2433,11 +2456,11 @@ fn check_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
 ///   `tc_IDNestCnt`/`tc_TDNestCnt` as -1, as real `AddTask` sets them
 ///   (AROS `rom/exec/addtask.c`) -- a `CreateTask` TCB is `MEMF_CLEAR`
 ///   and would otherwise hand `AllocSignal(-1)` the break signals.
-/// - `tc_State` becomes `TS_READY`. It is not updated at later switches
-///   (this runtime keeps task state host-side, see
-///   [`crate::taskswitch`]), and the task is not linked onto
-///   `ExecBase->TaskReady`, which stays an empty list like every other
-///   task's (`CreateNewProc`'s included).
+/// - `tc_State` becomes `TS_READY`. Later, like every task's, it and the
+///   task's place on `ExecBase->TaskReady` or `TaskWait` are kept by
+///   [`crate::taskswitch::TaskScheduler::sync_exec_lists`] (this runtime
+///   keeps task state host-side, see [`crate::taskswitch`]) before guest
+///   code runs, so a guest that walks those lists finds the task.
 ///
 /// The stack bounds come from `tc_SPLower`/`tc_SPUpper`, which also
 /// retarget the sanitizer's tracked stack region at every switch into
@@ -4370,10 +4393,12 @@ mod tests {
             "returning from the initial PC removed the task"
         );
         let mem = rt.memory();
+        // AddTask wrote TS_READY; the task then ran, so the scheduler's list
+        // sync marked it TS_RUN, which is what it holds after it ended.
         assert_eq!(
             mem.read_u8(layout.tcb + TC_STATE),
-            TS_READY,
-            "tc_State at AddTask"
+            crate::exectask::TS_RUN,
+            "tc_State after the task ran"
         );
         assert_eq!(
             mem.read_u32(layout.tcb + TC_MEMENTRY + crate::execlist::LH_HEAD),

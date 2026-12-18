@@ -723,6 +723,13 @@ pub(crate) const EXEC_BASE_LIBLIST_OFFSET: u32 = 378;
 /// keep a real, walkable list of public message ports here.
 pub(crate) const EXEC_BASE_PORTLIST_OFFSET: u32 = EXEC_BASE_LIBLIST_OFFSET + 14;
 
+/// Byte offsets of `ExecBase.TaskReady` and `TaskWait`: the `struct List`s
+/// after `PortList` ([`EXEC_BASE_PORTLIST_OFFSET`]), 14 bytes each. The
+/// scheduler keeps the tasks on them ([`crate::taskswitch::TaskScheduler::
+/// sync_exec_lists`]).
+pub(crate) const EXEC_BASE_TASKREADY_OFFSET: u32 = EXEC_BASE_PORTLIST_OFFSET + 14;
+pub(crate) const EXEC_BASE_TASKWAIT_OFFSET: u32 = EXEC_BASE_TASKREADY_OFFSET + 14;
+
 /// Byte offset of `ExecBase.ResourceList` from [`EXEC_LIBRARY_BASE`]:
 /// `MemList` (14) sits at `LibList - 56` = 322, so `ResourceList` is
 /// 322 + 14 = 336. `OpenResource`/`AddResource`/`RemResource`
@@ -3881,6 +3888,8 @@ impl<C: Cpu + 'static> Runtime<C> {
         mem.write_u32(CACHE_BITS_ADDR, CACHE_BITS_DEFAULT);
         write_library_list_nodes(&mut mem);
         crate::execlist::init_list_header(&mut mem, EXEC_LIBRARY_BASE + EXEC_BASE_PORTLIST_OFFSET);
+        crate::execlist::init_list_header(&mut mem, EXEC_LIBRARY_BASE + EXEC_BASE_TASKREADY_OFFSET);
+        crate::execlist::init_list_header(&mut mem, EXEC_LIBRARY_BASE + EXEC_BASE_TASKWAIT_OFFSET);
         crate::execlist::init_list_header(
             &mut mem,
             EXEC_LIBRARY_BASE + EXEC_BASE_RESOURCELIST_OFFSET,
@@ -6311,6 +6320,12 @@ impl<C: Cpu + 'static> Runtime<C> {
             // `self.task` is always correct by the time anything below
             // uses it, however a switch got here.
             self.task = self.tasks.current();
+            // What guest code walking `TaskReady`/`TaskWait` would see.
+            self.tasks.sync_exec_lists(
+                &mut self.mem,
+                EXEC_LIBRARY_BASE + EXEC_BASE_TASKREADY_OFFSET,
+                EXEC_LIBRARY_BASE + EXEC_BASE_TASKWAIT_OFFSET,
+            );
             let stop = match &mut debug {
                 None => {
                     // Issue #461: the earliest pending timer request or
