@@ -6,7 +6,7 @@
 # statically by default, so no `--target`/cross-linker setup is needed:
 # each platform's build stage just compiles natively for itself, under
 # QEMU emulation when that platform isn't the host's own.
-FROM rust:alpine@sha256:c6960dd750ad4a06efd73e75447531ad775fd0c29922c20760af6cb3828b8012 AS builder
+FROM rust:alpine@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 AS builder
 
 ARG TARGETPLATFORM
 
