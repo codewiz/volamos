@@ -243,7 +243,7 @@ pub const LVO_PUTSTR: i32 = -948;
 /// # Reserved-region memory map
 ///
 /// The reserved region is `[`TRAP_TABLE_BASE`] (`0x0400`),
-/// [`crate::backend::TRAP_TABLE_END`]) (`0x4204`), above the exception
+/// [`crate::backend::TRAP_TABLE_END`]) (`0x4404`), above the exception
 /// vector table, which belongs to the guest (issue #414). Within it:
 ///
 /// ```text
@@ -369,10 +369,11 @@ pub const LVO_PUTSTR: i32 = -948;
 ///                     bsdsocket.library) from MATHTRANS_LIBRARY_BASE up
 ///                     to BSDSOCKET_LIBRARY_BASE, and SetFunction's stub
 ///                     pool (STUB_POOL_BASE); see each constant's doc for
-///                     its chunk. 0x2600 .. 0x2800, bsdsocket.library's
-///                     first chunk, is free
-/// 0x4200 .. 0x4202   EXIT_STUB_ADDR (TRAP_TABLE_END - 4)
-/// 0x4202 .. 0x4204   DEFAULT_TRAP_CODE_ADDR (TRAP_TABLE_END - 2):
+///                     its chunk
+/// 0x4204 .. 0x4404   the volamos.audio AHI driver (AHISUB_LIBRARY_BASE):
+///                     its library header, vectors and the pump's stub
+/// 0x4400 .. 0x4402   EXIT_STUB_ADDR (TRAP_TABLE_END - 4)
+/// 0x4402 .. 0x4404   DEFAULT_TRAP_CODE_ADDR (TRAP_TABLE_END - 2):
 ///                     ExecBase.TaskTrapCode
 /// ```
 ///
@@ -394,6 +395,15 @@ pub const EXEC_LIBRARY_BASE: u32 = 0x1300;
 /// above it before `exec.library`'s lowest LVO -- collision-free against
 /// both neighbors as currently registered.
 pub const UTILITY_LIBRARY_BASE: u32 = 0x1000;
+
+/// The `volamos.audio` AHI driver's library base ([`crate::audio`]), in a
+/// `0x200` chunk of its own, `0x4204`..`0x4404`, past [`BSDSOCKET_LIBRARY_BASE`]'s:
+/// the base is `0x160` into the chunk, so its vectors, down to the private
+/// pump ones at `-126`, stay inside it, and the pump's stub
+/// ([`crate::audio::PUMP_STUB`], 48 bytes) sits above the 34-byte `struct
+/// Library` header, below the chunk's end. (The `0x2600`..`0x2800` span the
+/// map below calls free is not: graphics.library's deep vectors reach into it.)
+pub const AHISUB_LIBRARY_BASE: u32 = 0x4364;
 
 /// Real `mathtrans.library` base address (see `crate::mathlibs`'s module
 /// docs). Placed in the space [`crate::backend::TRAP_TABLE_SIZE`] was
@@ -2570,6 +2580,18 @@ fn open_library_common<C: Cpu>(
     name: &str,
     requested_version: u32,
 ) -> Result<(), DispatchError> {
+    // The built-in AHI driver, by any of the names AHI and ARI use for it
+    // (`DEVS:AHI/volamos.audio` is a path, which is not a file).
+    let name = match ctx
+        .dos
+        .audio
+        .enabled()
+        .then(|| crate::audio::canonical_library_name(name))
+        .flatten()
+    {
+        Some(canonical) => canonical,
+        None => name,
+    };
     // A library already loaded from disk, from `LIBS:` or from the
     // `--libs-dir` override below, is opened again, as exec finds it in its
     // library list: loading it again would give it a second copy of its
@@ -3686,6 +3708,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         // format (a missing icon, tool-type parsing, BumpRevision) --
         // see crate::icon's module docs for what still fails loudly.
         crate::icon::register_icon_handlers(&mut table, &mut mem);
+        crate::audio::register_audio_handlers(&mut table, &mut mem);
         // keymap.library first: console.device's RawKeyConvert shares its
         // default-keymap state.
         let keymap = crate::keymap::register_keymap_handlers(&mut table, &mut mem);
@@ -3785,6 +3808,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         write_library_node(&mut mem, GRAPHICS_LIBRARY_BASE);
         write_library_node(&mut mem, ICON_LIBRARY_BASE);
         write_library_node(&mut mem, KEYMAP_LIBRARY_BASE);
+        // An AHI driver is version 4 ([`crate::audio`]).
+        write_library_node(&mut mem, AHISUB_LIBRARY_BASE);
+        mem.write_u16(AHISUB_LIBRARY_BASE.wrapping_add(LIB_VERSION_OFFSET), 4);
+        mem.write_u16(AHISUB_LIBRARY_BASE.wrapping_add(LIB_REVISION_OFFSET), 0);
         // A device's node type is NT_DEVICE, not write_library_node's
         // NT_LIBRARY -- see TIMER_DEVICE_BASE's doc.
         for device in [TIMER_DEVICE_BASE, CONSOLE_DEVICE_BASE] {
@@ -4273,6 +4300,21 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// the kind of thing that must never happen by default.
     pub fn enable_libs_dir_override(&mut self) {
         self.dos.libs_dir_override = true;
+    }
+
+    /// Turns audio on (issue #629): the built-in `volamos.audio` AHI
+    /// driver ([`crate::audio`]) becomes `OpenLibrary`-able, with `sink` as
+    /// its hardware. Off by default: without it the name is not a library.
+    pub fn enable_audio(&mut self, sink: Box<dyn crate::audio::AudioSink>) {
+        self.dos.audio.enable(sink);
+        self.registry
+            .register_real("volamos.audio", AHISUB_LIBRARY_BASE);
+    }
+
+    /// Ends the audio and returns what it did: closes the sink. Call when
+    /// the run is over; audio that was never enabled gives empty stats.
+    pub fn finish_audio(&mut self) -> crate::audio::AudioStats {
+        self.dos.audio.finish()
     }
 
     /// The `bsdsocket.library` state, for tests that set up what a call

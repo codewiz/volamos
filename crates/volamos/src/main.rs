@@ -339,6 +339,13 @@ struct Options {
     gdbserver_nowait: bool,
     /// `--report-json FILE` (issue #458): see [`report`].
     report_json: Option<PathBuf>,
+    /// `--audio-wav FILE` (issue #629): the top-level program's audio goes
+    /// to this WAV file, through the built-in `volamos.audio` AHI driver.
+    audio_wav: Option<PathBuf>,
+    /// The generated files `--audio-wav` makes appear
+    /// ([`volamos_core::audio::mode_file`]), in a directory that is in
+    /// `ephemeral_dirs`.
+    virtual_files: volamos_core::vfs::VirtualFiles,
     /// `--profile FILE` (issue #456): see [`profile_out`].
     profile: Option<PathBuf>,
     /// `--coverage FILE` (issue #456): see [`profile_out`].
@@ -1440,6 +1447,25 @@ struct Cli {
                       stale config file should silently keep turning on."
     )]
     stack_report: bool,
+
+    /// Play the program's audio into a WAV file (AHI programs, through the built-in
+    /// `volamos.audio` driver)
+    #[arg(
+        long = "audio-wav",
+        value_name = "FILE",
+        help_heading = "Audio",
+        long_help = "Makes a built-in AHI audio driver, `volamos.audio`, available and plays \
+                      its output into FILE as 16-bit stereo PCM at the rate AHI chose (the \
+                      driver offers one mode, `DEVS:AudioModes/VOLAMOS`, which appears there \
+                      without installing anything). A program that opens \
+                      `DEVS:AHI/volamos.audio` (ARI's server with OUTPUT=ahi:0x490001, or \
+                      `ahi.device` once a mode is chosen) plays into the file. Combined with \
+                      --clock-mhz the file is the same on every run: the driver's passes \
+                      are paced by emulated time. Only the top-level program has audio, not \
+                      programs it starts with System() or Execute(). CLI-only. See the CLI \
+                      reference."
+    )]
+    audio_wav: Option<PathBuf>,
 
     /// Write a machine-readable report of the run to FILE at exit (JSON)
     #[arg(
@@ -2855,6 +2881,8 @@ fn resolve(
         gdbserver: None,
         gdbserver_nowait: false,
         report_json: None,
+        audio_wav: None,
+        virtual_files: Default::default(),
         profile: None,
         coverage: None,
         geiger_profile: None,
@@ -3004,7 +3032,7 @@ fn vfs_config_from_opts(opts: &Options) -> Option<VfsConfig> {
         cwd: default_cwd(opts),
         lazy_volumes: opts.lazy_volumes.clone(),
         read_only: opts.read_only.clone(),
-        virtual_files: Default::default(),
+        virtual_files: opts.virtual_files.clone(),
     };
     // A directory no volume covers gets one of its own, so the program
     // has a `PROGDIR:` and home directory, and `--workbench` can lock
@@ -3438,6 +3466,59 @@ fn failure_detail(
         ])),
         _ => None,
     }
+}
+
+/// What `--audio-wav` did, at exit on stderr: the file, how long the audio
+/// was, and anything that went wrong with it.
+fn report_audio(opts: &Options, audio: &volamos_core::audio::AudioStats) {
+    let path = opts
+        .audio_wav
+        .as_ref()
+        .map_or_else(String::new, |p| p.display().to_string());
+    if audio.passes == 0 && audio.sink_error.is_none() {
+        eprintln!("volamos: --audio-wav {path}: no audio was played");
+        return;
+    }
+    let seconds = if audio.rate == 0 {
+        0.0
+    } else {
+        audio.frames as f64 / f64::from(audio.rate)
+    };
+    eprintln!(
+        "volamos: audio: {} passes, {} frames at {} Hz ({seconds:.3} s) into {path}; \
+         {} skipped, {} late",
+        audio.passes, audio.frames, audio.rate, audio.skipped_passes, audio.late_passes
+    );
+    if audio.format_errors > 0 {
+        eprintln!(
+            "volamos: audio: {} pass(es) had a buffer that is not 16-bit stereo, played as silence",
+            audio.format_errors
+        );
+    }
+    if let Some(error) = &audio.sink_error {
+        eprintln!("volamos: audio: {path}: {error}");
+    }
+}
+
+/// `--report-json`'s `audio` section: `null` without `--audio-wav`.
+fn audio_json(opts: &Options, audio: &volamos_core::audio::AudioStats) -> report::Json {
+    use report::Json;
+    let Some(path) = &opts.audio_wav else {
+        return Json::Null;
+    };
+    Json::object([
+        ("sink", Json::str("wav")),
+        ("file", Json::str(path.display().to_string())),
+        ("rate", Json::UInt(u64::from(audio.rate))),
+        ("passes", Json::UInt(audio.passes)),
+        ("frames", Json::UInt(audio.frames)),
+        ("skipped_passes", Json::UInt(audio.skipped_passes)),
+        ("late_passes", Json::UInt(audio.late_passes)),
+        ("format_errors", Json::UInt(audio.format_errors)),
+        ("underruns", Json::UInt(0)),
+        ("overruns", Json::UInt(0)),
+        ("error", Json::opt(audio.sink_error.clone(), Json::str)),
+    ])
 }
 
 /// `--report-json`'s `stack` section: `--stack-report`'s regions, `null`
@@ -4370,6 +4451,11 @@ fn build_runtime_with_vfs(
     if let Some(access) = opts.net.access() {
         runtime.enable_bsdsocket(access);
     }
+    if let Some(path) = &opts.audio_wav {
+        let sink = volamos_core::audio::WavSink::create(path)
+            .map_err(|e| format!("--audio-wav {}: {e}", path.display()))?;
+        runtime.enable_audio(Box::new(sink));
+    }
     if opts.sanitize.enabled {
         // Pairs with the `mem.enable_sanitizer()` both of `run`'s
         // loading strategies already did: that installs the shadow map,
@@ -4859,7 +4945,12 @@ fn run(opts: &Options) -> Result<i32, String> {
         );
     }
     report_stack_usage(&runtime);
+    let audio = runtime.finish_audio();
+    if opts.audio_wav.is_some() {
+        report_audio(opts, &audio);
+    }
     if report::active() {
+        report::set_audio(audio_json(opts, &audio));
         report::set_sections(
             sanitizer_json(&runtime, loaded.as_ref().map(|load| (&hunk_file, load))),
             stack_json(&runtime),
@@ -5443,6 +5534,7 @@ fn main() -> ExitCode {
     let timeout_on_command_line = cli.timeout.is_some();
     let gdbserver_nowait = cli.gdbserver_nowait;
     let report_json = cli.report_json.take();
+    let audio_wav = cli.audio_wav.take();
     let profile = cli.profile.take();
     let coverage = cli.coverage.take();
     let geiger_profile = cli.geiger_profile.take();
@@ -5516,6 +5608,26 @@ fn main() -> ExitCode {
         }
     };
     opts.report_json = report_json;
+    opts.audio_wav = audio_wav;
+    if opts.audio_wav.is_some() {
+        // The audio mode file, a virtual `DEVS:AudioModes/VOLAMOS`, in a
+        // directory removed with the run's other temporary ones.
+        match volamos_core::vfs::write_virtual_files(&[(
+            volamos_core::audio::MODE_FILE_PATH,
+            &volamos_core::audio::mode_file(),
+        )]) {
+            Ok(dir) => {
+                opts.ephemeral_dirs.push(dir.root);
+                opts.virtual_files = dir.files;
+            }
+            Err(error) => {
+                let msg = format!("--audio-wav: {error}");
+                eprintln!("volamos: {msg}");
+                report::write_config_error(i32::from(RUNTIME_ERROR_EXIT_CODE), msg);
+                return ExitCode::from(RUNTIME_ERROR_EXIT_CODE);
+            }
+        }
+    }
     opts.profile = profile;
     opts.coverage = coverage;
     opts.geiger_profile = geiger_profile;
@@ -7023,6 +7135,7 @@ mod tests {
             "--libs-dir",
             "--cpu-library",
             "--report-json",
+            "--audio-wav",
             "--profile",
             "--coverage",
             "--geiger-profile",

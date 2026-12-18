@@ -1501,6 +1501,16 @@ Exits 0 if each `Write` returned its own length, 10 otherwise. Used by
 `crates/volamos/tests/term_e2e.rs` with `--term-escapes` and
 `--term-charset`.
 
+## AHI driver host fixture: `ahihost`
+
+The host side of an AHI audio driver, as `ahi.device` and ARI's server are for
+`DEVS:AHI/volamos.audio` (issue #629): reads `DEVS:AudioModes/VOLAMOS`, opens the driver, asks
+`AHIsub_GetAttr`, allocates it, starts it, plays half a second through its own
+hooks (a known pattern, the third pass skipped by the pre-timer) and stops it.
+Run it with `--audio-wav`; there is no real-hardware oracle for the driver itself, only AHI's
+documented contract, which the fixture follows. Source of truth: `ahihost.c`, built with
+m68k-amigaos-gcc by `fixtures/build_ahihost.sh`. Used by `crates/volamos/tests/audio_e2e.rs`.
+
 ## Clock fixture: `clockdelay`
 
 What a guest sees of time while it waits (issue #629): `ReadEClock` around `Delay()`

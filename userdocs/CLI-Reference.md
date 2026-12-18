@@ -2033,6 +2033,43 @@ or in assembly:
 run with `volamos --emu68-debug --cpu 68020 prog`. Use `volatile` so the
 compiler cannot merge or drop the stores.
 
+## `--audio-wav FILE`
+
+Plays the program's audio into a WAV file, through a built-in AHI audio
+driver, `volamos.audio`. The file is 16-bit stereo PCM at the rate AHI picked
+(8000, 11025, 16000, 22050, 32000, 44100 or 48000 Hz; the driver rounds what is
+asked for to the nearest), and is a valid WAV file even if the run is killed (its
+sizes are brought up to date every second of audio). Off by default: without the
+flag there is no driver and no audio mode.
+
+```sh
+volamos --audio-wav out.wav --clock-mhz 25 --cpu 68020 ari-or-an-ahi-program
+```
+
+With the flag, `OpenLibrary("DEVS:AHI/volamos.audio")` (or `AHI/volamos.audio`,
+or `volamos.audio`) opens the driver, and a mode file `DEVS:AudioModes/VOLAMOS`
+appears, naming it and offering one mode, 16-bit stereo, audio ID `0x00490001`.
+That is what a program that hosts AHI drivers, such as
+[ARI](https://github.com/sidick/ari) with `OUTPUT=ahi:0x00490001`, needs; see
+[Supported libraries](Supported-Libraries.md#volamosaudio-the-ahi-driver) for
+what the driver does. A real file in `DEVS:AudioModes/` of the same name wins,
+and a `DEVS:AudioModes` directory of your own is not merged with the generated
+one, so the mode file is found by its path but not listed there.
+
+**Reproducible captures.** With [`--clock-mhz`](#-clock-mhz-n) the driver's passes
+are paced by emulated time, so the same program with the same options gives the
+same file, however fast the host is; without it they follow the host's clock,
+the way real hardware would. At exit volamos prints what was played:
+
+```console
+volamos: audio: 50 passes, 22050 frames at 44100 Hz (0.500 s) into out.wav; 1 skipped, 0 late
+```
+
+`skipped` counts passes the program's pre-timer asked to skip (they are
+silent), and `late` passes that came more than a period after they were due.
+Only the top-level program has audio, not programs it starts with `System()` or
+`Execute()`. CLI-only (there is no config-file key). The WAV file is the only sink so far.
+
 ## `--stack-report`
 
 Tracks the lowest `A7` ever reached on each distinct stack region the
@@ -2094,6 +2131,7 @@ something that was not asked for are `null`, never missing.
 | `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
 | `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total` (an empty list when no library call was ever dispatched) |
 | `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report) and `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) |
+| `audio` | `null` without [`--audio-wav`](#-audio-wav-file), else `sink` (`wav`), `file`, `rate`, `passes`, `frames`, `skipped_passes`, `late_passes`, `format_errors`, `underruns` and `overruns` (both 0 for a file) and `error` (the sink's failure, else `null`) |
 
 `outcome.reason` is one of:
 

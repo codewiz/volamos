@@ -1101,6 +1101,34 @@ and `MakeDosNode`/`AddDosNode`/`AddBootNode` (mount a filesystem;
 volumes come from `-V`/`-a` instead). Each fails loudly, naming the
 library and LVO.
 
+## volamos.audio: the AHI driver
+
+With [`--audio-wav`](CLI-Reference.md#-audio-wav-file), volamos has a built-in
+**AHI audio driver**, so AHI programs make sound: it is the library
+`DEVS:AHI/volamos.audio` that `ahi.device` (the one you supply) or a program
+that hosts AHI drivers itself, such as ARI's server, opens with `OpenLibrary()`,
+and whose "hardware" is the WAV file. Without the flag, none of this exists.
+
+- **What it offers.** One mode, `DEVS:AudioModes/VOLAMOS` (audio ID
+  `0x00490001`, "volamos:16 bit stereo++"), which volamos provides as a virtual
+  file (it appears where `DEVS:` has no such file), and the library, version 4,
+  under its name, `AHI/volamos.audio` and `DEVS:AHI/volamos.audio`. It mixes with
+  AHI's routines (`AHISF_MIXING`), takes 16-bit stereo, and leaves the buffer length to
+  the host from the player frequency (`AHISF_TIMING`). Rates 8000, 11025, 16000, 22050,
+  32000, 44100 and 48000 Hz. No hi-fi (32-bit), recording, effects, or per-channel
+  mixing; `AHIsub_SetVol` and the others the host does itself answer `AHIS_UNKNOWN`.
+- **How it plays.** `AHIsub_Start` starts a process of its own that, once per buffer,
+  calls the player hook, the pre-timer function (if it says skip, the pass is silent),
+  the mixer hook and the post-timer function, as AHI's driver documentation says, and
+  writes the buffer to the file. It runs under `Forbid()` while it mixes, at priority 60.
+  `AHIsub_Stop` ends it within one buffer. One allocation at a time: a second
+  `AHIsub_AllocAudio` gets `AHISF_ERROR` until the first is freed.
+- **Time.** Passes are paced by the run's clock: the host's normally, emulated time
+  under `--clock-mhz` (the same file every run). See [`--clock-mhz`](CLI-Reference.md#-clock-mhz-n).
+- **Not yet.** Live output to the host's audio device, and loading `ahi.device` itself
+  from `DEVS:` (a disk-based device), which is what an AHI *program* needs: today the
+  driver is for a program that hosts AHI drivers.
+
 ## icon.library
 
 ROM-resident on 3.x — it isn't on a Workbench 3.1.4 install disk at

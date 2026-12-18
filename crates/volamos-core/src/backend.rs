@@ -121,8 +121,10 @@ pub const TRAP_TABLE_BASE: u32 = 0x0400;
 /// for `scsi.device`'s (see `crate::dispatch::SCSI_DEVICE_BASE`; a double
 /// chunk, as its base carries the `NSCMD_DEVICEQUERY` command list), and
 /// once more from `0x3A04` for `bsdsocket.library`'s, whose resolver calls
-/// outgrew its first chunk (see `crate::dispatch::BSDSOCKET_LIBRARY_BASE`).
-pub const TRAP_TABLE_SIZE: u32 = 0x3E04;
+/// outgrew its first chunk (see `crate::dispatch::BSDSOCKET_LIBRARY_BASE`),
+/// and once more from `0x4204` for the `volamos.audio` AHI driver's (see
+/// `crate::dispatch::AHISUB_LIBRARY_BASE`).
+pub const TRAP_TABLE_SIZE: u32 = 0x4004;
 
 /// First guest address *after* the reserved trap table region
 /// (exclusive). Guest code, data, and stack should live at or above this

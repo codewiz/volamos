@@ -9,6 +9,7 @@
 //! Currently this crate only contains the CPU/memory scaffolding
 //! ([`cpu`], [`memory`]); no concrete m68k emulator is integrated yet.
 
+pub mod audio;
 pub mod backend;
 pub mod battclock;
 pub mod bsdsocket;

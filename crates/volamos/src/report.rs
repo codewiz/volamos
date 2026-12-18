@@ -208,6 +208,7 @@ struct State {
     sanitizer: Option<Json>,
     stack: Option<Json>,
     clock: Option<Json>,
+    audio: Option<Json>,
     /// The guest's own return value, before 97/99 replaced it.
     guest_exit: Option<i32>,
     /// What `run` found the run to be, if it got that far.
@@ -228,6 +229,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     sanitizer: None,
     stack: None,
     clock: None,
+    audio: None,
     guest_exit: None,
     reason: None,
     detail: None,
@@ -271,6 +273,11 @@ pub fn set_sections(sanitizer: Json, stack: Json, clock: Json) {
     st.sanitizer = Some(sanitizer);
     st.stack = Some(stack);
     st.clock = Some(clock);
+}
+
+/// `--audio-wav`'s section of the report (`null` without the flag).
+pub fn set_audio(audio: Json) {
+    state().audio = Some(audio);
 }
 
 /// The guest's own return value and what became of the run, noted by `run`
@@ -321,6 +328,7 @@ fn document(st: &State, reason: &Reason, exit_code: i32) -> Json {
         ("sanitizer", section(&st.sanitizer)),
         ("stack", section(&st.stack)),
         ("clock", section(&st.clock)),
+        ("audio", section(&st.audio)),
     ])
 }
 

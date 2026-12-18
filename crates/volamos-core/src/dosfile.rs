@@ -472,6 +472,8 @@ pub struct DosState {
     /// a present-but-broken file there is a hard error rather than a
     /// silent fallback.
     pub(crate) libs_dir_override: bool,
+    /// The `volamos.audio` AHI driver's state ([`crate::audio`], issue #629).
+    pub(crate) audio: crate::audio::AudioState,
     /// Guest `FileHandle` struct address -> host backing. `pub(crate)`
     /// for the same reason [`HostHandle`] itself is -- see that type's
     /// doc.
@@ -730,6 +732,7 @@ impl DosState {
         Self {
             vfs,
             libs_dir_override: false,
+            audio: crate::audio::AudioState::default(),
             handles: HashMap::new(),
             io_err: 0,
             input_handle: None,
