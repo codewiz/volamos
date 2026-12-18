@@ -83,6 +83,7 @@ pub mod netdb;
 pub mod netif;
 pub mod profile;
 pub mod rdbdisk;
+pub mod runclock;
 pub mod sanitize;
 pub mod sasc;
 #[cfg(test)]

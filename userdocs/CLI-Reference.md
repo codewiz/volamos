@@ -906,7 +906,8 @@ SOURCE_DATE_EPOCH=1769862645 volamos smake      # the same, as reproducible-buil
 - **The clock stands still.** Every read of it gives `WHEN`:
   `DateStamp`, `GetSysTime`/`TR_GETSYSTIME`, `battclock.resource`,
   Intuition's `CurrentTime`, and the "Today" and "Tomorrow" that
-  `DateToStr` substitutes. `Delay` and the timers still wait their time; a
+  `DateToStr` substitutes. `Delay` and the timers still wait their time (under
+  [`--clock-mhz`](#-clock-mhz-n), emulated time); a
   program that waits for the date to change, or times out by polling
   `DateStamp` or `GetSysTime`, sees none pass and waits forever.
 - **`--date-advance` lets it run on** from `WHEN` with the host's elapsed
@@ -995,9 +996,26 @@ while still printing a normal-looking summary — refused for the same
 "an explicit error beats a silently wrong answer" reason as the `--jit`
 conflict above.
 
-Only `ReadEClock` changes. `GetSysTime`, `TR_GETSYSTIME`, `DateStamp`,
-and `CurrentTime` all still read the real host clock — a benchmark run
-under `--clock-mhz` doesn't think it's 1978.
+**Waiting is in emulated time too.** `Delay`, `timer.device`'s
+`TR_ADDREQUEST` requests, the scheduler's time slice and the interval at
+which a task with a `tc_Launch` is interrupted are all measured against that
+same clock, so what a program sees of time is consistent and does not depend
+on how fast the host is: a `Delay(50)` between two `ReadEClock` calls reads
+one second apart, which the guest used to see only as the cycles it ran, and
+which task runs when no longer varies with host load. A wait costs the host
+nothing: when every task is blocked and the next event is a deadline, the
+clock simply advances to it (those cycles count in the exit report like any
+others). With the same options and inputs, a run's timing, and so what its
+tasks print and write, is the same every time.
+
+What stays on the host's clock is real I/O and the date: `bsdsocket.library`
+waits and timeouts, the terminal's timeouts, and `GetSysTime`,
+`TR_GETSYSTIME`, `DateStamp` and `CurrentTime`, which still read the real
+host clock (see [`--date`](#-date-when-date-advance-source_date_epoch)) — a
+benchmark run under `--clock-mhz` doesn't think it's 1978. A program that
+sleeps on a socket under `--clock-mhz` still waits for the real network, and
+`--date-advance` follows the host's elapsed time, so it hardly moves while the
+guest's waits cost none.
 
 When `--clock-mhz` is active, volamos also prints the run's total at
 exit, on stderr:

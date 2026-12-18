@@ -353,7 +353,7 @@ pub(crate) fn block_current_for<C: Cpu + 'static>(
     let deadline = ctx.timers.delay_deadline(task, duration);
 
     loop {
-        if std::time::Instant::now() >= deadline {
+        if ctx.timers.now() >= deadline {
             ctx.timers.remove_delay(task);
             return false;
         }
@@ -388,10 +388,7 @@ pub(crate) fn block_current_for<C: Cpu + 'static>(
             // sleep out the remainder for real, the same reasoning
             // `fire_earliest`'s own fallback sleep uses -- nothing else
             // could possibly make progress while this sleeps anyway.
-            let now = std::time::Instant::now();
-            if deadline > now {
-                std::thread::sleep(deadline - now);
-            }
+            ctx.timers.sleep_until(deadline);
             ctx.timers.remove_delay(task);
             return false;
         }

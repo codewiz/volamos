@@ -1501,6 +1501,15 @@ Exits 0 if each `Write` returned its own length, 10 otherwise. Used by
 `crates/volamos/tests/term_e2e.rs` with `--term-escapes` and
 `--term-charset`.
 
+## Clock fixture: `clockdelay`
+
+What a guest sees of time while it waits (issue #629): `ReadEClock` around `Delay()`
+in the main task and in a second process, rounded to 50 ms, and with the argument `exact`
+the raw E-clock ticks of one `Delay(50)`. The same output on a real Kickstart 3.1; under
+`--clock-mhz` the E-clock is emulated time and the waits cost the host nothing. Source of
+truth: `clockdelay.c`, built with m68k-amigaos-gcc by `fixtures/build_clockdelay.sh`. Used
+by `crates/volamos/tests/clock_delay_e2e.rs`.
+
 ## Public-port fixture: `publicports`
 
 `AddPort`, `FindPort` and `RemPort` (issue #629, ARI's server asks `FindPort` whether

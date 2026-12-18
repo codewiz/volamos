@@ -4147,6 +4147,9 @@ impl<C: Cpu + 'static> Runtime<C> {
         // Every built-in library has its handlers and its header by now.
         table.write_jump_table_sizes(&mut mem);
 
+        // The run's clock, taken before `cpu` moves into the runtime.
+        let run_clock = cpu.run_clock();
+
         Self {
             cpu,
             mem,
@@ -4163,7 +4166,11 @@ impl<C: Cpu + 'static> Runtime<C> {
             continuations: ContinuationStack::new(),
             bsdsocket: BsdSocketState::new(),
             intuition: crate::intuition::IntuitionState::new(),
-            timers: exectask::PendingTimers::new(),
+            timers: {
+                let mut timers = exectask::PendingTimers::new();
+                timers.set_clock(run_clock);
+                timers
+            },
             devices,
             disks: crate::scsidev::ScsiDevice::new(),
             quantum_end: None,
@@ -5747,7 +5754,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// Whether it is time to call the running task's `tc_Launch` as if exec
     /// had interrupted and resumed it ([`LAUNCH_TICK`]).
     fn launch_is_due(&self) -> bool {
-        self.launch_poll.is_some_and(|due| Instant::now() >= due)
+        self.launch_poll.is_some_and(|due| self.timers.now() >= due)
             && self.running_task_wants_launch()
             && !self.continuations.has_pending_for(self.task)
     }
@@ -6277,7 +6284,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                     if self.tasks.has_ready_rival(&self.mem) {
                         let end = *self
                             .quantum_end
-                            .get_or_insert_with(|| Instant::now() + QUANTUM);
+                            .get_or_insert_with(|| self.timers.now() + QUANTUM);
                         deadline = Some(deadline.map_or(end, |d| d.min(end)));
                     } else {
                         self.quantum_end = None;
@@ -6287,7 +6294,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // traps, so poll the flag too while there is more
                     // than one task.
                     if self.host_break_folding && self.tasks.has_others() {
-                        let now = Instant::now();
+                        let now = self.timers.now();
                         let poll = *self
                             .host_break_poll
                             .get_or_insert_with(|| now + HOST_BREAK_POLL);
@@ -6319,7 +6326,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                     {
                         let due = *self
                             .launch_poll
-                            .get_or_insert_with(|| Instant::now() + self.launch_tick);
+                            .get_or_insert_with(|| self.timers.now() + self.launch_tick);
                         deadline = Some(deadline.map_or(due, |d| d.min(due)));
                     } else {
                         self.launch_poll = None;
@@ -6489,7 +6496,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                     if self.host_break_folding {
                         exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
                     }
-                    let quantum_over = self.quantum_end.is_some_and(|end| Instant::now() >= end);
+                    let quantum_over = self.quantum_end.is_some_and(|end| self.timers.now() >= end);
                     // Not out of supervisor mode, as real exec does not
                     // dispatch from there (a `Supervisor()` routine, an
                     // exception handler): the stop is just one more soon.

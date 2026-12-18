@@ -2302,9 +2302,17 @@ fn wait_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
             && crate::hostterm::stdin_is_raw()
         {
             let deadline = ctx.timers.earliest_deadline();
-            if deadline.is_none_or(|d| std::time::Instant::now() < d)
-                && crate::hostterm::wait_for_console_input_until(deadline)
-            {
+            // Under `--clock-mhz` the deadline is in emulated time, which the
+            // terminal wait (a host-time poll) cannot be given, and which does
+            // not pass while the guest waits: skip it and let the timer fire,
+            // the clock jumping to it. With no timer pending there is
+            // nothing to fire and the console is the only thing that can wake
+            // the task, on the host's time.
+            let wait_on_console = match deadline {
+                None => true,
+                Some(d) => !ctx.timers.is_emulated() && ctx.timers.now() < d,
+            };
+            if wait_on_console && crate::hostterm::wait_for_console_input_until(deadline) {
                 crate::hostterm::pump_console_breaks_now();
                 fold_pending_host_break(ctx.mem, ctx.tasks);
                 continue;
@@ -3164,6 +3172,9 @@ fn timer_driver<C: Cpu + 'static>() -> DeviceDriver<C> {
 /// progress except a still-pending timer -- is exactly what
 /// [`Self::fire_earliest`] is for; see [`wait_handler`]'s retry loop.
 pub struct PendingTimers {
+    /// What deadlines are measured against and what waiting spends:
+    /// [`crate::runclock`].
+    clock: crate::runclock::RunClock,
     entries: Vec<PendingTimer>,
     /// Tasks blocked in `WaitIO` (or `DoIO`'s wait) on any device's
     /// request, by the request they wait on (issue #295; issue #461 for
@@ -3238,9 +3249,33 @@ impl Default for PendingTimers {
 impl PendingTimers {
     pub fn new() -> Self {
         Self {
+            clock: crate::runclock::RunClock::host(),
             entries: Vec::new(),
             io_waiters: std::collections::HashMap::new(),
         }
+    }
+
+    /// Measures deadlines against `clock`, the CPU's own
+    /// ([`crate::cpu::Cpu::run_clock`]).
+    pub(crate) fn set_clock(&mut self, clock: crate::runclock::RunClock) {
+        self.clock = clock;
+    }
+
+    /// Whether the run's clock is the emulated one (`--clock-mhz`).
+    pub(crate) fn is_emulated(&self) -> bool {
+        self.clock.is_emulated()
+    }
+
+    /// The time now on this run's clock ([`crate::runclock`]): what every
+    /// deadline is compared with.
+    pub(crate) fn now(&self) -> std::time::Instant {
+        self.clock.now()
+    }
+
+    /// Waits until `deadline` on this run's clock: sleeps, or under
+    /// `--clock-mhz` advances emulated time.
+    pub(crate) fn sleep_until(&self, deadline: std::time::Instant) {
+        self.clock.sleep_until(deadline);
     }
 
     /// Registers `ioreq` (a `TR_ADDREQUEST` request already past
@@ -3283,7 +3318,7 @@ impl PendingTimers {
         {
             return entry.deadline;
         }
-        let deadline = std::time::Instant::now() + duration;
+        let deadline = self.now() + duration;
         self.entries.push(PendingTimer {
             completion: TimerCompletion::Delay(task),
             deadline,
@@ -3388,7 +3423,7 @@ impl PendingTimers {
     /// own loop -- the ordinary path for a timer (or another task's
     /// `Delay`) that genuinely elapsed while other guest code ran.
     pub(crate) fn fire_due<M: AddressSpace>(&mut self, mem: &mut M, tasks: &mut TaskScheduler) {
-        let now = std::time::Instant::now();
+        let now = self.now();
         let mut due = Vec::new();
         for entry in &mut self.entries {
             if !entry.elapsed && entry.deadline <= now {
@@ -3485,10 +3520,7 @@ impl PendingTimers {
         {
             return false;
         }
-        let now = std::time::Instant::now();
-        if deadline > now {
-            std::thread::sleep(deadline - now);
-        }
+        self.sleep_until(deadline);
         // A fired `Delay` entry stays, flagged -- see [`PendingTimer::
         // elapsed`]'s doc. A completed `Request` goes, as always.
         let completion = match self.entries[idx].completion {
@@ -3597,11 +3629,8 @@ fn timer_begin_io<C: Cpu + 'static>(
     let flags = ctx.mem.read_u8(ioreq + IO_FLAGS_OFFSET);
     if flags & IOF_QUICK == 0 || !call.is_do_io() {
         // `begin_io` clears `IOF_QUICK` for the kept request.
-        ctx.timers.push(
-            ioreq,
-            std::time::Instant::now() + duration,
-            ctx.current_task,
-        );
+        ctx.timers
+            .push(ioreq, ctx.timers.now() + duration, ctx.current_task);
         return Ok(BeginIo::Pending);
     }
     let retrap = ctx.timers.has_delay(ctx.current_task);
@@ -3634,7 +3663,7 @@ fn timer_wait_io<C: Cpu + 'static>(
     let Some(deadline) = ctx.timers.request_deadline(ioreq) else {
         return Ok(WaitStep::Done { waited: false });
     };
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let remaining = deadline.saturating_duration_since(ctx.timers.now());
     if crate::dosdate::block_current_for(ctx, remaining) {
         return Ok(WaitStep::Blocked);
     }
