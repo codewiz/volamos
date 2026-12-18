@@ -342,7 +342,10 @@ struct Options {
     /// `--audio-wav FILE` (issue #629): the top-level program's audio goes
     /// to this WAV file, through the built-in `volamos.audio` AHI driver.
     audio_wav: Option<PathBuf>,
-    /// The generated files `--audio-wav` makes appear
+    /// `--audio` (issue #629): the audio is played through the host's audio
+    /// device. Needs the `host-audio` build feature.
+    audio_live: bool,
+    /// The generated files `--audio`/`--audio-wav` make appear
     /// ([`volamos_core::audio::mode_file`]), in a directory that is in
     /// `ephemeral_dirs`.
     virtual_files: volamos_core::vfs::VirtualFiles,
@@ -1447,6 +1450,24 @@ struct Cli {
                       stale config file should silently keep turning on."
     )]
     stack_report: bool,
+
+    /// Play the program's audio through the host's audio device (AHI programs, through
+    /// the built-in `volamos.audio` driver)
+    #[arg(
+        long = "audio",
+        help_heading = "Audio",
+        long_help = "Makes the built-in AHI audio driver, `volamos.audio`, available and plays \
+                      its output through the host's default audio device, in real time, \
+                      resampled to the device's rate. With --audio-wav as well, the same audio \
+                      also goes to the file. Needs a volamos built with the `host-audio` \
+                      feature (cargo build --features host-audio; Linux needs the ALSA \
+                      development files). Cannot be combined with --clock-mhz: a device plays \
+                      in real time and emulated time does not. At exit volamos reports any \
+                      underruns (the device wanted audio the program had not produced) and \
+                      overruns. Only the top-level program has audio. CLI-only. See the CLI \
+                      reference."
+    )]
+    audio: bool,
 
     /// Play the program's audio into a WAV file (AHI programs, through the built-in
     /// `volamos.audio` driver)
@@ -2882,6 +2903,7 @@ fn resolve(
         gdbserver_nowait: false,
         report_json: None,
         audio_wav: None,
+        audio_live: false,
         virtual_files: Default::default(),
         profile: None,
         coverage: None,
@@ -3468,15 +3490,74 @@ fn failure_detail(
     }
 }
 
-/// What `--audio-wav` did, at exit on stderr: the file, how long the audio
-/// was, and anything that went wrong with it.
+/// Whether `--audio` or `--audio-wav` can be honoured with the options given.
+fn check_audio(opts: &Options) -> Result<(), String> {
+    if !opts.audio_live {
+        return Ok(());
+    }
+    if cfg!(not(feature = "host-audio")) {
+        return Err(
+            "--audio: this volamos was built without host audio (cargo build --features \
+             host-audio); --audio-wav FILE plays into a file with any build"
+                .to_string(),
+        );
+    }
+    if opts.clock_mhz.is_some() {
+        return Err(
+            "--audio cannot be combined with --clock-mhz: the audio device plays in real \
+             time and --clock-mhz's emulated time does not; use --audio-wav FILE for a \
+             reproducible capture"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The sink `--audio` and `--audio-wav` ask for: the WAV file, the host
+/// device, or both; `None` for neither.
+fn make_audio_sink(
+    opts: &Options,
+) -> Result<Option<Box<dyn volamos_core::audio::AudioSink>>, String> {
+    let mut sinks: Vec<Box<dyn volamos_core::audio::AudioSink>> = Vec::new();
+    if let Some(path) = &opts.audio_wav {
+        let sink = volamos_core::audio::WavSink::create(path)
+            .map_err(|e| format!("--audio-wav {}: {e}", path.display()))?;
+        sinks.push(Box::new(sink));
+    }
+    #[cfg(feature = "host-audio")]
+    if opts.audio_live {
+        sinks.push(Box::new(volamos_core::hostaudio::HostSink::new()));
+    }
+    Ok(match sinks.len() {
+        0 => None,
+        1 => sinks.pop(),
+        _ => Some(Box::new(volamos_core::audio::TeeSink::new(sinks))),
+    })
+}
+
+/// What the audio went to, for the reports: `wav`, `host`, or `wav+host`.
+fn audio_sink_name(opts: &Options) -> &'static str {
+    match (opts.audio_wav.is_some(), opts.audio_live) {
+        (true, true) => "wav+host",
+        (false, true) => "host",
+        (true, false) => "wav",
+        (false, false) => "none",
+    }
+}
+
+/// What `--audio`/`--audio-wav` did, at exit on stderr: where it went, how
+/// long the audio was, and anything that went wrong with it.
 fn report_audio(opts: &Options, audio: &volamos_core::audio::AudioStats) {
-    let path = opts
-        .audio_wav
-        .as_ref()
-        .map_or_else(String::new, |p| p.display().to_string());
+    let mut to = Vec::new();
+    if let Some(path) = &opts.audio_wav {
+        to.push(path.display().to_string());
+    }
+    if opts.audio_live {
+        to.push("the host audio device".to_string());
+    }
+    let path = to.join(" and ");
     if audio.passes == 0 && audio.sink_error.is_none() {
-        eprintln!("volamos: --audio-wav {path}: no audio was played");
+        eprintln!("volamos: audio: nothing was played into {path}");
         return;
     }
     let seconds = if audio.rate == 0 {
@@ -3495,28 +3576,43 @@ fn report_audio(opts: &Options, audio: &volamos_core::audio::AudioStats) {
             audio.format_errors
         );
     }
+    let sink = &audio.sink;
+    if sink.underruns > 0 || sink.overruns > 0 {
+        eprintln!(
+            "volamos: audio: {} underrun(s) ({} frames of silence played), {} overrun(s) \
+             ({} frames dropped)",
+            sink.underruns, sink.underrun_frames, sink.overruns, sink.overrun_frames
+        );
+    }
     if let Some(error) = &audio.sink_error {
         eprintln!("volamos: audio: {path}: {error}");
     }
 }
 
-/// `--report-json`'s `audio` section: `null` without `--audio-wav`.
+/// `--report-json`'s `audio` section: `null` without `--audio` or `--audio-wav`.
 fn audio_json(opts: &Options, audio: &volamos_core::audio::AudioStats) -> report::Json {
     use report::Json;
-    let Some(path) = &opts.audio_wav else {
+    if opts.audio_wav.is_none() && !opts.audio_live {
         return Json::Null;
-    };
+    }
     Json::object([
-        ("sink", Json::str("wav")),
-        ("file", Json::str(path.display().to_string())),
+        ("sink", Json::str(audio_sink_name(opts))),
+        (
+            "file",
+            Json::opt(opts.audio_wav.as_ref(), |p| {
+                Json::str(p.display().to_string())
+            }),
+        ),
         ("rate", Json::UInt(u64::from(audio.rate))),
         ("passes", Json::UInt(audio.passes)),
         ("frames", Json::UInt(audio.frames)),
         ("skipped_passes", Json::UInt(audio.skipped_passes)),
         ("late_passes", Json::UInt(audio.late_passes)),
         ("format_errors", Json::UInt(audio.format_errors)),
-        ("underruns", Json::UInt(0)),
-        ("overruns", Json::UInt(0)),
+        ("underruns", Json::UInt(audio.sink.underruns)),
+        ("underrun_frames", Json::UInt(audio.sink.underrun_frames)),
+        ("overruns", Json::UInt(audio.sink.overruns)),
+        ("overrun_frames", Json::UInt(audio.sink.overrun_frames)),
         ("error", Json::opt(audio.sink_error.clone(), Json::str)),
     ])
 }
@@ -4451,10 +4547,8 @@ fn build_runtime_with_vfs(
     if let Some(access) = opts.net.access() {
         runtime.enable_bsdsocket(access);
     }
-    if let Some(path) = &opts.audio_wav {
-        let sink = volamos_core::audio::WavSink::create(path)
-            .map_err(|e| format!("--audio-wav {}: {e}", path.display()))?;
-        runtime.enable_audio(Box::new(sink));
+    if let Some(sink) = make_audio_sink(opts)? {
+        runtime.enable_audio(sink);
     }
     if opts.sanitize.enabled {
         // Pairs with the `mem.enable_sanitizer()` both of `run`'s
@@ -4946,7 +5040,7 @@ fn run(opts: &Options) -> Result<i32, String> {
     }
     report_stack_usage(&runtime);
     let audio = runtime.finish_audio();
-    if opts.audio_wav.is_some() {
+    if opts.audio_wav.is_some() || opts.audio_live {
         report_audio(opts, &audio);
     }
     if report::active() {
@@ -5535,6 +5629,7 @@ fn main() -> ExitCode {
     let gdbserver_nowait = cli.gdbserver_nowait;
     let report_json = cli.report_json.take();
     let audio_wav = cli.audio_wav.take();
+    let audio_live = cli.audio;
     let profile = cli.profile.take();
     let coverage = cli.coverage.take();
     let geiger_profile = cli.geiger_profile.take();
@@ -5609,7 +5704,13 @@ fn main() -> ExitCode {
     };
     opts.report_json = report_json;
     opts.audio_wav = audio_wav;
-    if opts.audio_wav.is_some() {
+    opts.audio_live = audio_live;
+    if let Err(msg) = check_audio(&opts) {
+        eprintln!("volamos: {msg}");
+        report::write_config_error(i32::from(RUNTIME_ERROR_EXIT_CODE), msg);
+        return ExitCode::from(RUNTIME_ERROR_EXIT_CODE);
+    }
+    if opts.audio_wav.is_some() || opts.audio_live {
         // The audio mode file, a virtual `DEVS:AudioModes/VOLAMOS`, in a
         // directory removed with the run's other temporary ones.
         match volamos_core::vfs::write_virtual_files(&[(
@@ -7544,6 +7645,36 @@ mod tests {
             err.contains("--no-jit") && err.contains("config"),
             "error should mention overriding via --no-jit or editing the config file: {err}"
         );
+    }
+
+    #[test]
+    fn audio_is_refused_without_the_host_audio_feature_and_with_clock_mhz() {
+        let mut opts = parse_args(args(&["prog"])).unwrap();
+        assert!(check_audio(&opts).is_ok(), "no --audio, nothing to refuse");
+        opts.audio_live = true;
+        let err = check_audio(&opts);
+        if cfg!(feature = "host-audio") {
+            assert!(err.is_ok(), "{err:?}");
+            opts.clock_mhz = Some(25.0);
+            let err = check_audio(&opts).unwrap_err();
+            assert!(
+                err.contains("--clock-mhz") && err.contains("--audio-wav"),
+                "{err}"
+            );
+        } else {
+            let err = err.unwrap_err();
+            assert!(
+                err.contains("host-audio") && err.contains("--audio-wav"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_wav_alone_is_never_refused() {
+        let mut opts = parse_args(args(&["--clock-mhz", "25", "prog"])).unwrap();
+        opts.audio_wav = Some(PathBuf::from("out.wav"));
+        assert!(check_audio(&opts).is_ok());
     }
 
     #[test]

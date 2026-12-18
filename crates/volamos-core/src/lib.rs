@@ -10,6 +10,7 @@
 //! ([`cpu`], [`memory`]); no concrete m68k emulator is integrated yet.
 
 pub mod audio;
+pub mod audioring;
 pub mod backend;
 pub mod battclock;
 pub mod bsdsocket;
@@ -66,6 +67,8 @@ pub mod expansion;
 pub mod ffsvol;
 pub mod graphics;
 pub mod guestmem;
+#[cfg(feature = "host-audio")]
+pub mod hostaudio;
 pub mod hostterm;
 pub mod icon;
 pub mod iconfile;

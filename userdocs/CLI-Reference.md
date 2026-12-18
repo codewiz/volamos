@@ -2033,6 +2033,38 @@ or in assembly:
 run with `volamos --emu68-debug --cpu 68020 prog`. Use `volatile` so the
 compiler cannot merge or drop the stores.
 
+## `--audio`
+
+Plays the program's audio through the **host's audio device** (the default
+output), in real time, through the built-in AHI driver `volamos.audio`
+(see [`--audio-wav`](#-audio-wav-file), which describes the driver and the
+mode it offers, and works the same with this flag). Off by default.
+
+```sh
+volamos --audio --cpu 68030 --jit ari-or-an-ahi-program
+```
+
+- **Needs a volamos built with the `host-audio` feature** (`cargo build --release
+  --features host-audio`; see [Building from source](Building-from-Source.md)). The release
+  binaries are built without it, to keep them free of an audio library; there `--audio` is
+  an error that says so.
+- **Cannot be combined with [`--clock-mhz`](#-clock-mhz-n):** the device plays in real time
+  and emulated time does not. Use `--audio-wav` for a reproducible capture.
+- **The rate and channels are the device's.** The driver mixes at the rate the program chose
+  (8000 to 48000 Hz); volamos resamples linearly to the device's rate and plays the two
+  channels on its first two (a mono device gets both mixed). Playback starts once 50 ms of
+  audio is buffered and the buffer holds half a second.
+- **Underruns and overruns** are reported at exit, and in [`--report-json`](#-report-json-file)'s
+  `audio` section: an *underrun* is the device wanting audio the program had not produced yet
+  (silence is played, and counted once per run of missing frames, with the frames), an
+  *overrun* is the program producing more than the buffer holds (the new frames are dropped).
+  Running dry once the program has stopped is the end of the audio, not an underrun. The
+  usual cause of underruns is a host too slow for the program's own mixing: try
+  [`--jit`](#-jit) or a release build.
+- **With `--audio-wav` as well,** the same audio also goes to the file.
+- If the device cannot be opened (none, or it is busy), volamos says so at once and the
+  program runs on without sound.
+
 ## `--audio-wav FILE`
 
 Plays the program's audio into a WAV file, through a built-in AHI audio
@@ -2068,7 +2100,8 @@ volamos: audio: 50 passes, 22050 frames at 44100 Hz (0.500 s) into out.wav; 1 sk
 `skipped` counts passes the program's pre-timer asked to skip (they are
 silent), and `late` passes that came more than a period after they were due.
 Only the top-level program has audio, not programs it starts with `System()` or
-`Execute()`. CLI-only (there is no config-file key). The WAV file is the only sink so far.
+`Execute()`. CLI-only (there is no config-file key). With [`--audio`](#-audio) the same
+audio also plays through the host's audio device.
 
 ## `--stack-report`
 
@@ -2131,7 +2164,7 @@ something that was not asked for are `null`, never missing.
 | `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
 | `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total` (an empty list when no library call was ever dispatched) |
 | `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report) and `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) |
-| `audio` | `null` without [`--audio-wav`](#-audio-wav-file), else `sink` (`wav`), `file`, `rate`, `passes`, `frames`, `skipped_passes`, `late_passes`, `format_errors`, `underruns` and `overruns` (both 0 for a file) and `error` (the sink's failure, else `null`) |
+| `audio` | `null` without [`--audio`](#-audio) or [`--audio-wav`](#-audio-wav-file), else `sink` (`wav`, `host` or `wav+host`), `file` (`null` without `--audio-wav`), `rate`, `passes`, `frames`, `skipped_passes`, `late_passes`, `format_errors`, `underruns`, `underrun_frames`, `overruns`, `overrun_frames` (all 0 for a file) and `error` (the sink's failure, else `null`) |
 
 `outcome.reason` is one of:
 

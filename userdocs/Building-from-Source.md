@@ -18,6 +18,17 @@ for putting it on your `PATH`.
 For local development, `cargo run -p volamos -- <args>` is the quicker
 edit-compile-run loop instead of a separate build step.
 
+**Live audio output** ([`--audio`](CLI-Reference.md#-audio)) is a cargo
+feature, off by default so the binary needs no audio library:
+
+```sh
+cargo build --release --features host-audio
+```
+
+On Linux this needs the ALSA development files (`libasound2-dev` on Debian
+and Ubuntu, `alsa-lib-devel` on Fedora); macOS and Windows need nothing.
+`--audio-wav` works with any build.
+
 ## Running the test suite
 
 ```sh

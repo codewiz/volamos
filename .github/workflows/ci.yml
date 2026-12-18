@@ -39,6 +39,36 @@ jobs:
       - name: Test
         run: cargo test --all
 
+  # `--audio` (live audio output) is a cargo feature, off in the release
+  # binaries: it links the system's audio library on Linux. Built and linted
+  # here so it does not rot; the tests that need no device run too.
+  host-audio:
+    name: Host audio feature (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the ALSA development files
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+
+      - uses: ./.github/actions/rust-setup
+        with:
+          cache-key: host-audio-${{ runner.os }}
+          components: clippy
+
+      - name: Clippy
+        run: cargo clippy --all-targets --features host-audio -- -D warnings
+
+      - name: Test
+        run: cargo test --all --features host-audio
+
   docs-build:
     name: Docs site (strict build)
     runs-on: ubuntu-latest

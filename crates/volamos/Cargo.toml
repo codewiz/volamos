@@ -11,6 +11,10 @@ description = "volamos: a Wine-style runtime for classic AmigaOS m68k CLI binari
 name = "volamos"
 path = "src/main.rs"
 
+[features]
+# `--audio` (live output to the host's audio device); see volamos-core's.
+host-audio = ["volamos-core/host-audio"]
+
 [dependencies]
 volamos-core = { workspace = true }
 clap = { version = "4", features = ["derive"] }

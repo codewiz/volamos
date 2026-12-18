@@ -1108,11 +1108,11 @@ library and LVO.
 
 ## volamos.audio: the AHI driver
 
-With [`--audio-wav`](CLI-Reference.md#-audio-wav-file), volamos has a built-in
+With [`--audio-wav`](CLI-Reference.md#-audio-wav-file) or [`--audio`](CLI-Reference.md#-audio), volamos has a built-in
 **AHI audio driver**, so AHI programs make sound: it is the library
 `DEVS:AHI/volamos.audio` that `ahi.device` (the one you supply) or a program
 that hosts AHI drivers itself, such as ARI's server, opens with `OpenLibrary()`,
-and whose "hardware" is the WAV file. Without the flag, none of this exists.
+and whose "hardware" is the WAV file or the host's audio device. Without a flag, none of this exists.
 
 - **What it offers.** One mode, `DEVS:AudioModes/VOLAMOS` (audio ID
   `0x00490001`, "volamos:16 bit stereo++"), which volamos provides as a virtual
@@ -1130,7 +1130,9 @@ and whose "hardware" is the WAV file. Without the flag, none of this exists.
   `AHIsub_AllocAudio` gets `AHISF_ERROR` until the first is freed.
 - **Time.** Passes are paced by the run's clock: the host's normally, emulated time
   under `--clock-mhz` (the same file every run). See [`--clock-mhz`](CLI-Reference.md#-clock-mhz-n).
-- **Not yet.** Live output to the host's audio device, and loading `ahi.device` itself
+- **Where it plays.** A WAV file ([`--audio-wav`](CLI-Reference.md#-audio-wav-file)), the host's
+  audio device ([`--audio`](CLI-Reference.md#-audio), a build with the `host-audio` feature), or both.
+- **Not yet.** Loading `ahi.device` itself
   from `DEVS:` (a disk-based device), which is what an AHI *program* needs: today the
   driver is for a program that hosts AHI drivers.
 
