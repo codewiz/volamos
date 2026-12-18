@@ -3,6 +3,69 @@
 This page tracks major milestones during development, following the
 version scheme in `Cargo.toml`.
 
+## [0.26.0](https://github.com/sidick/volamos/compare/v0.25.0...v0.26.0) (2026-12-18)
+
+
+### Features
+
+* **bsdsocket:** gethostbyname_r and gethostbyaddr_r ([#607](https://github.com/sidick/volamos/issues/607)) ([7581cf3](https://github.com/sidick/volamos/commit/7581cf390413d06ab0635b64be919685be0457e5))
+* **bsdsocket:** In_LocalAddr and In_CanForward, and the address conversion API probe ([#612](https://github.com/sidick/volamos/issues/612)) ([746183d](https://github.com/sidick/volamos/commit/746183d0094e7bf1e3893ae5bbff63a6d3ad52b0))
+* **bsdsocket:** ObtainInterfaceList, ReleaseInterfaceList and QueryInterfaceTagList ([#613](https://github.com/sidick/volamos/issues/613)) ([ec612e6](https://github.com/sidick/volamos/commit/ec612e6e4671f9f4b34374509e46189e6eb5bef3))
+* **bsdsocket:** the local database iterators, and the SBTC_HAVE_* probe tags ([#608](https://github.com/sidick/volamos/issues/608)) ([c331ef2](https://github.com/sidick/volamos/commit/c331ef29dc07fe29ac8432d6ec82fdc2bf961258))
+* **cli:** add --profile and --coverage ([#548](https://github.com/sidick/volamos/issues/548)) ([93aaa5e](https://github.com/sidick/volamos/commit/93aaa5ee731fa417851f229f456dc8b48d213295))
+* **cli:** cost chip, slow and fast RAM separately under --mem-wait ([#583](https://github.com/sidick/volamos/issues/583)) ([dfd689a](https://github.com/sidick/volamos/commit/dfd689a083f7100a37df4df9283ccfea45aeb234))
+* **cli:** per-access chip presets, nanosecond costs and a memory probe ([#585](https://github.com/sidick/volamos/issues/585)) ([47fabdc](https://github.com/sidick/volamos/commit/47fabdcb03f904dc6f09e6c2f9ff0cc1fd07d2e6))
+* **cli:** report a resized host terminal to the guest (aSRE class 12) ([#577](https://github.com/sidick/volamos/issues/577)) ([774c0cf](https://github.com/sidick/volamos/commit/774c0cf7b3f40a3e9e93750e4e5593683a1fe1ea))
+* **cli:** reproducible wall clock with --date and SOURCE_DATE_EPOCH ([#533](https://github.com/sidick/volamos/issues/533)) ([dc22fae](https://github.com/sidick/volamos/commit/dc22fae082e4ab8af9080409fe28694d2ca81cfc))
+* **cli:** stop in gdb at a sanitizer violation ([#537](https://github.com/sidick/volamos/issues/537)) ([6dd185a](https://github.com/sidick/volamos/commit/6dd185acc5b07f6259d651f70dc50758535648f1))
+* **cli:** write a machine-readable report of the run with --report-json ([#546](https://github.com/sidick/volamos/issues/546)) ([71e3ae1](https://github.com/sidick/volamos/commit/71e3ae1469802c0e6391f7684e580a446bfbcf78))
+* **cli:** write the run's samples as a Geiger profile ([#588](https://github.com/sidick/volamos/issues/588)) ([c199ef9](https://github.com/sidick/volamos/commit/c199ef92f1b2442de10244ecbdb31d2cefe509ec))
+* **dos:** call the guest hook in ExAll's eac_MatchFunc ([#535](https://github.com/sidick/volamos/issues/535)) ([2acc571](https://github.com/sidick/volamos/commit/2acc571d6224e7e32787c8f79736e62483c419e9))
+* **dos:** guest-handled FileHandles get packets, and a synchronous System() runs in-process with them ([#620](https://github.com/sidick/volamos/issues/620)) ([1a4e219](https://github.com/sidick/volamos/commit/1a4e2192468533efd9a20160f248afab75f01195))
+* **dos:** the Shell's built-in Run, for System(), SystemTagList() and Execute() ([#598](https://github.com/sidick/volamos/issues/598)) ([c546854](https://github.com/sidick/volamos/commit/c546854f3ea15205f54e6f3f8f009c64fb61f0fc))
+* **exec:** call tc_Launch the way exec's dispatcher does ([#617](https://github.com/sidick/volamos/issues/617)) ([bde8f62](https://github.com/sidick/volamos/commit/bde8f620a7c9d7396eeba21c19030c3388cee43b))
+* **exec:** deliver CPU exceptions to the task's tc_TrapCode ([#563](https://github.com/sidick/volamos/issues/563)) ([40603ac](https://github.com/sidick/volamos/commit/40603ac650a5f1e22750a84c9bf24a53a2cab5a0))
+* **exec:** run tasks in user mode, with a supervisor stack ([#619](https://github.com/sidick/volamos/issues/619)) ([ddb46c4](https://github.com/sidick/volamos/commit/ddb46c4065c90807845c14dd6befdc7185285d2e))
+* **graphics:** LoadRGB4, GetRGB4 and VBeamPos, and a ColorMap for the screen ([#597](https://github.com/sidick/volamos/issues/597)) ([59f47e3](https://github.com/sidick/volamos/commit/59f47e3b236ff38a81ba03799aad33940888cab0))
+* **intuition:** GetPrefs, CloseWorkBench and OpenWorkBench ([#595](https://github.com/sidick/volamos/issues/595)) ([dd0aa76](https://github.com/sidick/volamos/commit/dd0aa769f645d6ecca767454d1545bfdf6853312))
+* **net:** --net=loopback, bsdsocket.library on the host's loopback only ([#600](https://github.com/sidick/volamos/issues/600)) ([659a72c](https://github.com/sidick/volamos/commit/659a72c365d9e6555d2fa37b0d5fd0b41f41d297))
+* **net:** inet_aton, inet_pton, inet_ntop, getaddrinfo, getnameinfo, freeaddrinfo, gai_strerror ([#601](https://github.com/sidick/volamos/issues/601)) ([2924c85](https://github.com/sidick/volamos/commit/2924c8558b10d9d1e3031fa2bd85aea5bcb0e484))
+
+
+### Bug Fixes
+
+* **backend:** charge --clock-mhz for misaligned accesses ([#544](https://github.com/sidick/volamos/issues/544)) ([e321919](https://github.com/sidick/volamos/commit/e321919dc0635568ad19f4de1cac099e52ecaaf7))
+* **backend:** charge a 68060 only for accesses that cross a longword ([#564](https://github.com/sidick/volamos/issues/564)) ([dc2106c](https://github.com/sidick/volamos/commit/dc2106cf65d3e79c89e5f2084361136e3fc890fd))
+* **backend:** replace cache lines at random, like the 68040 ([#547](https://github.com/sidick/volamos/issues/547)) ([ccecf3b](https://github.com/sidick/volamos/commit/ccecf3b3f8105228d6da4800000ec50c95d1c305))
+* **bsdsocket:** descriptors are numbered from 0, and a WaitSelect cut short by a signal empties its sets ([#609](https://github.com/sidick/volamos/issues/609)) ([c31ed77](https://github.com/sidick/volamos/commit/c31ed77e48a9da665056028d38479419badef56e))
+* **bsdsocket:** inet_addr and inet_network take the 4.3BSD forms, and the docs list the library's calls ([#606](https://github.com/sidick/volamos/issues/606)) ([c751655](https://github.com/sidick/volamos/commit/c7516553f083efca86c51bdc6008f93f278c8aed))
+* **bsdsocket:** the host's loopback interface is lo0 to the guest ([#614](https://github.com/sidick/volamos/issues/614)) ([ad1318d](https://github.com/sidick/volamos/commit/ad1318dd42794d8b18f062a3e1addadb0fb26a8e))
+* **cli:** leave AFF_68881/AFF_68882 to the --cpu-library library ([#557](https://github.com/sidick/volamos/issues/557)) ([05d5aac](https://github.com/sidick/volamos/commit/05d5aac6f10cc8c6f2c7ad6a04683ec0c3d5b92b))
+* **cli:** make --mem-wait presets times, converted at --clock-mhz ([#582](https://github.com/sidick/volamos/issues/582)) ([77dcbb8](https://github.com/sidick/volamos/commit/77dcbb85ccb29802642048263e5160c5b3958b8a))
+* **cli:** stop with a named report on an enabled FPU exception ([#562](https://github.com/sidick/volamos/issues/562)) ([fef8db4](https://github.com/sidick/volamos/commit/fef8db4598edc389b762fd1b8f5ebf8fb86d66ce))
+* **cli:** stop with a named report on an FPU overflow or underflow ([#561](https://github.com/sidick/volamos/issues/561)) ([7b2ae60](https://github.com/sidick/volamos/commit/7b2ae60363d042bfc2d526d3b7fc82af0c2ed43c))
+* **deps:** update rust crate m68k to v0.19.0, and the stall test that 0.19 changed ([#624](https://github.com/sidick/volamos/issues/624)) ([c0db804](https://github.com/sidick/volamos/commit/c0db80430b9ee573cb235061d18cf1390302ed5b))
+* **dispatch:** name the function in an unhandled-call error ([#540](https://github.com/sidick/volamos/issues/540)) ([62ea63a](https://github.com/sidick/volamos/commit/62ea63a39dca2c553f053b54a59cfb5638a6e5c7))
+* **dos:** a console handle's fh_Port is DOSTRUE ([#590](https://github.com/sidick/volamos/issues/590)) ([787641a](https://github.com/sidick/volamos/commit/787641a4bb9fc299ed4355747cff67acc5e1e288))
+* **dos:** a copied FileHandle is the file it copies ([#574](https://github.com/sidick/volamos/issues/574)) ([966a8fb](https://github.com/sidick/volamos/commit/966a8fb3ff0807f5b932f8ac9dc2ad6362c8f443))
+* **dos:** a FileHandle is an AllocVec block with its size before it ([#610](https://github.com/sidick/volamos/issues/610)) ([a9b91b8](https://github.com/sidick/volamos/commit/a9b91b8f7440e0d07383d90cdd6c99440836ba13))
+* **dos:** add AttemptLockDosList ([#539](https://github.com/sidick/volamos/issues/539)) ([0d60cf3](https://github.com/sidick/volamos/commit/0d60cf394fcb52ec8f092b55b920c3d916589ea4))
+* **dos:** add GetConsoleTask and SetConsoleTask ([#536](https://github.com/sidick/volamos/issues/536)) ([d9ea2de](https://github.com/sidick/volamos/commit/d9ea2debdb51603ffad7782972106c4be84c6b89))
+* **dos:** deny a lock on a file open with MODE_NEWFILE ([#541](https://github.com/sidick/volamos/issues/541)) ([267094f](https://github.com/sidick/volamos/commit/267094f2b07ecdf129d488a9b08d7388c7e0d1fc))
+* **dos:** give a CreateNewProc process a CLI for NP_Cli ([#570](https://github.com/sidick/volamos/issues/570)) ([e684c5c](https://github.com/sidick/volamos/commit/e684c5cf1b6c75a745ceb249a4c61d0c91b86f5e))
+* **dos:** give each host file its own fib_DiskKey ([#572](https://github.com/sidick/volamos/issues/572)) ([46af818](https://github.com/sidick/volamos/commit/46af81848474ed731134017fd75097e30592824d))
+* **dos:** handle quotes in System() and Execute() command lines ([#542](https://github.com/sidick/volamos/issues/542)) ([42733b2](https://github.com/sidick/volamos/commit/42733b272b3e6f8a5f31434a3efd50208e88de1e))
+* **dos:** keep a device name's colon in PathPart ([#555](https://github.com/sidick/volamos/issues/555)) ([0e830b1](https://github.com/sidick/volamos/commit/0e830b11b27905c3416fa265e3adb2c1bc9f513c))
+* **dos:** RunCommand keeps the caller's D2-D7 and A2-A5 ([#576](https://github.com/sidick/volamos/issues/576)) ([3267a08](https://github.com/sidick/volamos/commit/3267a08fcf5d22766fd434b679e88d347cef1ac3))
+* **exec:** a stack of the program's own is not a stack overflow ([#596](https://github.com/sidick/volamos/issues/596)) ([f3f0dba](https://github.com/sidick/volamos/commit/f3f0dba4436d779e9d0302fd14921113ac3d759b))
+* **exec:** lib_NegSize of the built-in libraries covers their vectors ([#602](https://github.com/sidick/volamos/issues/602)) ([83daa31](https://github.com/sidick/volamos/commit/83daa31abe06c7812f5e36cd7d0f01549174428a))
+* **exec:** open a library loaded with --libs-dir again ([#551](https://github.com/sidick/volamos/issues/551)) ([44d7e6d](https://github.com/sidick/volamos/commit/44d7e6d0cc169e85258c19d043865fc0cc157865))
+* **exec:** OpenLibrary looks in the current directory and under SYS: ([#591](https://github.com/sidick/volamos/issues/591)) ([e5476dc](https://github.com/sidick/volamos/commit/e5476dc78a02723efc3c58bcdd8b0b317a1495f6))
+* **exec:** RawDoFmt gives the caller's A3 back ([#627](https://github.com/sidick/volamos/issues/627)) ([baec1cc](https://github.com/sidick/volamos/commit/baec1cc36391c1241f85dd6c136158219ac33d53))
+* **intuition:** GetScreenData takes its size from the low word of D0 ([#589](https://github.com/sidick/volamos/issues/589)) ([1cc48a1](https://github.com/sidick/volamos/commit/1cc48a165832629064c405648563dae4fa16e215))
+* **loader:** read HUNK_RELRELOC32 in a load file as 16-bit words ([#558](https://github.com/sidick/volamos/issues/558)) ([a477208](https://github.com/sidick/volamos/commit/a477208bc3546eac791108bc373125aea6f1be9c))
+* **net:** WaitSelect writes only the fd_set words below nfds ([#605](https://github.com/sidick/volamos/issues/605)) ([82cb18a](https://github.com/sidick/volamos/commit/82cb18a8816cc894b5ac7062dd8deac56d8fc3dc))
+
 ## [0.25.0](https://github.com/sidick/volamos/compare/v0.24.0...v0.25.0) (2026-12-02)
 
 
