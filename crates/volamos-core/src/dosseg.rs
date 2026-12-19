@@ -372,6 +372,49 @@ fn alloc_hunk(
     }
 }
 
+/// What `LoadSeg` loaded, kept so that a PC in it can be named in a report
+/// (issue #648): the sanitizer's violations are printed at exit, after a
+/// short-lived child, or a library's init, may be long gone. The main program
+/// is resolved first, through its own [`loader::LoadResult`] (it is recorded
+/// here too, and is named from here only when that finds nothing); this is
+/// every other image, a child started with `System()`, a disk library or
+/// device, anything `LoadSeg`ed by hand.
+///
+/// An image stays after `UnLoadSeg` (marked not live), up to
+/// [`MAX_IMAGES`] of the newest, the oldest not live one going first; a PC
+/// resolves to a live image first, else the newest that covered it, since the
+/// heap hands the same addresses out again. Only the layout and the debug and
+/// symbol blocks are kept, not the code and data. Overlay executables are not
+/// recorded (their nodes land one at a time).
+pub(crate) struct LoadedImage {
+    /// The name `LoadSeg` was given (an Amiga path), or the host path of a
+    /// file loaded by path (a command found through the command path).
+    name: String,
+    /// Kept for its symbol and `LINE` blocks.
+    file: std::rc::Rc<HunkFile>,
+    /// Where each hunk's payload starts, in guest memory.
+    payload_addrs: Vec<u32>,
+    /// The seglist's `BPTR`, to find the image again at `UnLoadSeg`.
+    seglist: u32,
+    live: bool,
+}
+
+/// How many [`LoadedImage`]s are kept; the oldest go first.
+const MAX_IMAGES: usize = 256;
+
+/// Where a PC is, in an image `LoadSeg` loaded: see [`DosState::locate_image_pc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageLocation {
+    /// The image's name.
+    pub image: String,
+    /// Which hunk of it, from 0.
+    pub hunk: usize,
+    /// The offset in that hunk.
+    pub offset: u32,
+    /// `file:line` or `symbol+offset`, if the image has debug info for it.
+    pub location: Option<loader::Location>,
+}
+
 /// Allocates one [`GuestHeap`] block per hunk in `file`, writes each
 /// segment's header (`seg_length`/`next_seg`) and payload (code/data
 /// verbatim, `BSS` zero-filled), chains them via `next_seg`, and applies
@@ -875,6 +918,7 @@ impl DosState {
                 return Ok(seglist.first_bptr);
             }
             let seglist = build_seglist(&hunk_file, heap, mem).map_err(|_| ERROR_NO_FREE_STORE)?;
+            self.note_image(name, hunk_file, &seglist);
             self.seglists
                 .insert(seglist.first_bptr, seglist.alloc_addrs);
             return Ok(seglist.first_bptr);
@@ -915,9 +959,72 @@ impl DosState {
         }
 
         let seglist = build_seglist(&hunk_file, heap, mem).map_err(|_| ERROR_NO_FREE_STORE)?;
+        self.note_image(name, hunk_file, &seglist);
         self.seglists
             .insert(seglist.first_bptr, seglist.alloc_addrs);
         Ok(seglist.first_bptr)
+    }
+
+    /// Records a loaded image for [`Self::locate_image_pc`].
+    fn note_image(&mut self, name: &str, mut file: HunkFile, seglist: &SegList) {
+        // Only the layout and the debug blocks are wanted: not the code, data and
+        // relocations, which would keep a copy of every command's binary.
+        for hunk in &mut file.hunks {
+            hunk.data = Vec::new();
+            hunk.relocs = Vec::new();
+        }
+        let payload_addrs = seglist
+            .alloc_addrs
+            .iter()
+            .map(|addr| addr.wrapping_add(SEG_HEADER_SIZE))
+            .collect();
+        if self.images.len() >= MAX_IMAGES {
+            // The oldest one that is not live: a resident library outlives a
+            // run of short commands.
+            let evict = self
+                .images
+                .iter()
+                .position(|image| !image.live)
+                .unwrap_or(0);
+            self.images.remove(evict);
+        }
+        self.images.push(LoadedImage {
+            name: name.to_string(),
+            file: std::rc::Rc::new(file),
+            payload_addrs,
+            seglist: seglist.first_bptr,
+            live: true,
+        });
+    }
+
+    /// Names a guest PC that is inside an image `LoadSeg` loaded (see
+    /// [`LoadedImage`]), or `None` if it is in none: a live image first, else
+    /// the newest unloaded one that covered it.
+    pub fn locate_image_pc(&self, pc: u32) -> Option<ImageLocation> {
+        let find = |live: bool| {
+            self.images
+                .iter()
+                .rev()
+                .filter(|image| image.live == live)
+                .find_map(|image| {
+                    image
+                        .file
+                        .hunks
+                        .iter()
+                        .zip(&image.payload_addrs)
+                        .enumerate()
+                        .find_map(|(index, (hunk, &addr))| {
+                            let offset = pc.checked_sub(addr)?;
+                            ((offset as usize) < hunk.reserved_size).then(|| ImageLocation {
+                                image: image.name.clone(),
+                                hunk: index,
+                                offset,
+                                location: hunk.locate(offset),
+                            })
+                        })
+                })
+        };
+        find(true).or_else(|| find(false))
     }
 
     /// Loads `host_path` directly (no `Vfs` resolution) into a seglist,
@@ -962,6 +1069,7 @@ impl DosState {
         }
 
         let seglist = build_seglist(&hunk_file, heap, mem).map_err(|_| ERROR_NO_FREE_STORE)?;
+        self.note_image(&host_path.to_string_lossy(), hunk_file, &seglist);
         self.seglists
             .insert(seglist.first_bptr, seglist.alloc_addrs);
         Ok(seglist.first_bptr)
@@ -1173,6 +1281,10 @@ impl DosState {
     ) -> Result<(), String> {
         if bptr == 0 {
             return Ok(());
+        }
+        // Kept, as not live, so a report at exit can still name its PCs.
+        for image in self.images.iter_mut().filter(|i| i.seglist == bptr) {
+            image.live = false;
         }
         let Some(addrs) = self.seglists.remove(&bptr) else {
             return Err(format!(
@@ -3065,6 +3177,68 @@ mod tests {
             heap.free_bytes(),
             free_before,
             "UnLoadSeg should free everything LoadSeg allocated"
+        );
+    }
+
+    /// `tiny_single_hunk_file` with a `HUNK_SYMBOL` block naming offset 0 `start`.
+    fn tiny_file_with_symbol() -> Vec<u8> {
+        let mut file = tiny_single_hunk_file();
+        let end = file.len() - 4; // before HUNK_END
+        let mut symbol = Vec::new();
+        symbol.extend_from_slice(&0x3F0u32.to_be_bytes()); // HUNK_SYMBOL
+        symbol.extend_from_slice(&2u32.to_be_bytes()); // name: 2 longwords
+        symbol.extend_from_slice(b"start\0\0\0");
+        symbol.extend_from_slice(&0u32.to_be_bytes()); // value
+        symbol.extend_from_slice(&0u32.to_be_bytes()); // end of block
+        file.splice(end..end, symbol);
+        file
+    }
+
+    /// A PC in a program `LoadSeg` loaded is named, by symbol and image; it still is once the
+    /// program is unloaded (a report is printed at exit); a live image is preferred to an
+    /// unloaded one at the same address; a PC in no image is not named (issue #648).
+    #[test]
+    fn a_pc_in_a_loaded_image_is_named_even_after_it_is_unloaded() {
+        let tmp = TempDir::new("image-locate");
+        fs::write(tmp.path().join("prog"), tiny_file_with_symbol()).unwrap();
+        fs::write(tmp.path().join("plain"), tiny_single_hunk_file()).unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+
+        let bptr = dos.load_seg(&mut heap, &mut mem, "SYS:prog").unwrap();
+        let payload = dos.seglists[&bptr][0] + SEG_HEADER_SIZE;
+        assert_eq!(
+            dos.locate_image_pc(payload + 2),
+            Some(ImageLocation {
+                image: "SYS:prog".to_string(),
+                hunk: 0,
+                offset: 2,
+                location: Some(loader::Location::Symbol {
+                    name: "start".to_string(),
+                    offset: 2
+                }),
+            })
+        );
+        assert_eq!(dos.locate_image_pc(payload + 0x100), None, "past the hunk");
+
+        dos.unload_seg(&mut heap, &mut mem, bptr).unwrap();
+        let after = dos
+            .locate_image_pc(payload)
+            .expect("still named once unloaded");
+        assert_eq!(after.image, "SYS:prog");
+
+        // The heap hands the same addresses out again: the live image wins.
+        let again = dos.load_seg(&mut heap, &mut mem, "SYS:plain").unwrap();
+        assert_eq!(dos.seglists[&again][0] + SEG_HEADER_SIZE, payload);
+        let live = dos.locate_image_pc(payload).unwrap();
+        assert_eq!(
+            (live.image.as_str(), live.hunk, live.offset),
+            ("SYS:plain", 0, 0)
+        );
+        assert_eq!(
+            live.location, None,
+            "no symbols, no lines: image and offset only"
         );
     }
 

@@ -1687,6 +1687,18 @@ sources are consulted, best first:
 The raw PC is always kept alongside, because that is what you need to
 find the instruction in a disassembly.
 
+The same goes for a PC in anything else the guest loaded with `LoadSeg`: a
+command started with `System()`/`SystemTagList()` (when it runs as a process of
+the same run, which includes any that redirect their output), a disk library or
+device, a program the guest `LoadSeg`s itself. Its debug info is used as above, and the
+image is named, `(at ___main+0x3c in C:Foo)`; with no debug info at all you get the
+image, the hunk and the offset in it, `(at /path/to/redirchild hunk 0+0x1c4)`, which is
+enough to find the instruction in that file. The image is the name the guest gave
+`LoadSeg` (`LIBS:ari.library`, `DEVS:ahi.device`), or, for a command found through the
+command path, its host path. It stays known after it is unloaded, since the report is
+printed at exit (the newest 256 are kept, unloaded ones going first). Overlay
+executables are not named.
+
 !!! note "What each toolchain gives you"
     **m68k-amigaos-gcc** emits *stabs* debug info, which volamos does
     not decode, so `-g` alone does not produce `file:line` here. gcc

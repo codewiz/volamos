@@ -5639,6 +5639,13 @@ impl<C: Cpu + 'static> Runtime<C> {
         &self.mem
     }
 
+    /// Names a PC that is in a program, library or device `LoadSeg` loaded
+    /// (not the main program, which has its own [`crate::loader::LoadResult`]):
+    /// see [`crate::dosseg::ImageLocation`].
+    pub fn locate_image_pc(&self, pc: u32) -> Option<crate::dosseg::ImageLocation> {
+        self.dos.locate_image_pc(pc)
+    }
+
     /// The CPU, for a debugger to read the registers of a stopped guest.
     pub fn cpu(&self) -> &C {
         &self.cpu

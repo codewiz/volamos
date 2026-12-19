@@ -3156,14 +3156,16 @@ fn program_name_from_path(path: &std::path::Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-/// Prints a `--sanitize` run's shadow-map violations (if any) to
-/// stderr, in the same "diagnostics go to stderr" style as `--verbose`/
-/// `--snoop`'s per-call tracing (see [`run`]'s `trace` closure). A
-/// no-op if `--sanitize` wasn't given (`runtime.memory().shadow()` is
-/// `None`) or the run was clean (no violations recorded). Called once
-/// per top-level or nested run, right after it finishes -- so a
-/// `System()`/`Execute()`-spawned nested program's own violations are
-/// reported too, not just the top-level program's.
+/// Where a PC in a loaded program, library or device is, as a report says it:
+/// `file:line in IMAGE` or `symbol+0xN in IMAGE`, and with no debug info
+/// `IMAGE hunk N+0xOFFSET`.
+fn format_image_location(at: &volamos_core::dosseg::ImageLocation) -> String {
+    match &at.location {
+        Some(loc) => format!("{} in {}", format_location(loc), at.image),
+        None => format!("{} hunk {}+{:#x}", at.image, at.hunk, at.offset),
+    }
+}
+
 /// Formats a resolved [`Location`] for a diagnostic message:
 /// `"hello.c:42"` for source-line info, `"Do_Law+0x12"` for a symbol.
 fn format_location(loc: &Location) -> String {
@@ -3174,7 +3176,10 @@ fn format_location(loc: &Location) -> String {
     }
 }
 
-/// Prints a `--sanitize` run's violations, annotated with source
+/// Prints a `--sanitize` run's violations to stderr (nothing if there were
+/// none), once per top-level or nested run, right after it finishes, so a
+/// `System()`/`Execute()`-spawned nested program's own violations are
+/// reported too. They are annotated with source
 /// locations where the program's debug info (or failing that, its
 /// symbol table) can supply them -- see `crate::loader`'s
 /// `lookup_location` and issue #74.
@@ -3195,10 +3200,25 @@ fn report_sanitizer_violations(
         match program {
             Some((file, load)) => eprint!(
                 "{}",
-                shadow
-                    .report_with(|pc| load.lookup_location(file, pc).as_ref().map(format_location))
+                shadow.report_with(|pc| {
+                    load.lookup_location(file, pc)
+                        .as_ref()
+                        .map(format_location)
+                        .or_else(|| {
+                            runtime
+                                .locate_image_pc(pc)
+                                .as_ref()
+                                .map(format_image_location)
+                        })
+                })
             ),
-            None => eprint!("{}", shadow.report()),
+            None => eprint!(
+                "{}",
+                shadow.report_with(|pc| runtime
+                    .locate_image_pc(pc)
+                    .as_ref()
+                    .map(format_image_location))
+            ),
         }
         return true;
     }
@@ -3425,7 +3445,13 @@ fn sanitizer_json(
             };
             let location = program
                 .and_then(|(file, load)| load.lookup_location(file, v.pc))
-                .map(|loc| format_location(&loc));
+                .map(|loc| format_location(&loc))
+                .or_else(|| {
+                    runtime
+                        .locate_image_pc(v.pc)
+                        .as_ref()
+                        .map(format_image_location)
+                });
             Json::object([
                 ("class", Json::str(v.class().name())),
                 ("kind", Json::str(kind)),
