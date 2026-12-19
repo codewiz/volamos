@@ -2084,9 +2084,13 @@ appears, naming it and offering one mode, 16-bit stereo, audio ID `0x00490001`.
 That is what a program that hosts AHI drivers, such as
 [ARI](https://github.com/sidick/ari) with `OUTPUT=ahi:0x00490001`, needs; see
 [Supported libraries](Supported-Libraries.md#volamosaudio-the-ahi-driver) for
-what the driver does. A real file in `DEVS:AudioModes/` of the same name wins,
-and a `DEVS:AudioModes` directory of your own is not merged with the generated
-one, so the mode file is found by its path but not listed there.
+what the driver does. A `DEVS:AudioModes` directory of your own is merged with
+the generated one: the mode file is found by its path in it, and directory
+listings (`List`, `Examine`/`ExNext`, `ExAll`, pattern matching) of a directory
+locked as `DEVS:AudioModes` show `VOLAMOS` beside your files. A real file there of
+the same name wins. Only the `DEVS:` spelling is covered: a lock on the same
+directory as `SYS:Devs/AudioModes` (or reached from `SYS:Devs` with `CurrentDir`)
+lists your files alone, though the mode file is still found by its `DEVS:` path.
 
 **Reproducible captures.** With [`--clock-mhz`](#-clock-mhz-n) the driver's passes
 are paced by emulated time, so the same program with the same options gives the

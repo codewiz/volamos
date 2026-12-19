@@ -377,8 +377,9 @@ pub struct VfsConfig {
 /// resolves to the generated file or directory instead of failing:
 /// [`Vfs::resolve_with_amiga_path`]. So a real file always wins, and a
 /// directory the host has (a `DEVS:AudioModes` of its own) is not merged with
-/// the generated one: the generated files are reachable by their full path,
-/// not listed in it. Only the spelling given here is covered (`DEVS:...`, not
+/// the generated one for lookups, and a listing of a lock on it adds the
+/// generated entries ([`Vfs::virtual_children`]) the host does not already
+/// have. Only the spelling given here is covered (`DEVS:...`, not
 /// `SYS:Devs/...`), case-insensitively. The root is read-only to the guest.
 #[derive(Debug, Clone, Default)]
 pub struct VirtualFiles {
@@ -1034,6 +1035,27 @@ impl Vfs {
             });
         }
         None
+    }
+
+    /// The entries the runtime provides inside the directory `amiga_path`
+    /// names ([`VirtualFiles`]): name and host path, sorted by name. Empty for
+    /// a directory that holds none. A directory listing adds these to what
+    /// the host has, so a `DEVS:AudioModes` of the user's own shows the
+    /// generated `VOLAMOS` as well; [`Self::resolve_with_amiga_path`] already
+    /// finds them by path.
+    pub fn virtual_children(&self, amiga_path: &str) -> Vec<(String, PathBuf)> {
+        let Some(dir) = self.virtual_lookup(amiga_path) else {
+            return Vec::new();
+        };
+        let Ok(entries) = fs::read_dir(&dir.host_path) else {
+            return Vec::new();
+        };
+        let mut children: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect();
+        children.sort();
+        children
     }
 
     /// Whether `name` is an assign (and not a volume): something with a

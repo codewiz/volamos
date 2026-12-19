@@ -81,7 +81,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
-use crate::dosfile::{DosState, ERROR_OBJECT_IN_USE, ERROR_OBJECT_NOT_FOUND, map_io_error};
+use crate::dosfile::{DosState, ERROR_OBJECT_IN_USE, ERROR_OBJECT_NOT_FOUND};
 use crate::doslock::{ERROR_NO_MORE_ENTRIES, FIB_SIZE, SHARED_LOCK, fill_fib};
 use crate::dospattern::{self, Node};
 use crate::guestmem::{GuestHeap, addr_from_bptr, read_c_string};
@@ -347,7 +347,7 @@ fn list_entries(
     pattern: &Node,
 ) -> Result<Vec<(String, bool)>, i32> {
     let Some(listed) = dos.dev_list_dir(dir_lock_addr) else {
-        return list_and_filter(host_dir, pattern);
+        return list_and_filter(dos, dir_lock_addr, host_dir, pattern);
     };
     let mut out: Vec<(String, bool)> = listed?
         .into_iter()
@@ -358,15 +358,19 @@ fn list_entries(
     Ok(out)
 }
 
-fn list_and_filter(host_dir: &Path, pattern: &Node) -> Result<Vec<(String, bool)>, i32> {
+fn list_and_filter(
+    dos: &DosState,
+    dir_lock_addr: u32,
+    host_dir: &Path,
+    pattern: &Node,
+) -> Result<Vec<(String, bool)>, i32> {
     let mut out = Vec::new();
-    for dirent in std::fs::read_dir(host_dir).map_err(|e| map_io_error(&e))? {
-        let dirent = dirent.map_err(|e| map_io_error(&e))?;
-        let name = dirent.file_name().to_string_lossy().into_owned();
-        if !crate::dosmeta::is_sidecar_name(&name)
-            && dospattern::full_match(pattern, name.as_bytes(), true)
-        {
-            let is_dir = dirent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+    // The host's entries, and the runtime's where the host has none.
+    for (name, path) in crate::doslock::merged_dir_entries(dos, dir_lock_addr, host_dir)? {
+        if dospattern::full_match(pattern, name.as_bytes(), true) {
+            let is_dir = std::fs::symlink_metadata(&path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
             out.push((name, is_dir));
         }
     }

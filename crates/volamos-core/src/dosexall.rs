@@ -113,7 +113,7 @@ use crate::dosargs::ERROR_BAD_NUMBER;
 use crate::dosfile::{
     DosState, ERROR_INVALID_LOCK, ERROR_NO_FREE_STORE, ERROR_OBJECT_WRONG_TYPE, map_io_error,
 };
-use crate::doslock::{ENTRY_TYPE_DIR, ENTRY_TYPE_FILE, ERROR_NO_MORE_ENTRIES, sorted_dir_entries};
+use crate::doslock::{ENTRY_TYPE_DIR, ENTRY_TYPE_FILE, ERROR_NO_MORE_ENTRIES, merged_dir_entries};
 use crate::dosmeta;
 use crate::dospattern;
 use crate::guestmem::{addr_from_bptr, write_c_string};
@@ -185,8 +185,7 @@ enum Listing {
     /// A host directory: sorted names, each entry's data read from the
     /// host (and its `.uaem` sidecar) when it is reached.
     Host {
-        dir: std::path::PathBuf,
-        names: Vec<String>,
+        entries: Vec<(String, std::path::PathBuf)>,
     },
     /// A directory on a volume held in a disk image, with every entry's
     /// data from the filesystem.
@@ -196,7 +195,7 @@ enum Listing {
 impl Listing {
     fn len(&self) -> usize {
         match self {
-            Listing::Host { names, .. } => names.len(),
+            Listing::Host { entries } => entries.len(),
             Listing::Device(entries) => entries.len(),
         }
     }
@@ -204,15 +203,15 @@ impl Listing {
     /// The entry's name as the guest is given it.
     fn name_bytes(&self, index: usize) -> Vec<u8> {
         match self {
-            Listing::Host { names, .. } => names[index].as_bytes().to_vec(),
+            Listing::Host { entries } => entries[index].0.as_bytes().to_vec(),
             Listing::Device(entries) => crate::dosdev::latin1_bytes(&entries[index].name),
         }
     }
 
     fn info(&self, index: usize) -> Result<EntryInfo, i32> {
         match self {
-            Listing::Host { dir, names } => {
-                let entry_path = dir.join(&names[index]);
+            Listing::Host { entries } => {
+                let entry_path = entries[index].1.clone();
                 let meta = std::fs::metadata(&entry_path).map_err(|e| map_io_error(&e))?;
                 // ED_DATE comes from this, so the host mtime has to be the
                 // fallback or an ExAll scan reports 01-Jan-78 for every
@@ -312,8 +311,7 @@ impl Scan {
                     return Err(ERROR_OBJECT_WRONG_TYPE);
                 }
                 Listing::Host {
-                    names: sorted_dir_entries(&host_path)?,
-                    dir: host_path,
+                    entries: merged_dir_entries(dos, lock_addr, &host_path)?,
                 }
             }
         };

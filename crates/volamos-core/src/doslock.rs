@@ -246,9 +246,9 @@ pub struct LockEntry {
 /// lock.
 #[derive(Debug, Clone)]
 pub struct ExNextState {
-    /// Directory entry names, sorted byte-wise for deterministic
-    /// enumeration order.
-    entries: Vec<String>,
+    /// Directory entries, sorted byte-wise by name for deterministic
+    /// enumeration order, each with the host path its data comes from.
+    entries: Vec<(String, PathBuf)>,
     /// Index of the next entry `ExNext` will return.
     next_index: usize,
 }
@@ -1119,11 +1119,11 @@ impl DosState {
         fill_fib(mem, fib_addr, &display_name, is_dir, size, &host_path);
 
         if is_dir {
-            let names = sorted_dir_entries(&host_path)?;
+            let entries = merged_dir_entries(self, addr, &host_path)?;
             self.exnext.insert(
                 addr,
                 ExNextState {
-                    entries: names,
+                    entries,
                     next_index: 0,
                 },
             );
@@ -1153,17 +1153,15 @@ impl DosState {
         if !entry.host_path.is_dir() {
             return Err(ERROR_OBJECT_WRONG_TYPE);
         }
-        let host_path = entry.host_path.clone();
 
         let Some(state) = self.exnext.get_mut(&addr) else {
             return Err(ERROR_NO_MORE_ENTRIES);
         };
-        let Some(name) = state.entries.get(state.next_index).cloned() else {
+        let Some((name, entry_path)) = state.entries.get(state.next_index).cloned() else {
             return Err(ERROR_NO_MORE_ENTRIES);
         };
         state.next_index += 1;
 
-        let entry_path = host_path.join(&name);
         let meta = std::fs::metadata(&entry_path).map_err(|e| map_io_error(&e))?;
         let is_dir = meta.is_dir();
         let size = if is_dir { 0 } else { fib_size(meta.len()) };
@@ -1220,6 +1218,44 @@ pub(crate) fn sorted_dir_entries(host_path: &Path) -> Result<Vec<String>, i32> {
     }
     names.sort();
     Ok(names)
+}
+
+/// A directory's entries for a listing: [`sorted_dir_entries`] of its host
+/// directory, each with the host path its data comes from, plus the entries
+/// the runtime provides there ([`crate::vfs::VirtualFiles`], such as the
+/// audio mode file `VOLAMOS` in a `DEVS:AudioModes` of the user's own) that the
+/// host does not have (a real entry wins, names compared without regard to
+/// case). Sorted by name. `lock_addr` is the lock on the directory.
+pub(crate) fn merged_dir_entries(
+    dos: &DosState,
+    lock_addr: u32,
+    host_path: &Path,
+) -> Result<Vec<(String, PathBuf)>, i32> {
+    let mut entries: Vec<(String, PathBuf)> = sorted_dir_entries(host_path)?
+        .into_iter()
+        .map(|name| {
+            let path = host_path.join(&name);
+            (name, path)
+        })
+        .collect();
+    let (Some(vfs), Some(lock)) = (&dos.vfs, dos.locks.get(&lock_addr)) else {
+        return Ok(entries);
+    };
+    let mut added = false;
+    for (name, path) in vfs.virtual_children(&lock.amiga_path) {
+        // The directory is the generated one itself: listed already.
+        if path.parent() == Some(host_path)
+            || entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        entries.push((name, path));
+        added = true;
+    }
+    if added {
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    Ok(entries)
 }
 
 /// Clamps a host file's real `u64` length to `fib_Size`'s `u32` field.
@@ -2428,6 +2464,57 @@ mod tests {
         let dos = DosState::new(None);
         let err = dos.name_from_lock(0x1234).unwrap_err();
         assert_eq!(err, ERROR_INVALID_LOCK);
+    }
+
+    /// A `DEVS:AudioModes` of the user's own is listed with the generated mode
+    /// file in it (issue #629), through `Examine`/`ExNext`; a real entry of the same
+    /// name wins, and the generated entry has its own data (size, name).
+    #[test]
+    fn a_listing_adds_the_runtimes_entries_the_host_does_not_have() {
+        let tmp = TempDir::new("virtual-listing");
+        fs::create_dir_all(tmp.path().join("Devs/AudioModes")).unwrap();
+        fs::write(tmp.path().join("Devs/AudioModes/MINE"), b"mine").unwrap();
+        let generated = crate::vfs::write_virtual_files(&[(
+            "DEVS:AudioModes/VOLAMOS",
+            b"generated".as_slice(),
+        )])
+        .unwrap();
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![("SYS".to_string(), tmp.path().to_path_buf())],
+            assigns: vec![("DEVS".to_string(), vec!["SYS:Devs".to_string()])],
+            cwd: "SYS:".to_string(),
+            virtual_files: generated.files.clone(),
+            ..Default::default()
+        })
+        .expect("build vfs");
+        let mut heap = GuestHeap::new(0x1000, 0x8000);
+        let mut mem = FlatMemory::new(0x8000);
+        let mut dos = DosState::new(Some(vfs));
+        let list = |dos: &mut DosState, heap: &mut GuestHeap, mem: &mut FlatMemory| {
+            let addr = addr_from_bptr(dos.lock(heap, mem, "DEVS:AudioModes", SHARED_LOCK).unwrap());
+            let fib = 0x4000;
+            dos.examine(mem, addr, fib).unwrap();
+            let mut seen = Vec::new();
+            while dos.ex_next(mem, addr, fib).is_ok() {
+                seen.push((
+                    String::from_utf8(read_c_string(mem, fib + FIB_FILENAME_OFFSET)).unwrap(),
+                    mem.read_u32(fib + FIB_SIZE_OFFSET),
+                ));
+            }
+            seen
+        };
+        assert_eq!(
+            list(&mut dos, &mut heap, &mut mem),
+            [("MINE".to_string(), 4), ("VOLAMOS".to_string(), 9)]
+        );
+
+        // A real VOLAMOS of the user's wins, and is not listed twice.
+        fs::write(tmp.path().join("Devs/AudioModes/volamos"), b"theirs").unwrap();
+        assert_eq!(
+            list(&mut dos, &mut heap, &mut mem),
+            [("MINE".to_string(), 4), ("volamos".to_string(), 6)]
+        );
+        let _ = fs::remove_dir_all(&generated.root);
     }
 
     #[test]
