@@ -826,7 +826,11 @@ error codes and messages).
 - Waiting: `WaitSelect`, on `poll(2)` (Unix hosts only). It replaces the sets
   it is given with the descriptors that are ready, and when a signal in the
   mask it was given ends the wait with no socket ready it returns 0 and leaves
-  the sets empty.
+  the sets empty. While it waits, the other tasks run: the task is parked, and
+  looks at its sockets again every 10 ms, at once when a signal in its mask
+  arrives, or sooner when nothing else can run (a lone task waits on the
+  sockets themselves). A service task idle in `WaitSelect` therefore does not
+  keep the task whose request it is waiting for from running, as it once did.
 - Errors and state: `Errno`, `SetErrnoPtr`, `vsyslog`, and `SocketBaseTagList`,
   which reads the tags it knows by value (`SBTM_GETVAL`) as well as by
   reference. The `SBTC_HAVE_*` tags, which a program asks before calling an

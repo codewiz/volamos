@@ -180,6 +180,16 @@ pub enum TaskState {
     /// genuinely passed yet (same re-trap model as every other
     /// `BlockedOn*` state).
     BlockedOnDelay,
+    /// Blocked in `WaitSelect` (issue #651) with nothing ready: woken by
+    /// whichever comes first, a signal in `wait_mask` ([`TaskScheduler::
+    /// wake_if_signal_matches`], as for [`TaskState::BlockedOnSignal`]) or
+    /// the end of its slice, a timer entry like a `Delay`'s
+    /// ([`TaskScheduler::wake_task`]). The call is re-trapped and looks at
+    /// its descriptors again.
+    BlockedOnSelect {
+        /// The signal set that ends the wait early.
+        wait_mask: u32,
+    },
 }
 
 /// A task as [`TaskScheduler::sync_exec_lists`] last wrote it: its address,
@@ -926,7 +936,29 @@ impl TaskScheduler {
     /// already be `Ready`, or blocked on something else entirely, or
     /// not a known task at all) -- callers don't need to check first.
     pub fn wake_task(&mut self, target: u32) {
+        if let Some(TaskState::BlockedOnSelect { wait_mask }) =
+            self.others.get(&target).map(|record| record.state)
+        {
+            self.mark_ready_if(target, TaskState::BlockedOnSelect { wait_mask });
+            return;
+        }
         self.mark_ready_if(target, TaskState::BlockedOnDelay);
+    }
+
+    /// As [`Self::block_current_on_signal`], for a `WaitSelect` with
+    /// nothing ready (issue #651): the task also has a timer entry (its
+    /// slice, [`crate::exectask::PendingTimers::delay_deadline`]), and is
+    /// woken by that or by a signal in `wait_mask`, whichever is first.
+    /// Same resume contract: `pc` must be `ctx.trap_pc`, and the caller
+    /// returns at once on success.
+    pub fn block_current_on_select<C: Cpu, M: AddressSpace>(
+        &mut self,
+        cpu: &C,
+        mem: &M,
+        pc: u32,
+        wait_mask: u32,
+    ) -> Result<(), Deadlock> {
+        self.block_current(cpu, mem, pc, TaskState::BlockedOnSelect { wait_mask })
     }
 
     /// Shared implementation behind [`Self::block_current_on_signal`]/
@@ -1027,6 +1059,10 @@ impl TaskScheduler {
             && recvd & wait_mask != 0
         {
             self.mark_ready_if(target, TaskState::BlockedOnSignal { wait_mask });
+        } else if let TaskState::BlockedOnSelect { wait_mask } = record.state
+            && recvd & wait_mask != 0
+        {
+            self.mark_ready_if(target, TaskState::BlockedOnSelect { wait_mask });
         }
     }
 
@@ -1750,6 +1786,46 @@ mod tests {
         crate::execlist::signal_port_task(&mut mem, &mut tasks, port);
         assert_eq!(tasks.others[&waiter].state, TaskState::Ready);
         assert_eq!(mem.read_u32(waiter + crate::exectask::TC_SIGRECVD), 1 << 22);
+    }
+
+    /// A task parked in `WaitSelect` (issue #651) wakes for a signal in its mask or
+    /// for its slice's timer, and for nothing else.
+    #[test]
+    fn a_task_blocked_on_select_wakes_for_a_signal_or_the_timer() {
+        let (main, waiter) = (0x1000, 0x2000);
+        let blocked = |tasks: &mut TaskScheduler| {
+            tasks.others.get_mut(&waiter).expect("spawned").state =
+                TaskState::BlockedOnSelect { wait_mask: 1 << 5 };
+        };
+        let mut tasks = TaskScheduler::new(main);
+        tasks.spawn_ready(waiter, zero_snapshot(), 0, 0x1000);
+
+        blocked(&mut tasks);
+        tasks.wake_if_signal_matches(waiter, 1 << 6);
+        assert_eq!(
+            tasks.others[&waiter].state,
+            TaskState::BlockedOnSelect { wait_mask: 1 << 5 },
+            "a signal outside the mask leaves it parked"
+        );
+        tasks.wake_if_signal_matches(waiter, 1 << 5);
+        assert_eq!(tasks.others[&waiter].state, TaskState::Ready);
+
+        blocked(&mut tasks);
+        tasks.wake_task(waiter);
+        assert_eq!(
+            tasks.others[&waiter].state,
+            TaskState::Ready,
+            "the slice's timer"
+        );
+
+        // A task parked on a signal only is not woken by a timer.
+        tasks.others.get_mut(&waiter).unwrap().state =
+            TaskState::BlockedOnSignal { wait_mask: 1 << 5 };
+        tasks.wake_task(waiter);
+        assert_eq!(
+            tasks.others[&waiter].state,
+            TaskState::BlockedOnSignal { wait_mask: 1 << 5 }
+        );
     }
 
     #[test]

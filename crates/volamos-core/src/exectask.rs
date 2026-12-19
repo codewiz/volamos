@@ -1910,6 +1910,7 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     // exit may leave free for the heap to hand out again -- see
     // PendingTimer::owner_task's doc.
     ctx.timers.remove_owned_by(task);
+    ctx.bsdsocket.forget_task(task);
 
     let stack_block = ctx.mem.read_u32(task + TC_SPLOWER);
     let name_addr = ctx.mem.read_u32(task + LN_NAME);
@@ -2694,6 +2695,7 @@ fn rem_task_handler<C: Cpu + 'static>(
     }
     ctx.tasks.remove(task);
     ctx.timers.remove_owned_by(task);
+    ctx.bsdsocket.forget_task(task);
     ctx.dos.parked_procs.remove(&task);
     ctx.continuations.drop_owned_by(task);
     for list in mem_lists {
@@ -2759,6 +2761,7 @@ fn release_added_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
             message,
         })?;
     ctx.timers.remove_owned_by(task);
+    ctx.bsdsocket.forget_task(task);
     ctx.tasks.forget_current();
     for list in mem_lists {
         crate::execmem::free_entry_impl(ctx, list)?;
@@ -3528,6 +3531,17 @@ impl PendingTimers {
         bound: std::time::Instant,
     ) -> bool {
         self.fire_earliest_impl(mem, tasks, Some(bound))
+    }
+
+    /// When the earliest still-pending entry other than `task`'s own
+    /// `Delay` is due: what a `WaitSelect` that is the only task able to run
+    /// must not sleep past (issue #651).
+    pub(crate) fn earliest_deadline_but_delay_of(&self, task: u32) -> Option<std::time::Instant> {
+        self.entries
+            .iter()
+            .filter(|e| !e.elapsed && e.completion != TimerCompletion::Delay(task))
+            .map(|e| e.deadline)
+            .min()
     }
 
     /// When the earliest still-pending entry is due -- also the run

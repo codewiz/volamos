@@ -27,9 +27,14 @@
 //!
 //! Sockets are blocking by default. `IoctlSocket(FIONBIO)` opts into
 //! non-blocking mode. `WaitSelect` uses `poll(2)` on Unix and returns
-//! `EOPNOTSUPP` elsewhere. Because guest execution is single-tasked,
-//! its signal mask is checked before polling; no guest signal can arrive
-//! while the host call is blocked.
+//! `EOPNOTSUPP` elsewhere. It looks without blocking, and when nothing is
+//! ready waits a slice (10 ms, 50 ms for a lone task): with other tasks
+//! about, it parks the task ([`crate::taskswitch::TaskState::BlockedOnSelect`],
+//! woken by a signal in its mask or by the slice's timer) and the call is
+//! re-trapped, so the others run (issue #651; it used to poll inside the
+//! handler, which starved every other task); with none able to run it waits
+//! on the descriptors for the rest of the slice. The timeout is kept across
+//! the re-traps ([`BsdSocketState::select_deadlines`]).
 //!
 //! `SO_EVENTMASK` arms per-socket `FD_*` events, and
 //! `GetSocketEvents` drains detected events. Event-armed sockets are
@@ -422,6 +427,11 @@ pub enum NetAccess {
 /// natural coupling to `dos.library`'s own state.
 pub struct BsdSocketState {
     sockets: HashMap<i32, SocketEntry>,
+    /// When each task's `WaitSelect` that is waiting for something gives up,
+    /// on the run's clock: the call is re-trapped from scratch each time the
+    /// task wakes (issue #651), so its timeout has to be remembered. Removed
+    /// when the call finishes.
+    select_deadlines: HashMap<u32, std::time::Instant>,
     /// The last error code any handler here set -- what `Errno()`
     /// returns.
     last_errno: i32,
@@ -580,9 +590,16 @@ impl BsdSocketState {
         self.dtablesize.min(FD_SET_BYTES * 8)
     }
 
+    /// Forgets a task that has gone: the timeout of a `WaitSelect` it was
+    /// parked in must not become a new task's at the same address.
+    pub(crate) fn forget_task(&mut self, task: u32) {
+        self.select_deadlines.remove(&task);
+    }
+
     pub fn new() -> Self {
         Self {
             sockets: HashMap::new(),
+            select_deadlines: HashMap::new(),
             last_errno: 0,
             errno_ptr: None,
             errno_ptr_size: 4,
@@ -1829,7 +1846,24 @@ fn finish_wait_select_on_signal<C: Cpu>(
 /// user-signal mask, in/out: on input, which signals to also wait on;
 /// on output, which of those were actually pending (see the module
 /// docs for why this runtime only ever checks that once, up front).
-fn wait_select_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn wait_select_handler<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let parked = wait_select_body(ctx);
+    // Finished or failed, by whichever path: the timeout and the slice's timer
+    // entry are spent. Parked: the call comes back for them.
+    if !matches!(parked, Ok(true)) {
+        let task = ctx.current_task;
+        ctx.bsdsocket.select_deadlines.remove(&task);
+        ctx.timers.remove_delay(task);
+    }
+    parked.map(|_| ())
+}
+
+/// [`wait_select_handler`]'s call; `Ok(true)` when it parked the task.
+fn wait_select_body<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<bool, DispatchError> {
     let nfds = ctx.cpu.data_register(DataRegister(0)) as i32;
     let readfds_ptr = ctx.cpu.address_register(AddressRegister(0));
     let writefds_ptr = ctx.cpu.address_register(AddressRegister(1));
@@ -1851,7 +1885,7 @@ fn wait_select_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
                     nfds,
                     [readfds_ptr, writefds_ptr, exceptfds_ptr],
                 );
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -1867,13 +1901,19 @@ fn wait_select_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     )
 }
 
-/// How long one `poll(2)` in [`wait_select_poll`] may block before the
-/// host checks for a Ctrl-C, a due timer and a wanted signal.
+/// How long [`wait_select_poll`] waits before it looks at its descriptors,
+/// Ctrl-C, due timers and wanted signals again, when other tasks exist (it
+/// parks, and they run meanwhile); a lone task waits
+/// [`WAIT_SELECT_LONE_SLICE_MS`], as it always has.
 #[cfg(unix)]
-const WAIT_SELECT_SLICE_MS: i32 = 50;
+const WAIT_SELECT_SLICE_MS: i32 = 10;
+
+/// The slice of a `WaitSelect` that is the only task.
+#[cfg(unix)]
+const WAIT_SELECT_LONE_SLICE_MS: i32 = 50;
 
 #[cfg(unix)]
-fn wait_select_poll<C: Cpu>(
+fn wait_select_poll<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
     nfds: i32,
     readfds_ptr: u32,
@@ -1881,7 +1921,7 @@ fn wait_select_poll<C: Cpu>(
     exceptfds_ptr: u32,
     timeout_ptr: u32,
     signals_ptr: u32,
-) -> Result<(), DispatchError> {
+) -> Result<bool, DispatchError> {
     use std::os::unix::io::AsRawFd;
 
     // Which of our own fds are of interest, and in which set(s).
@@ -1972,8 +2012,17 @@ fn wait_select_poll<C: Cpu>(
         .collect();
     pollfds.extend(event_pollfds);
 
-    let deadline =
-        (timeout_ptr != 0).then(|| std::time::Instant::now() + read_timeval(ctx.mem, timeout_ptr));
+    // The deadline is on the run's clock and remembered across the re-traps
+    // of a call that parked (issue #651), so it counts from the first entry.
+    let task = ctx.current_task;
+    let deadline = (timeout_ptr != 0).then(|| {
+        let timeout = read_timeval(ctx.mem, timeout_ptr);
+        let now = ctx.timers.now();
+        *ctx.bsdsocket
+            .select_deadlines
+            .entry(task)
+            .or_insert_with(|| now + timeout)
+    });
     let signals_requested = if signals_ptr != 0 {
         ctx.mem.read_u32(signals_ptr)
     } else {
@@ -1992,32 +2041,24 @@ fn wait_select_poll<C: Cpu>(
         });
     }
 
-    // Poll in short slices rather than one unbounded `poll(2)`: this
-    // runtime is single-threaded and cooperative, so between slices the
-    // host can deliver a Ctrl-C, fire a due `timer.device` request and
-    // notice a signal the caller asked to be woken by (`WaitSelect(0,
-    // NULL, NULL, NULL, NULL, &sigs)` is the usual `Wait()` replacement).
-    // A NULL timeout used to be `poll(.., -1)`, which nothing could end
-    // (issue #363); EINTR (a host signal) used to surface as errno EIO.
+    // Look without blocking, and when nothing is ready wait a slice (below).
+    // A slice rather than one unbounded `poll(2)`: between slices the host
+    // can deliver a Ctrl-C, fire a due `timer.device` request and notice a
+    // signal the caller asked to be woken by (`WaitSelect(0, NULL, NULL,
+    // NULL, NULL, &sigs)` is the usual `Wait()` replacement). A NULL timeout
+    // used to be `poll(.., -1)`, which nothing could end (issue #363);
+    // EINTR (a host signal) used to surface as errno EIO.
+    //
+    // The slice is spent, when another task can run, by parking this one
+    // (issue #651): the call is re-trapped when the slice ends or a wanted
+    // signal arrives. It used to poll in here, so a task idle in `WaitSelect`
+    // starved every other task, including the one whose request or signal it
+    // was waiting for. Only when nothing else can run does it wait on the
+    // descriptors for the rest of the slice, as before.
     let ready = loop {
-        let slice_ms = match deadline {
-            // Rounded *up*: a sub-millisecond remainder truncated to a
-            // 0 ms slice and spun on poll(0) until the deadline passed.
-            Some(d) => d
-                .saturating_duration_since(std::time::Instant::now())
-                .as_micros()
-                .div_ceil(1000)
-                .min(WAIT_SELECT_SLICE_MS as u128) as i32,
-            None => WAIT_SELECT_SLICE_MS,
-        };
-        let polled = unsafe {
-            libc::poll(
-                pollfds.as_mut_ptr(),
-                pollfds.len() as libc::nfds_t,
-                slice_ms,
-            )
-        };
+        let polled = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 0) };
         if polled > 0 {
+            ctx.timers.remove_delay(task);
             break polled;
         }
         if polled < 0 {
@@ -2027,30 +2068,79 @@ fn wait_select_poll<C: Cpu>(
                 if signals_ptr != 0 {
                     ctx.mem.write_u32(signals_ptr, 0);
                 }
+                ctx.timers.remove_delay(task);
                 ctx.bsdsocket.set_errno(ctx.mem, code);
                 ctx.cpu.set_data_register(DataRegister(0), 0xFFFF_FFFF);
-                return Ok(());
+                return Ok(false);
             }
         }
         // Nothing ready yet (or interrupted): let the host world in.
         exectask::fold_pending_host_break(ctx.mem, ctx.tasks);
         ctx.timers.fire_due(ctx.mem, ctx.tasks);
         if signals_requested != 0 {
-            let task = ctx.current_task;
             let recvd = ctx.mem.read_u32(task + exectask::TC_SIGRECVD);
             let matched = recvd & signals_requested;
             if matched != 0 {
+                ctx.timers.remove_delay(task);
                 finish_wait_select_on_signal(
                     ctx,
                     (recvd, matched, signals_ptr),
                     nfds,
                     [readfds_ptr, writefds_ptr, exceptfds_ptr],
                 );
-                return Ok(());
+                return Ok(false);
             }
         }
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        let now = ctx.timers.now();
+        if deadline.is_some_and(|d| now >= d) {
+            ctx.timers.remove_delay(task);
             break 0;
+        }
+
+        // Wait a slice, no longer than the timeout has left. The slice's end
+        // is a timer entry like a `Delay`'s, which a re-trap finds again.
+        let base = std::time::Duration::from_millis(if ctx.tasks.has_others() {
+            WAIT_SELECT_SLICE_MS as u64
+        } else {
+            WAIT_SELECT_LONE_SLICE_MS as u64
+        });
+        let slice = deadline.map_or(base, |d| d.saturating_duration_since(now).min(base));
+        let slice_end = ctx.timers.delay_deadline(task, slice);
+        if now >= slice_end {
+            // The slice is over: look at the descriptors again.
+            ctx.timers.remove_delay(task);
+            continue;
+        }
+        if crate::execint::retry_after_softints(ctx)? {
+            return Ok(true);
+        }
+        if ctx
+            .tasks
+            .block_current_on_select(ctx.cpu, ctx.mem, ctx.trap_pc, signals_requested)
+            .is_ok()
+        {
+            return Ok(true);
+        }
+        // No other task can run. Wait for the descriptors until something else
+        // falls due (another task's timer: it may make a task ready) or the
+        // slice ends, whichever is first; then let the clock catch up (under
+        // `--clock-mhz`, it advances emulated time by what really passed).
+        let wake = ctx
+            .timers
+            .earliest_deadline_but_delay_of(task)
+            .map_or(slice_end, |other| other.min(slice_end));
+        let left = wake.saturating_duration_since(ctx.timers.now());
+        let left_ms = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+        let polled =
+            unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, left_ms) };
+        if polled > 0 {
+            ctx.timers.remove_delay(task);
+            break polled;
+        }
+        ctx.timers.sleep_until(wake);
+        ctx.timers.fire_due(ctx.mem, ctx.tasks);
+        if wake >= slice_end {
+            ctx.timers.remove_delay(task);
         }
     };
 
@@ -2062,7 +2152,7 @@ fn wait_select_poll<C: Cpu>(
         let code = translate_errno(&std::io::Error::last_os_error());
         ctx.bsdsocket.set_errno(ctx.mem, code);
         ctx.cpu.set_data_register(DataRegister(0), 0xFFFF_FFFF);
-        return Ok(());
+        return Ok(false);
     }
 
     // The interests are all below nfds, so their bits are in these words.
@@ -2163,11 +2253,11 @@ fn wait_select_poll<C: Cpu>(
 
     ctx.bsdsocket.set_errno(ctx.mem, 0);
     ctx.cpu.set_data_register(DataRegister(0), count);
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(not(unix))]
-fn wait_select_poll<C: Cpu>(
+fn wait_select_poll<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
     _nfds: i32,
     _readfds_ptr: u32,
@@ -2175,14 +2265,14 @@ fn wait_select_poll<C: Cpu>(
     _exceptfds_ptr: u32,
     _timeout_ptr: u32,
     _signals_ptr: u32,
-) -> Result<(), DispatchError> {
+) -> Result<bool, DispatchError> {
     // See the module docs' "WaitSelect" section: this runtime's own
     // Windows support is unverified at runtime, so this honestly
     // reports "not supported" rather than guessing at a WSAPoll-based
     // implementation nobody has run.
     ctx.bsdsocket.set_errno(ctx.mem, EOPNOTSUPP);
     ctx.cpu.set_data_register(DataRegister(0), 0xFFFF_FFFF);
-    Ok(())
+    Ok(false)
 }
 
 /// `Errno()`. `D0` = the last error code any handler here set (`0` if
