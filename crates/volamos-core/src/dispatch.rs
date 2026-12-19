@@ -6217,6 +6217,11 @@ impl<C: Cpu + 'static> Runtime<C> {
                 "\nhint: the program enabled this exception in the FPCR (${fpcr:04x}) \
                  and has no trap handler for it"
             ));
+        } else if unimplemented && !no_fpu && package && self.cpu.fpsp_data() {
+            reason.push_str(
+                "\nhint: the CPU lacks this instruction, which --fpsp=data leaves trapping; \
+                 --fpsp emulates it",
+            );
         } else if unimplemented && !no_fpu && package && !self.cpu.fpsp_emulate() {
             reason.push_str("\nhint: --fpsp adds trap handlers equivalent to 680x0.library");
         }
@@ -8158,6 +8163,54 @@ mod tests {
             let (reason, pc) = unhandled_fpu_trap_reason(cpu_type, &[0x4E71, 0xF000, 0x0000]);
             assert_eq!(reason, "FLine { opcode: 61440 }", "{cpu_type:?}");
             assert_eq!(pc, TRAP_TABLE_END + 2, "{cpu_type:?}");
+        }
+    }
+
+    #[test]
+    fn fpsp_data_runs_a_denormal_operand_and_still_traps_fsin() {
+        // FMOVE.D #<smallest denormal>,FP0, then ILLEGAL: with --fpsp=data
+        // the run gets to the ILLEGAL, where a bare CPU stops on vector 55.
+        // FSIN.X FP0,FP0 still stops, with the hint for --fpsp=data.
+        let run = |cpu_type, words: &[u16]| {
+            let entry = TRAP_TABLE_END;
+            let mut mem = FlatMemory::new(0x2_0000);
+            load_words(&mut mem, entry, words);
+            let mut cpu = M68kCpu::with_config(cpu_type, true);
+            cpu.set_emulate_unimplemented_060(false);
+            cpu.set_emulate_unimplemented_040(false);
+            cpu.set_emulate_data_traps(true);
+            let mut rt = Runtime::new(
+                cpu,
+                mem,
+                StartConfig {
+                    entry,
+                    load_end: entry + 0x100,
+                    ..StartConfig::default()
+                },
+            );
+            match rt.run(&mut Vec::new(), None) {
+                Err(RuntimeError::UnexpectedStop { reason, pc }) => (reason, pc),
+                other => panic!("expected an UnexpectedStop, got {other:?}"),
+            }
+        };
+        for cpu_type in [CpuType::M68040, CpuType::M68060] {
+            let (reason, pc) = run(cpu_type, &[0xF23C, 0x5400, 0, 0, 0, 1, 0x4AFC]);
+            assert_eq!(pc, TRAP_TABLE_END + 12, "{cpu_type:?}: {reason}");
+            assert!(
+                reason.contains("illegal instruction"),
+                "{cpu_type:?}: {reason}"
+            );
+
+            let (reason, _) = run(cpu_type, &[0xF200, 0x000E]); // fsin.x fp0,fp0
+            let cpu = format!("{cpu_type:?}")[1..].to_string();
+            assert_eq!(
+                reason,
+                format!(
+                    "f200 000e: unimplemented FPU instruction on {cpu} (exception vector 11)\n\
+                     hint: the CPU lacks this instruction, which --fpsp=data leaves trapping; \
+                     --fpsp emulates it"
+                )
+            );
         }
     }
 

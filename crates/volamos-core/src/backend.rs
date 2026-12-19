@@ -579,6 +579,23 @@ impl M68kCpu {
         self.core.emulate_unimplemented_040 = on;
     }
 
+    /// Flips the `m68k` crate's `CpuCore::emulate_data_traps_040` and
+    /// `emulate_data_traps_060` -- the CLI's `--fpsp=data`. With
+    /// [`Self::set_emulate_unimplemented_040`]/`_060` off, the CPU model
+    /// does only the part of the 68040/68060 software package that
+    /// depends on the operands: a denormalized or unnormalized operand
+    /// (M68040UM 9.6.2, M68060UM 6.5.2), and the overflow and underflow
+    /// these FPUs trap on even when disabled in the FPCR (M68040UM
+    /// 9.7.4.2 and 9.7.5.2, M68060UM 6.6). The instructions the CPU lacks,
+    /// `FMOVECR` and packed decimal still trap. A compiler can't keep a
+    /// program's values from needing the former, but must never emit the
+    /// latter for `-m68040`/`-m68060`: a test run with this catches a
+    /// compiler that does, without failing on correct code.
+    pub fn set_emulate_data_traps(&mut self, on: bool) {
+        self.core.emulate_data_traps_040 = on;
+        self.core.emulate_data_traps_060 = on;
+    }
+
     /// Creates a new core for `cpu_type`, with `fpu_present` controlling
     /// whether F-line (coprocessor ID 1) opcodes execute as real FPU
     /// instructions or trap out to [`Cpu::take_hardware_exception`] --
@@ -1565,6 +1582,14 @@ impl Cpu for M68kCpu {
             self.core.emulate_unimplemented_060
         } else {
             self.core.emulate_unimplemented_040
+        }
+    }
+
+    fn fpsp_data(&self) -> bool {
+        if self.core.cpu_type == CpuType::M68060 {
+            self.core.emulate_data_traps_060
+        } else {
+            self.core.emulate_data_traps_040
         }
     }
 
