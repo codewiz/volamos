@@ -1803,7 +1803,10 @@ m68k-amigaos-gcc, which `CC` names if it is not on the `PATH`).
 installed as `DEVS:test.device` to test `OpenDevice` loading a device from disk
 (issue #629): unit 0 opens (counting openers, setting `io_Device`), any other unit
 is refused with `IOERR_OPENFAIL`, and `Close` hands back the segList on the last
-close. `devclient` (`devclient.c`) opens it twice, has a unit refused, closes it,
+close. `testdev` also does I/O (`CMD_ECHO`, `CMD_HOLD`, `CMD_RELEASE`, and `AbortIO` of a held
+request), which `devio` (`devio.c`) drives with `DoIO`, `SendIO`, `WaitIO`, `CheckIO`,
+`AbortIO` and a `DoIO` that blocks until a second process releases it. `devclient`
+(`devclient.c`) opens it twice, has a unit refused, closes it,
 checks it left `DeviceList`, loads it again and opens a device that is not there,
 printing `<step>: ok` for each. Build both with `build_testdev.sh`; see
 `crates/volamos/tests/disk_device_e2e.rs`.

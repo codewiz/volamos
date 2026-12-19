@@ -10,6 +10,18 @@
 ; the last Open in a data cell, so a client can see that Open really ran
 ; with the registers exec.doc gives it.
 ;
+; I/O: BeginIO (A1 = request, A6 = device) understands three commands, each
+; answered the way exec.doc says a device must (a request with IOF_QUICK still
+; set is done and gets no reply; any other is replied with ReplyMsg):
+;   CMD_ECHO     io_Actual = io_Length, done at once.
+;   CMD_HOLD     kept: IOF_QUICK cleared, not replied until a CMD_RELEASE or an
+;                AbortIO (which replies it with IOERR_ABORTED).
+;   CMD_RELEASE  replies the held request (io_Error 0), then completes itself.
+;   CMD_REPLYNOW replies at once even if the caller asked for quick I/O (clearing
+;                IOF_QUICK first), as a device that always queues to its own task
+;                and answers before BeginIO returns.
+; Anything else is IOERR_NOCMD (-3).
+;
 ; Regenerating: vasmm68k_mot -Fhunkexe -nosym -o fixtures/testdev fixtures/testdev.s
 ; (fixtures/build_testdev.sh)
 
@@ -17,7 +29,18 @@ LIB_REVISION_OFFSET    equ     22
 LIB_OPENCNT_OFFSET     equ     32
 SEGLIST_MARKER_OFFSET  equ     36
 LASTFLAGS_OFFSET       equ     40
-LIB_DATA_SIZE          equ     44
+HELD_OFFSET           equ     44      ; the request HOLD kept
+SYSBASE_OFFSET        equ     48      ; ExecBase, for ReplyMsg
+LIB_DATA_SIZE          equ     52
+IO_COMMAND_OFFSET      equ     28
+IO_FLAGS_OFFSET        equ     30
+IO_ACTUAL_OFFSET       equ     32
+IO_LENGTH_OFFSET       equ     36
+_LVOReplyMsg           equ     -378
+CMD_ECHO               equ     100
+CMD_HOLD               equ     101
+CMD_RELEASE            equ     102
+CMD_REPLYNOW           equ     103
 IO_DEVICE_OFFSET       equ     20
 IO_UNIT_OFFSET         equ     24
 IO_ERROR_OFFSET        equ     31
@@ -61,6 +84,8 @@ InitFunc:
         move.l  d0,a1
         move.w  #INIT_MARKER,LIB_REVISION_OFFSET(a1)
         move.l  a0,SEGLIST_MARKER_OFFSET(a1)
+        move.l  a6,SYSBASE_OFFSET(a1)
+        clr.l   HELD_OFFSET(a1)
         rts
 
 OpenFunc:
@@ -97,9 +122,65 @@ ReservedFunc:
         rts
 
 BeginIOFunc:
+        clr.b   IO_ERROR_OFFSET(a1)
+        move.w  IO_COMMAND_OFFSET(a1),d0
+        cmp.w   #CMD_ECHO,d0
+        beq.s   DoEcho
+        cmp.w   #CMD_HOLD,d0
+        beq.s   DoHold
+        cmp.w   #CMD_RELEASE,d0
+        beq.s   DoRelease
+        cmp.w   #CMD_REPLYNOW,d0
+        beq.s   DoReplyNow
+        move.b  #-3,IO_ERROR_OFFSET(a1)         ; IOERR_NOCMD
+        bra.s   Complete
+
+DoEcho:
+        move.l  IO_LENGTH_OFFSET(a1),IO_ACTUAL_OFFSET(a1)
+        bra.s   Complete
+
+DoReplyNow:
+        bclr    #0,IO_FLAGS_OFFSET(a1)
+        bra.s   Reply
+
+DoHold:
+        bclr    #0,IO_FLAGS_OFFSET(a1)          ; kept: not quick any more
+        move.l  a1,HELD_OFFSET(a6)
+        rts
+
+DoRelease:
+        move.l  HELD_OFFSET(a6),d0
+        beq.s   Complete
+        clr.l   HELD_OFFSET(a6)
+        move.l  a1,-(sp)
+        move.l  d0,a1
+        clr.b   IO_ERROR_OFFSET(a1)
+        bsr.s   Reply
+        move.l  (sp)+,a1
+        ; falls into Complete for the CMD_RELEASE request itself
+
+Complete:
+        btst    #0,IO_FLAGS_OFFSET(a1)
+        bne.s   CompleteQuick
+        bra.s   Reply
+CompleteQuick:
+        rts
+
+Reply:                                          ; ReplyMsg(a1), A6 kept
+        move.l  a6,-(sp)
+        move.l  SYSBASE_OFFSET(a6),a6
+        jsr     _LVOReplyMsg(a6)
+        move.l  (sp)+,a6
         rts
 
 AbortIOFunc:
+        move.l  HELD_OFFSET(a6),d0
+        cmp.l   a1,d0
+        bne.s   AbortNothing
+        clr.l   HELD_OFFSET(a6)
+        move.b  #-2,IO_ERROR_OFFSET(a1)         ; IOERR_ABORTED
+        bsr.s   Reply
+AbortNothing:
         moveq   #0,d0
         rts
 

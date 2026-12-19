@@ -585,9 +585,13 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   a segList it returns (the last opener has gone) unlinks the device and
   unloads it, so the next open loads it afresh. `AddDevice` and `RemDevice`
   work for a device that adds itself. A file that is not a device, or is not
-  there, is `IOERR_OPENFAIL`. A loaded device cannot be sent I/O yet:
-  `DoIO` and `SendIO` on it stop the run with an error, so this is for
-  devices whose `Open` is the whole conversation (and what comes next).
+  there, is `IOERR_OPENFAIL`. I/O to a loaded device is the device's own
+  code: `DoIO` and `SendIO` set `io_Flags` as exec does and call its
+  `BeginIO` vector on the caller's own stack, `AbortIO` calls its `AbortIO`
+  vector, and `WaitIO`/`CheckIO` read the request as for any other
+  device. A `DoIO` the device does not complete at once blocks the task
+  until the device replies it (from another task, a software interrupt,
+  anywhere), as on real exec.
 - `Alert`, `RawDoFmt` (a field width or precision is capped at 4096).
 - `SetFunction` (`A1` = library, `A0.W` = the function's offset, `D0` = the
   new function, as in the NDK) — patches a single library jump-table
@@ -1145,10 +1149,10 @@ and whose "hardware" is the WAV file or the host's audio device. Without a flag,
   under `--clock-mhz` (the same file every run). See [`--clock-mhz`](CLI-Reference.md#-clock-mhz-n).
 - **Where it plays.** A WAV file ([`--audio-wav`](CLI-Reference.md#-audio-wav-file)), the host's
   audio device ([`--audio`](CLI-Reference.md#-audio), a build with the `host-audio` feature), or both.
-- **Not yet.** Sending I/O to a device loaded from `DEVS:` (see
-  [exec.library](#execlibrary)), which is what an AHI *program* needs from
-  `ahi.device`: opening one works, so today the driver is for a program that hosts AHI
-  drivers.
+- **An AHI program.** `ahi.device` itself loads from `DEVS:` (see
+  [exec.library](#execlibrary)), so a program that plays through it works with
+  this driver behind it: ARI's `ahi.device` plays into `--audio-wav` or
+  `--audio` that way.
 
 ## icon.library
 

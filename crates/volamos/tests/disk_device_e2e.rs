@@ -26,12 +26,16 @@ impl Drop for Scratch {
 }
 
 fn run_client(devs: &Path) -> (String, String, bool) {
+    run_fixture(devs, "devclient")
+}
+
+fn run_fixture(devs: &Path, fixture: &str) -> (String, String, bool) {
     let fixtures = format!("{}/../../fixtures", env!("CARGO_MANIFEST_DIR"));
     let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
         .arg("-V")
         .arg(format!("DEVS:{}", devs.display()))
         .arg("--snoop")
-        .arg(format!("{fixtures}/devclient"))
+        .arg(format!("{fixtures}/{fixture}"))
         .output()
         .expect("failed to run volamos");
     (
@@ -64,6 +68,19 @@ fn a_device_loads_opens_closes_and_expunges() {
         stderr.contains("device \"test.device\" closed and expunged"),
         "{stderr}"
     );
+}
+
+/// `DoIO`/`SendIO`/`WaitIO`/`CheckIO`/`AbortIO` on a loaded device run its own `BeginIO` and
+/// `AbortIO` vectors: inline completion (no reply), a kept request replied later or aborted,
+/// an unknown command, and a `DoIO` that blocks until another process releases it.
+#[test]
+fn io_to_a_loaded_device_runs_its_own_vectors() {
+    let dir = Scratch::new("io");
+    devs_with_testdev(&dir.0);
+    let (stdout, stderr, ok) = run_fixture(&dir.0, "devio");
+    assert!(ok, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(!stdout.contains("FAILED"), "{stdout}");
+    assert_eq!(stdout.matches(": ok").count(), 18, "{stdout}");
 }
 
 /// With nothing in `DEVS:`, even the first open fails, and the client reports it.
