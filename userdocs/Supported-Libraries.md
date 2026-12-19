@@ -1148,7 +1148,8 @@ and whose "hardware" is the WAV file or the host's audio device. Without a flag,
   `0x00490001`, "volamos:16 bit stereo++"), which volamos provides as a virtual
   file (it appears where `DEVS:` has no such file), and the library, version 4,
   under its name, `AHI/volamos.audio` and `DEVS:AHI/volamos.audio`. It mixes with
-  AHI's routines (`AHISF_MIXING`), takes 16-bit stereo, and leaves the buffer length to
+  AHI's routines (`AHISF_MIXING`), takes 16-bit stereo or mono (a mono mix plays on both
+  channels), and leaves the buffer length to
   the host from the player frequency (`AHISF_TIMING`). Rates 8000, 11025, 16000, 22050,
   32000, 44100 and 48000 Hz. No hi-fi (32-bit), recording, effects, or per-channel
   mixing; `AHIsub_SetVol` and the others the host does itself answer `AHIS_UNKNOWN`.
@@ -1166,7 +1167,10 @@ and whose "hardware" is the WAV file or the host's audio device. Without a flag,
 - **An AHI program.** `ahi.device` itself loads from `DEVS:` (see
   [exec.library](#execlibrary)), so a program that plays through it works with
   this driver behind it: ARI's `ahi.device` plays into `--audio-wav` or
-  `--audio` that way.
+  `--audio` that way. The stock
+  `ahi.device` 4.18 works too, with a real `iffparse.library` (it parses its mode files
+  with it) in `LIBS:`: volamos has no `iffparse.library` of its own, but loads a disk
+  one like any other.
 
 ## icon.library
 

@@ -25,7 +25,8 @@
 //! mode, 16-bit stereo, [`MODE_ID`].
 //!
 //! It mixes with AHI's routines (`AHISF_MIXING`), takes 16-bit stereo
-//! (`AHISF_KNOWSTEREO`) and leaves the timing to the host (`AHISF_TIMING`:
+//! (`AHIST_S16S`) or mono (`AHIST_M16S`, played on both channels) and says it
+//! knows stereo (`AHISF_KNOWSTEREO`) and leaves the timing to the host (`AHISF_TIMING`:
 //! the host computes the buffer length from the player frequency). No
 //! hi-fi, recording, effects or per-channel mixing in this version.
 //!
@@ -94,7 +95,13 @@ const AHIE_OK: u32 = 0;
 const AHIE_NOMEM: u32 = 1;
 const AHIE_UNKNOWN: u32 = 5;
 const AHIS_UNKNOWN: u32 = !0;
+/// `ahiac_BuffType`: 16-bit mono, which stock `ahi.device` 4.18 mixes for a
+/// one-channel allocation, and 16-bit stereo.
+const AHIST_M16S: u32 = 1;
 const AHIST_S16S: u32 = 3;
+/// Flag bits OR'ed into `ahiac_BuffType` (`AHIST_INPUT`, `AHIST_DYNAMICSAMPLE`):
+/// not part of the sample format.
+const AHIST_FLAGS: u32 = (1 << 29) | (1 << 31);
 const AHIDB_BITS: u32 = 0x8000_006e;
 const AHIDB_RECORD: u32 = 0x8000_0072;
 const AHIDB_FREQUENCIES: u32 = 0x8000_0073;
@@ -1156,9 +1163,16 @@ fn mix<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
     };
     let skip = ctx.cpu.data_register(DataRegister(0)) & 0xFFFF != 0;
     let wanted = ctx.mem.read_u32(ac + AC_BUFF_SAMPLES);
-    let format_ok = ctx.mem.read_u32(ac + AC_BUFF_TYPE) == AHIST_S16S;
+    let buff_type = ctx.mem.read_u32(ac + AC_BUFF_TYPE) & !AHIST_FLAGS;
+    let format_ok = matches!(buff_type, AHIST_M16S | AHIST_S16S);
     let pump = ctx.dos.audio.pump.as_mut().expect("pass_ac found it");
-    let frames = wanted.min(pump.capacity_frames);
+    // `capacity_frames` counts stereo frames (4 bytes); a mono frame is 2.
+    let capacity = if buff_type == AHIST_M16S {
+        pump.capacity_frames * 2
+    } else {
+        pump.capacity_frames
+    };
+    let frames = wanted.min(capacity);
     pump.frames = frames;
     let buffer = pump.buffer;
     if skip || !format_ok {
@@ -1167,7 +1181,8 @@ fn mix<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
         } else {
             ctx.dos.audio.stats.format_errors += 1;
         }
-        for i in 0..frames * 4 {
+        let frame_bytes = if buff_type == AHIST_M16S { 2 } else { 4 };
+        for i in 0..frames * frame_bytes {
             ctx.mem.write_u8(buffer + i, 0);
         }
         return after_mix(ctx);
@@ -1210,9 +1225,20 @@ fn finish_pass<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     }
     pump.next = Some(due + period);
     let buffer = pump.buffer;
-    let samples: Vec<i16> = (0..frames * 2)
-        .map(|i| ctx.mem.read_u16(buffer + 2 * i) as i16)
-        .collect();
+    // A mono mix (16-bit samples, one per frame) plays on both channels.
+    let mono = ctx.mem.read_u32(ac + AC_BUFF_TYPE) & !AHIST_FLAGS == AHIST_M16S;
+    let samples: Vec<i16> = if mono {
+        (0..frames)
+            .flat_map(|i| {
+                let sample = ctx.mem.read_u16(buffer + 2 * i) as i16;
+                [sample, sample]
+            })
+            .collect()
+    } else {
+        (0..frames * 2)
+            .map(|i| ctx.mem.read_u16(buffer + 2 * i) as i16)
+            .collect()
+    };
     let audio = &mut ctx.dos.audio;
     if let Some(sink) = audio.sink.as_mut() {
         sink.submit(&samples);

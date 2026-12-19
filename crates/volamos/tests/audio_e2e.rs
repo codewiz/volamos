@@ -129,6 +129,30 @@ fn a_host_plays_through_the_built_in_driver_into_a_wav_file() {
     assert_eq!(samples, expected_samples(50), "the pattern the mixer wrote");
 }
 
+/// A 16-bit mono mixing buffer (`AHIST_M16S`, what stock `ahi.device` 4.18 asks for)
+/// plays on both channels.
+#[test]
+fn a_mono_mix_plays_on_both_channels() {
+    let tmp = TempDir::new("mono");
+    let wav = tmp.0.join("out.wav");
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .args(["--cpu", "68020", "--clock-mhz", "25", "--audio-wav"])
+        .arg(&wav)
+        .arg(fixture())
+        .arg("mono")
+        .output()
+        .expect("failed to run volamos");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("not 16-bit"), "stderr: {stderr}");
+    let (_, samples) = read_wav(&wav);
+    let expected: Vec<i16> = expected_samples(50)
+        .chunks(2)
+        .flat_map(|frame| [frame[0], frame[0]])
+        .collect();
+    assert_eq!(samples, expected, "the left sample, on both channels");
+}
+
 #[test]
 fn the_same_run_gives_the_same_wav_file() {
     let tmp = TempDir::new("repeat");

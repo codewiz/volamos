@@ -3609,7 +3609,7 @@ fn report_audio(opts: &Options, audio: &volamos_core::audio::AudioStats) {
     );
     if audio.format_errors > 0 {
         eprintln!(
-            "volamos: audio: {} pass(es) had a buffer that is not 16-bit stereo, played as silence",
+            "volamos: audio: {} pass(es) had a buffer that is not 16-bit mono or stereo, played as silence",
             audio.format_errors
         );
     }

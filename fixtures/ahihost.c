@@ -29,6 +29,7 @@ struct Library *AHIsubBase;
 
 /* ---- the hooks: entered with a0 = hook, a2 = ahiac, a1 = message ---------- */
 
+static int mono;   /* "mono" on the command line: a 16-bit mono mix, as stock AHI asks for */
 static ULONG player_calls, pre_calls, mixer_calls, post_calls, frame_counter;
 static ULONG skipped_pass_seen;
 
@@ -47,8 +48,12 @@ void mixer_c(struct Hook *h, struct AHIAudioCtrlDrv *ac, WORD *buf)
     mixer_calls++;
     for (i = 0; i < n; i++) {
         WORD l = (WORD)(((frame_counter * 97UL) % 20001UL) - 10000L);
-        buf[2 * i] = l;
-        buf[2 * i + 1] = (WORD)-l;
+        if (mono) {
+            buf[i] = l;
+        } else {
+            buf[2 * i] = l;
+            buf[2 * i + 1] = (WORD)-l;
+        }
         frame_counter++;
     }
 }
@@ -157,12 +162,13 @@ static int read_mode_file(void)
     return 1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     struct AHIAudioCtrlDrv *ac, *ac2;
     struct Hook player, mixer;
     ULONG flags, samples, i;
 
+    mono = argc > 1 && strcmp(argv[1], "mono") == 0;
     if (!read_mode_file())
         return 20;
 
@@ -210,8 +216,9 @@ int main(void)
     ac->ahiac_BuffSamples = samples;
     ac->ahiac_MinBuffSamples = samples;
     ac->ahiac_MaxBuffSamples = samples;
-    ac->ahiac_BuffType = AHIST_S16S;
-    ac->ahiac_BuffSize = samples * 4 + 80;
+    ac->ahiac_BuffType = mono ? AHIST_M16S : AHIST_S16S;
+    /* What a host sets: the bytes of its buffer, two a frame for mono. */
+    ac->ahiac_BuffSize = samples * (mono ? 2 : 4) + 80;
     ac->ahiac_MixerFunc = &mixer;
     ac->ahiac_PreTimer = (BOOL (*)(void))pretimer_entry;
     ac->ahiac_PostTimer = (void (*)(void))posttimer_entry;
