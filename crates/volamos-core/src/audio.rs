@@ -140,9 +140,9 @@ pub struct SinkCounters {
     pub underruns: u64,
     /// The frames of silence in them.
     pub underrun_frames: u64,
-    /// Buffers that were dropped for want of room.
+    /// Times the driver delivered more than the sink had room for.
     pub overruns: u64,
-    /// The frames dropped in them.
+    /// The oldest frames dropped to make room in them.
     pub overrun_frames: u64,
 }
 

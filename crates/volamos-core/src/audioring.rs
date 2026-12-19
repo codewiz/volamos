@@ -12,13 +12,14 @@
 //! counts is what a listener hears: an **underrun** is the device wanting
 //! frames the driver has not delivered (silence is played instead; counted
 //! once per run of missing frames, with the frames), an **overrun** is the
-//! driver delivering more than the ring holds (the new frames are dropped).
+//! driver delivering more than the ring holds (the oldest frames are dropped,
+//! so the ring stays as current as it can be and the latency stays bounded).
 //! Playback is not started until a little audio is buffered, so the start is
 //! not an underrun.
 
 use std::collections::VecDeque;
 
-/// How much audio the ring may hold before it drops new frames, as a
+/// How much audio the ring may hold before it drops the oldest frames, as a
 /// fraction of a second.
 const CAPACITY_SECONDS: f64 = 0.5;
 /// How much it holds before playback starts, as a fraction of a second.
@@ -76,16 +77,25 @@ impl LiveRing {
         }
     }
 
-    /// Adds the driver's frames (interleaved left, right), dropping what does
-    /// not fit.
+    /// Adds the driver's frames (interleaved left, right). What does not fit
+    /// displaces the oldest frames: a device that stalled (a suspend, a
+    /// device change) resumes with current audio, not with what was mixed
+    /// half a second before, and the delay does not stay.
     pub fn push(&mut self, samples: &[i16]) {
-        let room = self.capacity.saturating_sub(self.frames.len());
-        let incoming = samples.len() / 2;
-        if incoming > room {
+        let pairs = samples.as_chunks::<2>().0;
+        let incoming = pairs.len();
+        let excess = (self.frames.len() + incoming).saturating_sub(self.capacity);
+        if excess > 0 {
             self.counters.overruns += 1;
-            self.counters.overrun_frames += (incoming - room) as u64;
+            self.counters.overrun_frames += excess as u64;
+            let old = excess.min(self.frames.len());
+            self.frames.drain(..old);
+            // Interpolation restarts from the new first frame.
+            self.position = 0.0;
         }
-        for pair in samples.as_chunks::<2>().0.iter().take(room) {
+        // A buffer bigger than the whole ring keeps its last frames.
+        let skip = incoming.saturating_sub(self.capacity);
+        for pair in &pairs[skip..] {
             self.frames.push_back(*pair);
         }
     }
@@ -150,11 +160,31 @@ impl LiveRing {
     /// Whether more frames will come: with none (`ended`), what the device
     /// finds missing is the end of the audio, and audio shorter than the
     /// prefill still plays.
+    ///
+    /// Un-ending it (the driver started again) begins afresh: the gap while
+    /// there was no audio is not an underrun, and playback waits for the
+    /// prefill as it did the first time.
     pub fn set_ended(&mut self, ended: bool) {
+        if !ended && self.ended {
+            self.playing = false;
+            self.started_once = false;
+            self.starved = false;
+        }
         self.ended = ended;
         if ended {
             self.playing = true;
+            // Audio shorter than the prefill is played from here, never
+            // through the prefill gate that sets this otherwise.
+            if !self.frames.is_empty() {
+                self.started_once = true;
+            }
         }
+    }
+
+    /// Whether any audio has been played: a device that has not been
+    /// given any has nothing left to finish.
+    pub fn has_played(&self) -> bool {
+        self.started_once
     }
 
     /// Frames still waiting to be played.
@@ -313,12 +343,57 @@ mod tests {
     }
 
     #[test]
-    fn more_than_the_ring_holds_is_dropped_and_counted() {
+    fn audio_shorter_than_the_prefill_counts_as_played_once_it_ends() {
+        let mut ring = LiveRing::new(1000);
+        ring.push(&ramp(10));
+        assert!(!ring.has_played());
+        ring.set_ended(true);
+        assert!(ring.has_played());
+    }
+
+    #[test]
+    fn more_than_the_ring_holds_drops_the_oldest_and_counts_it() {
         let mut ring = LiveRing::new(100); // holds 50 frames
         ring.push(&ramp(40));
         ring.push(&ramp(40));
         assert_eq!(ring.buffered(), 50);
         let counters = ring.counters();
         assert_eq!((counters.overruns, counters.overrun_frames), (1, 30));
+        // The newest 50: the last 10 of the first buffer, then all of the second.
+        ring.set_ended(true);
+        let mut out = [[0.0f32; 2]; 2];
+        ring.pull(&mut out, 100);
+        assert!((out[0][0] - 30.0 / 32768.0).abs() < 1e-7, "{out:?}");
+    }
+
+    #[test]
+    fn one_buffer_bigger_than_the_ring_keeps_its_last_frames() {
+        let mut ring = LiveRing::new(100); // holds 50 frames
+        ring.push(&ramp(120));
+        assert_eq!(ring.buffered(), 50);
+        assert_eq!(ring.counters().overrun_frames, 70);
+        ring.set_ended(true);
+        let mut out = [[0.0f32; 2]; 1];
+        ring.pull(&mut out, 100);
+        assert!((out[0][0] - 70.0 / 32768.0).abs() < 1e-7, "{out:?}");
+    }
+
+    /// The gap between two runs of the driver is not an underrun, and the second run
+    /// waits for its prefill like the first.
+    #[test]
+    fn a_restart_after_the_end_begins_afresh() {
+        let mut ring = LiveRing::new(1000);
+        ring.push(&ramp(100));
+        ring.set_ended(true);
+        let mut out = [[0.0f32; 2]; 200];
+        ring.pull(&mut out, 1000); // plays it all and the silence after
+        ring.set_ended(false);
+        ring.push(&ramp(10)); // under the 50-frame prefill
+        ring.pull(&mut out, 1000);
+        assert!(
+            out.iter().all(|f| *f == [0.0, 0.0]),
+            "waits for the prefill"
+        );
+        assert_eq!(ring.counters(), LiveCounters::default());
     }
 }

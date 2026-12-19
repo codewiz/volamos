@@ -22,6 +22,10 @@ use crate::audioring::LiveRing;
 
 /// How long [`HostSink::finish`] lets what is buffered play out.
 const DRAIN_LIMIT: Duration = Duration::from_millis(600);
+/// How long the device is left running after the ring has run dry: frames
+/// already in its own buffer (typically 10 to 100 ms on macOS and Linux)
+/// still have to come out, or the end of a short sound is cut off.
+const DEVICE_TAIL: Duration = Duration::from_millis(150);
 
 /// See the module docs.
 pub struct HostSink {
@@ -211,6 +215,9 @@ impl AudioSink for HostSink {
             let until = Instant::now() + DRAIN_LIMIT;
             while Instant::now() < until && ring.lock().is_ok_and(|ring| ring.buffered() > 1) {
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            if ring.lock().is_ok_and(|ring| ring.has_played()) {
+                std::thread::sleep(DEVICE_TAIL);
             }
         }
         if let Some(stop) = self.stop.take() {
