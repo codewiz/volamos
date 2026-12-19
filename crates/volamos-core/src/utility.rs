@@ -240,6 +240,41 @@ fn get_tag_data_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     Ok(())
 }
 
+/// `PackBoolTags` (LVO -42): `D0` = initial flags, `A0` = tag list, `A1` =
+/// boolean map. `D0` = the flags after each boolean tag of the list has set or
+/// cleared the bits the map gives it (NDK 3.2 `utility.doc`): for every item of
+/// `tagList` (`NextTagItem` rules, so `TAG_IGNORE`/`TAG_MORE`/`TAG_SKIP` work),
+/// if `boolMap` has an item for its tag, a non-zero `ti_Data` ORs the map item's
+/// `ti_Data` in and zero clears those bits. The list is walked in order, so a
+/// later item for the same tag wins. Found missing by the stock `ahi.device`
+/// 4.18, which builds its audio control flags (stereo, panning, hi-fi) from a
+/// mode's tags with it.
+fn pack_bool_tags_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let mut flags = ctx.cpu.data_register(DataRegister(0));
+    let tag_list = ctx.cpu.address_register(AddressRegister(0));
+    let bool_map = ctx.cpu.address_register(AddressRegister(1));
+    let mut cur = tag_list;
+    loop {
+        let (item, resume) = next_tag_item_impl(ctx.mem, cur);
+        if item == 0 {
+            break;
+        }
+        cur = resume;
+        let mapped = find_tag_item_impl(ctx.mem, ctx.mem.read_u32(item), bool_map);
+        if mapped == 0 {
+            continue;
+        }
+        let bits = ctx.mem.read_u32(mapped.wrapping_add(4));
+        if ctx.mem.read_u32(item.wrapping_add(4)) != 0 {
+            flags |= bits;
+        } else {
+            flags &= !bits;
+        }
+    }
+    ctx.cpu.set_data_register(DataRegister(0), flags);
+    Ok(())
+}
+
 /// `NextTagItem` (LVO -48): `A0` = address of a guest `ULONG` holding the
 /// current iteration position (updated in place). `D0` = the next real
 /// `TagItem`'s address, or `0` at the end of the list. See the module
@@ -743,6 +778,7 @@ pub fn register_utility_handlers<C: Cpu + 'static>(
     }
     reg!("FindTagItem", find_tag_item_handler::<C>);
     reg!("GetTagData", get_tag_data_handler::<C>);
+    reg!("PackBoolTags", pack_bool_tags_handler::<C>);
     reg!("NextTagItem", next_tag_item_handler::<C>);
     reg!("AllocateTagItems", allocate_tag_items_handler::<C>);
     reg!("FreeTagItems", free_tag_items_handler::<C>);
@@ -928,6 +964,73 @@ mod tests {
     }
 
     // --- tag-list helpers via the actual jump-table dispatch ---
+
+    /// `PackBoolTags` through the jump table: initial flags 0x10; the list sets
+    /// bit 0 (tag 1 true), clears bit 4 (tag 2 false), sets then clears bit 1
+    /// (tag 3 true then false: the later one wins), skips an item with no entry
+    /// in the map.
+    #[test]
+    fn pack_bool_tags_sets_and_clears_the_mapped_bits() {
+        let entry = TRAP_TABLE_END;
+        let mut words = movea_utility_base_to_a6().to_vec();
+        words.extend([move_imm_to_d(0), 0, 0x10]); // D0 = initial flags
+        words.extend([move_imm_to_a(0), 0, 0]); // A0 = list, patched below
+        words.extend([move_imm_to_a(1), 0, 0]); // A1 = map, patched below
+        words.extend_from_slice(&jsr_disp16_a6(-42)); // PackBoolTags
+        words.push(RTS);
+        let list_addr = entry + (words.len() as u32) * 2;
+        let map_addr = list_addr + 0x40;
+        // The two placeholder operands, found by their opcodes.
+        let patch = |words: &mut Vec<u16>, opcode: u16, value: u32| {
+            let i = words.iter().position(|w| *w == opcode).expect("opcode");
+            words[i + 1] = (value >> 16) as u16;
+            words[i + 2] = value as u16;
+        };
+        patch(&mut words, move_imm_to_a(0), list_addr);
+        patch(&mut words, move_imm_to_a(1), map_addr);
+
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, entry, &words);
+        const USER: u32 = 0x8000_0000;
+        let list = [
+            (USER + 1, 1), // set bit 0
+            (USER + 2, 0), // clear bit 4
+            (USER + 3, 1), // set bit 1 ...
+            (USER + 9, 1), // not in the map
+            (USER + 3, 0), // ... and clear it again
+            (TAG_DONE, 0),
+        ];
+        for (i, (tag, data)) in list.iter().enumerate() {
+            mem.write_u32(list_addr + 8 * i as u32, *tag);
+            mem.write_u32(list_addr + 8 * i as u32 + 4, *data);
+        }
+        let map = [
+            (USER + 1, 0x1),
+            (USER + 2, 0x10),
+            (USER + 3, 0x2),
+            (TAG_DONE, 0),
+        ];
+        for (i, (tag, bits)) in map.iter().enumerate() {
+            mem.write_u32(map_addr + 8 * i as u32, *tag);
+            mem.write_u32(map_addr + 8 * i as u32 + 4, *bits);
+        }
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: map_addr + 0x40,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(
+            code, 0x1,
+            "bit 0 set, bit 4 cleared, bit 1 set then cleared"
+        );
+    }
 
     #[test]
     fn get_tag_data_handler_finds_value_via_dispatch() {
