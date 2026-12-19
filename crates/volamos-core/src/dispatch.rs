@@ -2629,7 +2629,13 @@ fn open_library_common<C: Cpu>(
             .as_ref()
             .is_some_and(|vfs| vfs.resolve(&override_path, ResolveMode::MustExist).is_ok());
         if present {
-            return match crate::execlib::begin_open(ctx, name, &override_path, requested_version)? {
+            return match crate::execlib::begin_open(
+                ctx,
+                name,
+                &override_path,
+                requested_version,
+                crate::execlib::OpenKind::Library,
+            )? {
                 crate::execlib::LoadAttempt::Started => Ok(()),
                 crate::execlib::LoadAttempt::StructuralFailure(reason) => {
                     Err(DispatchError::HandlerFailed {
@@ -2707,7 +2713,13 @@ fn open_library_common<C: Cpu>(
     };
 
     if resolves_on_disk {
-        match crate::execlib::begin_open(ctx, name, &search_path, requested_version)? {
+        match crate::execlib::begin_open(
+            ctx,
+            name,
+            &search_path,
+            requested_version,
+            crate::execlib::OpenKind::Library,
+        )? {
             crate::execlib::LoadAttempt::Started => return Ok(()),
             crate::execlib::LoadAttempt::StructuralFailure(reason)
                 if ctx.registry.is_cpu_library(name) =>
@@ -2803,6 +2815,10 @@ fn close_library_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     let Some(name) = ctx.registry.close_base(base) else {
         return Ok(());
     };
+    // A device's Close takes an I/O request: `CloseDevice` is the call for it.
+    if name.starts_with(crate::execlib::DEVICE_KEY_PREFIX) {
+        return Ok(());
+    }
     crate::execlib::begin_close(ctx, &name, base)
 }
 

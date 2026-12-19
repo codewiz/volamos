@@ -575,6 +575,19 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   leaves the request marked replied, so `CheckIO` on one that was never
   sent says it is done, and sets `io_Device` to `NULL` if it fails;
   `CloseDevice` sets `io_Device` and `io_Unit` to -1.
+- Disk-based devices: `OpenDevice` of a name volamos does not provide
+  loads `DEVS:<name>` (a name with a `:` or `/` in it is taken as the
+  path), runs its init routine, puts it on `ExecBase.DeviceList` and calls
+  its `Open` with exec's registers (`D0` unit, `A1` request, `D1` flags).
+  The answer is the request's `io_Error`, and a failed `Open` leaves
+  `io_Device` `NULL`; the device stays loaded. A second `OpenDevice` calls
+  `Open` again without loading. `CloseDevice` runs the device's `Close`, and
+  a segList it returns (the last opener has gone) unlinks the device and
+  unloads it, so the next open loads it afresh. `AddDevice` and `RemDevice`
+  work for a device that adds itself. A file that is not a device, or is not
+  there, is `IOERR_OPENFAIL`. A loaded device cannot be sent I/O yet:
+  `DoIO` and `SendIO` on it stop the run with an error, so this is for
+  devices whose `Open` is the whole conversation (and what comes next).
 - `Alert`, `RawDoFmt` (a field width or precision is capped at 4096).
 - `SetFunction` (`A1` = library, `A0.W` = the function's offset, `D0` = the
   new function, as in the NDK) — patches a single library jump-table
@@ -1132,9 +1145,10 @@ and whose "hardware" is the WAV file or the host's audio device. Without a flag,
   under `--clock-mhz` (the same file every run). See [`--clock-mhz`](CLI-Reference.md#-clock-mhz-n).
 - **Where it plays.** A WAV file ([`--audio-wav`](CLI-Reference.md#-audio-wav-file)), the host's
   audio device ([`--audio`](CLI-Reference.md#-audio), a build with the `host-audio` feature), or both.
-- **Not yet.** Loading `ahi.device` itself
-  from `DEVS:` (a disk-based device), which is what an AHI *program* needs: today the
-  driver is for a program that hosts AHI drivers.
+- **Not yet.** Sending I/O to a device loaded from `DEVS:` (see
+  [exec.library](#execlibrary)), which is what an AHI *program* needs from
+  `ahi.device`: opening one works, so today the driver is for a program that hosts AHI
+  drivers.
 
 ## icon.library
 

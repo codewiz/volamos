@@ -474,9 +474,10 @@ fn is_complete<M: AddressSpace + ?Sized>(mem: &M, ioreq: u32) -> bool {
 /// `exec.library`'s `OpenDevice` (LVO -444: `A0` = device name, `D0` =
 /// unit, `A1` = `struct IORequest*`, `D1` = flags). `D0` = `io_Error`.
 ///
-/// Calls the named device's `Open`; a name no device is registered under
-/// fails with `IOERR_OPENFAIL`, "device/unit failed to open", what real
-/// exec reports for a device it cannot find. `timer.device` and
+/// Calls the named device's `Open`; a name that is not one of ours is looked
+/// for on disk, `DEVS:<name>` ([`crate::execlib::open_device`]), and fails
+/// with `IOERR_OPENFAIL`, "device/unit failed to open", what real exec
+/// reports for a device it cannot find. `timer.device` and
 /// `console.device`'s library unit open (see their drivers); every other
 /// device is one this runtime genuinely can't back (a console window, a
 /// serial port...), the same "no real handler processes" scope boundary
@@ -499,7 +500,19 @@ fn open_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     ctx.mem.write_u8(ioreq + LN_TYPE, NT_REPLYMSG);
     let error = match ctx.devices.by_name(&name) {
         Some(driver) => (driver.open)(ctx, ioreq, unit, flags)?,
-        None => IOERR_OPENFAIL,
+        // Not one of ours: a device on disk (issue #629), whose load, init
+        // and `Open` are a state machine of guest calls that finishes the
+        // call, `D0` and `io_Error` and all.
+        None => match crate::execlib::open_device(
+            ctx,
+            &String::from_utf8_lossy(&name),
+            unit,
+            ioreq,
+            flags,
+        )? {
+            crate::execlib::DeviceOpen::Started => return Ok(()),
+            crate::execlib::DeviceOpen::NotFound => IOERR_OPENFAIL,
+        },
     };
     if error != 0 {
         // A failed open leaves no device behind: I/O on the request then
@@ -516,7 +529,8 @@ fn open_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 
 /// `exec.library`'s `CloseDevice` (LVO -450: `A1` = `struct
 /// IORequest*`). No return value. Calls the device's `Close` if
-/// `io_Device` is a registered device, and is a no-op otherwise: real
+/// `io_Device` is a registered device or one loaded from disk
+/// ([`crate::execlib::begin_close_device`]), and is a no-op otherwise: real
 /// callers close a request whose `OpenDevice` failed (the real `C:/Date`
 /// does exactly that on its own failure path). After the device's `Close`,
 /// `io_Device` and `io_Unit` are set to -1, as AROS's
@@ -525,6 +539,15 @@ fn open_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 fn close_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let ioreq = ctx.cpu.address_register(AddressRegister(1));
     let device = ctx.mem.read_u32(ioreq + IO_DEVICE_OFFSET);
+    // A device loaded from disk: its own `Close`, then the request is unbound.
+    if let Some(key) = ctx
+        .registry
+        .loaded_library_by_base(device)
+        .filter(|key| key.starts_with(crate::execlib::DEVICE_KEY_PREFIX))
+        .map(str::to_string)
+    {
+        return crate::execlib::begin_close_device(ctx, &key, device, ioreq);
+    }
     if let Some(driver) = ctx.devices.by_base(device) {
         (driver.close)(ctx, ioreq)?;
         ctx.mem.write_u32(ioreq + IO_DEVICE_OFFSET, u32::MAX);

@@ -65,7 +65,9 @@
 //! rounding logic needed at the `base` end.
 
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
-use crate::dispatch::{DispatchError, EXEC_BASE_LIBLIST_OFFSET, EXEC_LIBRARY_BASE, HandlerContext};
+use crate::dispatch::{
+    DispatchError, EXEC_BASE_LIBLIST_OFFSET, EXEC_LIBRARY_BASE, HandlerContext, LibraryKind,
+};
 use crate::dosseg::{NEXT_SEG_OFFSET, SEG_HEADER_SIZE};
 use crate::execmem::MEMBLOCKSIZE;
 use crate::guestmem::{GuestHeap, GuestHeapError, addr_from_bptr, read_c_string};
@@ -643,6 +645,76 @@ pub fn init_struct(
 // stepping loop can't support, and the reason this mechanism exists at
 // all).
 
+/// What a disk load is for (issue #629): an `OpenLibrary` of a library, or an
+/// `OpenDevice` of a device, which loads and initializes the same way (a
+/// `struct Resident`, `MakeLibrary`, an init routine) and differs in the node
+/// type it expects, the list it joins, and the `Open` vector's calling
+/// convention (`D0` = unit, `A1` = the I/O request, `D1` = flags, and the
+/// answer in the request's `io_Error`, where a library's `Open` takes the
+/// version and answers the base).
+#[derive(Debug, Clone, Copy)]
+pub enum OpenKind {
+    /// `OpenLibrary`.
+    Library,
+    /// `OpenDevice`, with its arguments.
+    Device { unit: u32, ioreq: u32, flags: u32 },
+}
+
+impl OpenKind {
+    /// The `NT_*` type the loaded module must declare.
+    fn node_type(self) -> u8 {
+        match self {
+            OpenKind::Library => NT_LIBRARY,
+            OpenKind::Device { .. } => NT_DEVICE,
+        }
+    }
+
+    /// The `ExecBase` list the module joins: `LibList` or `DeviceList`.
+    fn list(self) -> u32 {
+        match self {
+            OpenKind::Library => LIBLIST_ADDR,
+            OpenKind::Device { .. } => DEVICELIST_ADDR,
+        }
+    }
+
+    /// `"library"` or `"device"`, for diagnostics.
+    fn noun(self) -> &'static str {
+        match self {
+            OpenKind::Library => "library",
+            OpenKind::Device { .. } => "device",
+        }
+    }
+
+    /// The name the module is kept under in
+    /// [`crate::dispatch::LibraryRegistry`]: a device's gets a prefix, so a
+    /// loaded `x.device` can never answer `OpenLibrary("x.device")` (real
+    /// `OpenLibrary` only searches `LibList`) and the two kinds never collide.
+    fn key(self, name: &str) -> String {
+        match self {
+            OpenKind::Library => name.to_string(),
+            OpenKind::Device { .. } => device_key(device_leaf(name)),
+        }
+    }
+}
+
+/// A device's name as `DeviceList` knows it: the part of what `OpenDevice`
+/// was given after any volume or directory (`DEVS:x.device` is `x.device`),
+/// so that opening by path and by bare name find the same loaded device.
+fn device_leaf(name: &str) -> &str {
+    name.rsplit([':', '/']).next().unwrap_or(name)
+}
+
+/// The key a loaded device is kept under in the library registry.
+pub(crate) fn device_key(name: &str) -> String {
+    format!("{DEVICE_KEY_PREFIX}{name}")
+}
+
+/// What [`device_key`] puts in front of a device's name.
+pub(crate) const DEVICE_KEY_PREFIX: &str = "device:";
+
+/// Guest address of `ExecBase.DeviceList` (the `struct List` header).
+const DEVICELIST_ADDR: u32 = EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_DEVICELIST_OFFSET;
+
 /// State carried from [`begin_open`]'s synchronous phase 1 into the
 /// `initFunc` continuation (phase 2) -- see [`after_init`]. Not `Clone`/
 /// `Debug`: it's only ever moved into exactly one `'static` closure.
@@ -671,6 +743,8 @@ struct PendingOpen {
     /// library's own `base` along the way, for `initFunc`'s and `Open`'s
     /// respective calling conventions).
     caller_a6: u32,
+    /// What is being opened.
+    kind: OpenKind,
 }
 
 /// The outcome of [`begin_open`]'s synchronous phase-1 attempt.
@@ -712,6 +786,7 @@ pub fn begin_open<C: Cpu>(
     name: &str,
     search_path: &str,
     requested_version: u32,
+    kind: OpenKind,
 ) -> Result<LoadAttempt, DispatchError> {
     let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
 
@@ -732,22 +807,29 @@ pub fn begin_open<C: Cpu>(
     };
     let resident = read_resident(ctx.mem, resident_addr);
 
-    if resident.node_type != NT_LIBRARY {
+    if resident.node_type != kind.node_type() {
         let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist_bptr);
+        let type_name = |t: u8| match t {
+            NT_LIBRARY => "NT_LIBRARY",
+            NT_DEVICE => "NT_DEVICE",
+            _ => "unknown",
+        };
         return Ok(LoadAttempt::StructuralFailure(format!(
-            "Resident's node type is {} ({}), not NT_LIBRARY ({NT_LIBRARY}) -- opening a \
-             .device via OpenLibrary is a caller bug",
+            "Resident's node type is {} ({}), not {} ({}) -- opening a {} this way is a caller bug",
             resident.node_type,
+            type_name(resident.node_type),
+            type_name(kind.node_type()),
+            kind.node_type(),
             if resident.node_type == NT_DEVICE {
-                "NT_DEVICE"
+                ".device via OpenLibrary"
             } else {
-                "unknown"
-            }
+                ".library via OpenDevice"
+            },
         )));
     }
 
     if resident.flags & RTF_AUTOINIT == 0 {
-        return begin_direct_init(ctx, name, &resident, seglist_bptr, requested_version);
+        return begin_direct_init(ctx, name, &resident, seglist_bptr, requested_version, kind);
     }
 
     let autoinit = read_autoinit(ctx.mem, resident.init_ptr);
@@ -780,6 +862,7 @@ pub fn begin_open<C: Cpu>(
         seglist_bptr,
         requested_version,
         caller_a6,
+        kind,
     };
 
     if autoinit.init_func == 0 {
@@ -857,30 +940,50 @@ fn after_init<C: Cpu>(
             .set_address_register(AddressRegister(6), pending.caller_a6);
         ctx.cpu.set_data_register(DataRegister(0), 0);
         *ctx.call_detail = Some(format!(
-            "library {:?} -> NULL (initFunc refused)",
+            "{} {:?} -> NULL (initFunc refused)",
+            pending.kind.noun(),
             pending.name
         ));
+        if let OpenKind::Device { .. } = pending.kind {
+            device_open_failed(ctx, pending.kind, pending.caller_a6);
+        }
         return Ok(());
     }
 
     let base = init_result;
+    let kind = pending.kind;
+    let key = kind.key(&pending.name);
 
-    // A non-AUTOINIT init routine normally `AddLibrary`s itself (see
-    // [`add_library_handler`]); only link the node if it hasn't.
-    if find_lib_node(ctx.mem, |_, node| node == base).is_none() {
-        crate::execlist::add_tail_impl(ctx.mem, LIBLIST_ADDR, base);
+    // A non-AUTOINIT init routine normally `AddLibrary`s (or `AddDevice`s)
+    // itself (see [`add_library_handler`]); only link the node if it hasn't.
+    if find_list_node(ctx.mem, kind.list(), |_, node| node == base).is_none() {
+        crate::execlist::add_tail_impl(ctx.mem, kind.list(), base);
     }
     // `AddLibrary` registered the library under its `ln_Name`; if the
     // caller opened it by another spelling (e.g. a full path) drop that
     // entry so the base isn't registered twice.
     if let Some(prev) = ctx.registry.loaded_library_by_base(base) {
         let prev = prev.to_string();
-        if prev != pending.name {
+        if prev != key {
             ctx.registry.unregister_loaded(&prev);
         }
     }
     ctx.registry
-        .register_loaded(&pending.name, base, pending.seglist_bptr, pending.alloc);
+        .register_loaded(&key, base, pending.seglist_bptr, pending.alloc);
+
+    // A device's `Open` vector takes the unit, the request and the flags,
+    // not a version: see [`OpenKind`].
+    if let OpenKind::Device { unit, ioreq, flags } = kind {
+        return start_device_open(
+            ctx,
+            &pending.name,
+            base,
+            unit,
+            ioreq,
+            flags,
+            pending.caller_a6,
+        );
+    }
 
     // Real Kickstart checks `lib_Version` with a 68000 `CMP.W`, so only
     // the low word of the requested-version register is ever inspected
@@ -911,6 +1014,82 @@ fn after_init<C: Cpu>(
             finish_open(ctx, &name, caller_a6)
         });
     Ok(())
+}
+
+/// Runs a loaded device's `Open` vector (`base - 6`) with `exec.doc`'s
+/// registers: `D0` = unit, `A1` = the I/O request, `D1` = flags, `A6` = the
+/// device base. `io_Device` is set to the base first, as the request has it
+/// by the time `Open` runs on real exec, so a device that leaves it alone
+/// still leaves a request bound to it.
+fn start_device_open<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    name: &str,
+    base: u32,
+    unit: u32,
+    ioreq: u32,
+    flags: u32,
+    caller_a6: u32,
+) -> Result<(), DispatchError> {
+    ctx.mem
+        .write_u32(ioreq + crate::execio::IO_DEVICE_OFFSET, base);
+    ctx.cpu.set_data_register(DataRegister(0), unit);
+    ctx.cpu.set_address_register(AddressRegister(1), ioreq);
+    ctx.cpu.set_data_register(DataRegister(1), flags);
+    ctx.cpu.set_address_register(AddressRegister(6), base);
+    let name = name.to_string();
+    ctx.continuations
+        .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(6), move |ctx| {
+            finish_device_open(ctx, &name, unit, ioreq, caller_a6)
+        });
+    Ok(())
+}
+
+/// Runs once a device's `Open` has returned. The answer is in the request's
+/// `io_Error` (the device sets it, and `io_Device`/`io_Unit`; its own `D0` is
+/// not defined), which `OpenDevice` hands back in `D0`, sign-extended. A
+/// failed open leaves `io_Device` NULL, as for a native device
+/// ([`crate::execio`]); the device stays loaded either way, as a library
+/// whose `Open` refused does.
+fn finish_device_open<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    name: &str,
+    unit: u32,
+    ioreq: u32,
+    caller_a6: u32,
+) -> Result<(), DispatchError> {
+    let error = ctx.mem.read_u8(ioreq + crate::execio::IO_ERROR_OFFSET) as i8;
+    ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
+    if error != 0 {
+        ctx.mem
+            .write_u32(ioreq + crate::execio::IO_DEVICE_OFFSET, 0);
+    }
+    ctx.cpu
+        .set_data_register(DataRegister(0), i32::from(error) as u32);
+    *ctx.call_detail = Some(if error == 0 {
+        format!("device {name:?} unit {unit} -> opened (loaded from disk)")
+    } else {
+        format!("device {name:?} unit {unit} -> error {error} (Open refused)")
+    });
+    Ok(())
+}
+
+/// A device that could not be initialized: `OpenDevice` fails with
+/// `IOERR_OPENFAIL` and the caller's `A6` is put back.
+fn device_open_failed<C: Cpu>(ctx: &mut HandlerContext<'_, C>, kind: OpenKind, caller_a6: u32) {
+    let OpenKind::Device { ioreq, .. } = kind else {
+        return;
+    };
+    ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
+    ctx.mem
+        .write_u32(ioreq + crate::execio::IO_DEVICE_OFFSET, 0);
+    ctx.mem.write_u8(
+        ioreq + crate::execio::IO_ERROR_OFFSET,
+        crate::execio::IOERR_OPENFAIL as u8,
+    );
+    ctx.cpu.set_data_register(
+        DataRegister(0),
+        i32::from(crate::execio::IOERR_OPENFAIL) as u32,
+    );
 }
 
 /// Phase 3 (`library-device-loading-plan.md` §2.1): runs once the
@@ -983,6 +1162,149 @@ pub fn reopen<C: Cpu>(
     Ok(())
 }
 
+// --- OpenDevice of a device on disk (issue #629) ---
+
+/// What [`open_device`] came to.
+pub enum DeviceOpen {
+    /// The device is loading or opening, as a state machine of guest calls
+    /// that owns `D0` and `A6` from here on; the caller returns at once.
+    Started,
+    /// There is no such device on disk, or what is there will not load: the
+    /// caller answers `IOERR_OPENFAIL`.
+    NotFound,
+}
+
+/// `OpenDevice` for a device that is not one of the runtime's own
+/// ([`crate::execio::DeviceRegistry`]), as exec does it: an already loaded
+/// one (on `DeviceList`) has its `Open` called again, and any other is
+/// `LoadSeg`ed from `DEVS:<name>` (a name that is a path is taken as it
+/// is), initialized, put on `DeviceList` and opened. See [`OpenKind`] for how
+/// that differs from loading a library. A device found nowhere, and a file
+/// that is not a device, are `NotFound`; the latter says why on stderr, as a
+/// library that will not load does.
+pub fn open_device<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    name: &str,
+    unit: u32,
+    ioreq: u32,
+    flags: u32,
+) -> Result<DeviceOpen, DispatchError> {
+    let key = device_key(device_leaf(name));
+    if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(&key) {
+        let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
+        start_device_open(ctx, name, base, unit, ioreq, flags, caller_a6)?;
+        return Ok(DeviceOpen::Started);
+    }
+    let path = if name.contains(':') || name.contains('/') {
+        name.to_string()
+    } else {
+        format!("DEVS:{name}")
+    };
+    let is_file = ctx
+        .dos
+        .vfs
+        .as_ref()
+        .and_then(|vfs| vfs.resolve(&path, crate::vfs::ResolveMode::MustExist).ok())
+        .is_some_and(|host| host.is_file());
+    if !is_file {
+        return Ok(DeviceOpen::NotFound);
+    }
+    let kind = OpenKind::Device { unit, ioreq, flags };
+    match begin_open(ctx, name, &path, 0, kind)? {
+        LoadAttempt::Started => Ok(DeviceOpen::Started),
+        LoadAttempt::StructuralFailure(reason) => {
+            eprintln!("volamos: OpenDevice({name:?}): {path} is not a loadable device: {reason}");
+            Ok(DeviceOpen::NotFound)
+        }
+    }
+}
+
+/// `AddDevice` (LVO -432, `A1` = device): puts the device on
+/// `ExecBase.DeviceList` by priority and makes it `NT_DEVICE`, and records it
+/// under its `ln_Name` so that an `OpenDevice` of that name calls its `Open`
+/// instead of going back to disk. A device that is on the list already is left
+/// alone.
+fn add_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let device = ctx.cpu.address_register(AddressRegister(1));
+    ctx.mem
+        .write_u8(device.wrapping_add(LIB_NODE_TYPE_OFFSET), NT_DEVICE);
+    if find_list_node(ctx.mem, DEVICELIST_ADDR, |_, node| node == device).is_none() {
+        crate::execlist::enqueue_impl(ctx.mem, DEVICELIST_ADDR, device);
+    }
+    let name_ptr = ctx.mem.read_u32(device.wrapping_add(LIB_NODE_NAME_OFFSET));
+    if name_ptr != 0 && ctx.registry.loaded_library_by_base(device).is_none() {
+        let name = String::from_utf8_lossy(&read_c_string(ctx.mem, name_ptr)).into_owned();
+        ctx.registry
+            .register_loaded(&device_key(&name), device, 0, None);
+    }
+    Ok(())
+}
+
+/// `RemDevice` (LVO -438, `A1` = device): asks a loaded device to expunge
+/// itself (its `Expunge` vector, `base - 18`); one that returns a seglist is
+/// unlinked from `DeviceList`, forgotten, unloaded, and its base freed if the
+/// device left that to us, as for [`rem_library_handler`]. Anything that is not
+/// a device loaded from disk or added with `AddDevice` is only taken off the
+/// list.
+fn rem_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let base = ctx.cpu.address_register(AddressRegister(1));
+    let Some(key) = ctx
+        .registry
+        .loaded_library_by_base(base)
+        .filter(|key| key.starts_with(DEVICE_KEY_PREFIX))
+        .map(str::to_string)
+    else {
+        if find_list_node(ctx.mem, DEVICELIST_ADDR, |_, node| node == base).is_some() {
+            crate::execlist::remove_impl(ctx.mem, base);
+        }
+        return Ok(());
+    };
+    let library = ctx.registry.loaded_library(&key).copied();
+    let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
+    ctx.cpu.set_address_register(AddressRegister(6), base);
+    ctx.continuations
+        .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(18), move |ctx| {
+            ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
+            let seglist = ctx.cpu.data_register(DataRegister(0));
+            let shown = key
+                .strip_prefix(DEVICE_KEY_PREFIX)
+                .unwrap_or(&key)
+                .to_string();
+            if seglist == 0 {
+                *ctx.call_detail = Some(format!("device {shown:?} refused to expunge"));
+                return Ok(());
+            }
+            if find_list_node(ctx.mem, DEVICELIST_ADDR, |_, node| node == base).is_some() {
+                crate::execlist::remove_impl(ctx.mem, base);
+            }
+            ctx.registry.unregister_loaded(&key);
+            ctx.dos
+                .unload_seg(ctx.heap, ctx.mem, seglist)
+                .map_err(|e| {
+                    handler_failed(
+                        -438,
+                        "RemDevice",
+                        format!(
+                            "Expunge of {shown:?} returned segList {seglist:#010x}, but UnLoadSeg \
+                         rejected it: {e}"
+                        ),
+                    )
+                })?;
+            if let Some(alloc_addr) = library.and_then(|l| l.base_allocation(ctx.heap)) {
+                ctx.heap.free(alloc_addr).map_err(|e| {
+                    handler_failed(
+                        -438,
+                        "RemDevice",
+                        format!("freeing base {alloc_addr:#010x}: {e}"),
+                    )
+                })?;
+            }
+            *ctx.call_detail = Some(format!("device {shown:?} expunged"));
+            Ok(())
+        });
+    Ok(())
+}
+
 // --- L4: CloseLibrary via the Close vector ---
 
 /// `CloseLibrary` for a [`crate::dispatch::LibraryKind::Loaded`] library
@@ -1007,7 +1329,43 @@ pub fn begin_close<C: Cpu>(
     ctx.cpu.set_address_register(AddressRegister(6), base);
     ctx.continuations
         .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(12), move |ctx| {
-            finish_close(ctx, &name, caller_a6)
+            finish_close(ctx, &name, caller_a6, OpenKind::Library)
+        });
+    Ok(())
+}
+
+/// `CloseDevice` of a loaded device: its `Close` vector (`base - 12`) is
+/// called with `A1` = the I/O request and `A6` = the base, and what it
+/// returns is read as for a library ([`finish_close`]): `0` stays resident,
+/// a seglist is the delayed expunge. Afterwards `io_Device` and `io_Unit` are
+/// -1 (only then: `Close` may look at them).
+pub fn begin_close_device<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    key: &str,
+    base: u32,
+    ioreq: u32,
+) -> Result<(), DispatchError> {
+    let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
+    let key = key.to_string();
+    ctx.cpu.set_address_register(AddressRegister(1), ioreq);
+    ctx.cpu.set_address_register(AddressRegister(6), base);
+    ctx.continuations
+        .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(12), move |ctx| {
+            let result = finish_close(
+                ctx,
+                &key,
+                caller_a6,
+                OpenKind::Device {
+                    unit: 0,
+                    ioreq,
+                    flags: 0,
+                },
+            );
+            ctx.mem
+                .write_u32(ioreq + crate::execio::IO_DEVICE_OFFSET, u32::MAX);
+            ctx.mem
+                .write_u32(ioreq + crate::execio::IO_UNIT_OFFSET, u32::MAX);
+            result
         });
     Ok(())
 }
@@ -1061,12 +1419,16 @@ fn finish_close<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     name: &str,
     caller_a6: u32,
+    kind: OpenKind,
 ) -> Result<(), DispatchError> {
     let close_result = ctx.cpu.data_register(DataRegister(0));
     ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
+    // The registry key of a device carries a prefix: show the name.
+    let shown = name.strip_prefix(DEVICE_KEY_PREFIX).unwrap_or(name);
+    let noun = kind.noun();
 
     if close_result == 0 {
-        *ctx.call_detail = Some(format!("library {name:?} closed (still resident)"));
+        *ctx.call_detail = Some(format!("{noun} {shown:?} closed (still resident)"));
         return Ok(());
     }
 
@@ -1076,7 +1438,7 @@ fn finish_close<C: Cpu>(
     if let Some(library) = &library {
         // A library whose Close vector expunged it itself (RemLibrary-style)
         // has already unlinked its node; unlinking twice would corrupt the list.
-        if find_lib_node(ctx.mem, |_, node| node == library.base).is_some() {
+        if find_list_node(ctx.mem, kind.list(), |_, node| node == library.base).is_some() {
             crate::execlist::remove_impl(ctx.mem, library.base);
         }
         ctx.registry.unregister_loaded(name);
@@ -1085,9 +1447,14 @@ fn finish_close<C: Cpu>(
     ctx.dos
         .unload_seg(ctx.heap, ctx.mem, seglist_bptr)
         .map_err(|e| DispatchError::HandlerFailed {
-            library: name.to_string(),
+            library: shown.to_string(),
             lvo: -12,
-            handler_name: "CloseLibrary".to_string(),
+            handler_name: if matches!(kind, OpenKind::Device { .. }) {
+                "CloseDevice"
+            } else {
+                "CloseLibrary"
+            }
+            .to_string(),
             message: format!(
                 "Close vector returned segList {seglist_bptr:#010x} on the delayed-expunge \
                  path, but UnLoadSeg rejected it: {e}"
@@ -1102,20 +1469,25 @@ fn finish_close<C: Cpu>(
         ctx.heap
             .free(alloc_addr)
             .map_err(|e| DispatchError::HandlerFailed {
-                library: name.to_string(),
+                library: shown.to_string(),
                 lvo: -12,
-                handler_name: "CloseLibrary".to_string(),
+                handler_name: if matches!(kind, OpenKind::Device { .. }) {
+                    "CloseDevice"
+                } else {
+                    "CloseLibrary"
+                }
+                .to_string(),
                 message: format!(
-                    "freeing library base allocation {alloc_addr:#010x} after expunge: {e}"
+                    "freeing {noun} base allocation {alloc_addr:#010x} after expunge: {e}"
                 ),
             })?;
     }
 
     *ctx.call_detail = Some(match freed_base {
         Some((library_base, _)) => {
-            format!("library {name:?} closed and expunged (base {library_base:#010x} freed)")
+            format!("{noun} {shown:?} closed and expunged (base {library_base:#010x} freed)")
         }
-        None => format!("library {name:?} closed and expunged"),
+        None => format!("{noun} {shown:?} closed and expunged"),
     });
     Ok(())
 }
@@ -1131,7 +1503,17 @@ fn find_lib_node(
     mem: &dyn AddressSpace,
     pred: impl Fn(&dyn AddressSpace, u32) -> bool,
 ) -> Option<u32> {
-    let mut node = mem.read_u32(LIBLIST_ADDR);
+    find_list_node(mem, LIBLIST_ADDR, pred)
+}
+
+/// Walks the `struct List` at `list` and returns the first node for which
+/// `pred` holds.
+fn find_list_node(
+    mem: &dyn AddressSpace,
+    list: u32,
+    pred: impl Fn(&dyn AddressSpace, u32) -> bool,
+) -> Option<u32> {
+    let mut node = mem.read_u32(list);
     // Bounded: a library added to the list twice makes it cyclic.
     for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
         let succ = mem.read_u32(node);
@@ -1148,8 +1530,8 @@ fn find_lib_node(
 
 /// The first `LibList` node whose `ln_Name` is `name` and whose address
 /// isn't `skip` (`0` skips nothing).
-fn find_lib_node_named(mem: &dyn AddressSpace, name: &[u8], skip: u32) -> Option<u32> {
-    find_lib_node(mem, |mem, node| {
+fn find_list_node_named(mem: &dyn AddressSpace, list: u32, name: &[u8], skip: u32) -> Option<u32> {
+    find_list_node(mem, list, |mem, node| {
         let name_ptr = mem.read_u32(node.wrapping_add(LIB_NODE_NAME_OFFSET));
         node != skip && name_ptr != 0 && read_c_string(mem, name_ptr) == name
     })
@@ -1174,6 +1556,7 @@ fn begin_direct_init<C: Cpu>(
     resident: &Resident,
     seglist_bptr: u32,
     requested_version: u32,
+    kind: OpenKind,
 ) -> Result<LoadAttempt, DispatchError> {
     if resident.init_ptr == 0 {
         let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist_bptr);
@@ -1187,7 +1570,7 @@ fn begin_direct_init<C: Cpu>(
     } else {
         Vec::new()
     };
-    let preexisting = find_lib_node_named(ctx.mem, &resident_name, 0).unwrap_or(0);
+    let preexisting = find_list_node_named(ctx.mem, kind.list(), &resident_name, 0).unwrap_or(0);
 
     let pending = PendingOpen {
         name: name.to_string(),
@@ -1195,6 +1578,7 @@ fn begin_direct_init<C: Cpu>(
         seglist_bptr,
         requested_version,
         caller_a6,
+        kind,
     };
     ctx.cpu.set_data_register(DataRegister(0), 0);
     ctx.cpu
@@ -1205,7 +1589,8 @@ fn begin_direct_init<C: Cpu>(
         .trampoline(ctx.cpu, ctx.mem, resident.init_ptr, move |ctx| {
             let mut base = ctx.cpu.data_register(DataRegister(0));
             if base == 0 && !resident_name.is_empty() {
-                base = find_lib_node_named(ctx.mem, &resident_name, preexisting).unwrap_or(0);
+                base = find_list_node_named(ctx.mem, kind.list(), &resident_name, preexisting)
+                    .unwrap_or(0);
             }
             after_init(ctx, pending, base)
         });
@@ -1296,6 +1681,7 @@ fn rem_library_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let Some(name) = ctx
         .registry
         .loaded_library_by_base(base)
+        .filter(|name| !name.starts_with(DEVICE_KEY_PREFIX))
         .map(str::to_string)
     else {
         return Ok(());
@@ -1568,6 +1954,8 @@ pub fn register_execlib_handlers<C: Cpu + 'static>(
     reg!("AddLibrary", add_library_handler::<C>);
     reg!("SumLibrary", sum_library_handler::<C>);
     reg!("RemLibrary", rem_library_handler::<C>);
+    reg!("AddDevice", add_device_handler::<C>);
+    reg!("RemDevice", rem_device_handler::<C>);
     reg!("FindResident", find_resident_handler::<C>);
 }
 

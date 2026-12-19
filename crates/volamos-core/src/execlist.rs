@@ -74,10 +74,13 @@
 //! and `mp_SigBit` = a real `AllocSignal(-1)` bit (the highest free one;
 //! `NULL` is returned if none is left, and `DeleteMsgPort` frees it).
 //! Ports initialised by [`init_msg_port_fields`] alone -- the embedded
-//! `pr_MsgPort` and Intuition's window ports -- carry
+//! `pr_MsgPort` of the main process and Intuition's window ports -- carry
 //! [`MSGPORT_SIGBIT_PLACEHOLDER`] (`0`) instead, a bit that is never a
 //! genuine port bit (bits 0-15 are pre-allocated system bits), meaning
-//! "no real signal": nothing ever signals or waits on those.
+//! "no real signal": nothing ever signals or waits on those. A process
+//! made by `CreateNewProc` is the exception: its `pr_MsgPort` gets a real
+//! bit (`exectask::give_process_port_a_signal`), since such a process may
+//! wait on its own port.
 //!
 //! [`GetMsg`] (LVO -372) never blocks: it's a plain `RemHead` of
 //! `mp_MsgList`, returning `NULL` on an empty port -- real `GetMsg`'s own

@@ -1221,8 +1221,27 @@ fn create_task<M: AddressSpace>(
     mem.write_u32(task + TC_SPLOWER, sp_lower);
     mem.write_u32(task + TC_SPUPPER, sp_upper);
     init_msg_port_fields(mem, task + PR_MSGPORT_OFFSET, task);
+    give_process_port_a_signal(mem, task);
 
     Some(task)
+}
+
+/// Gives a new process's `pr_MsgPort` a real signal bit (the highest free
+/// one, as `AllocSignal(-1)` picks; which bit real dos.library picks is not
+/// verified, and nothing but "a bit a `PutMsg` can raise" is relied on):
+/// a process that waits on its own port, as ARI's `ahi.device` puller does
+/// (`1 << pr_MsgPort.mp_SigBit` in its `Wait`, a `PutMsg` to
+/// `&process->pr_MsgPort` from its opener), needs a bit that a `PutMsg` can
+/// signal. Left as the placeholder if no bit is free.
+fn give_process_port_a_signal<M: AddressSpace>(mem: &mut M, task: u32) {
+    let alloc = mem.read_u32(task + TC_SIGALLOC);
+    if let Some(bit) = (0..32u32).rev().find(|&bit| alloc & (1 << bit) == 0) {
+        mem.write_u32(task + TC_SIGALLOC, alloc | (1 << bit));
+        mem.write_u8(
+            task + PR_MSGPORT_OFFSET + crate::execlist::MP_SIGBIT,
+            bit as u8,
+        );
+    }
 }
 
 /// The `ti_Data` of tag `id` in the tag list at `tags`, if it is there.
@@ -5182,6 +5201,24 @@ mod tests {
             mem.read_u32(cli_addr + CLI_DEFAULT_STACK_OFFSET),
             0x10000 / 4,
             "cli_DefaultStack is the reserved stack size in longwords"
+        );
+    }
+
+    /// A child process's own port gets a signal bit a `PutMsg` can raise (the
+    /// highest one the task has free): ARI's `ahi.device` puller waits on
+    /// `1 << pr_MsgPort.mp_SigBit` and its opener `PutMsg`s to the port.
+    #[test]
+    fn a_new_process_port_gets_a_real_signal_bit() {
+        let mut mem = FlatMemory::new(0x1000);
+        let task = 0x100;
+        mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
+        init_msg_port_fields(&mut mem, task + PR_MSGPORT_OFFSET, task);
+        give_process_port_a_signal(&mut mem, task);
+        let port = task + PR_MSGPORT_OFFSET;
+        assert_eq!(mem.read_u8(port + crate::execlist::MP_SIGBIT), 31);
+        assert_eq!(
+            mem.read_u32(task + TC_SIGALLOC),
+            SIG_SYSTEM_RESERVED | (1 << 31)
         );
     }
 

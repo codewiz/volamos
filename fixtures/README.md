@@ -1796,3 +1796,14 @@ Used by `crates/volamos/tests/geiger_oracles_e2e.rs`, which checks the call
 graph, the instruction counts and, on a 68000, the cycles against the MC68000
 User's Manual's timings. Rebuild with `fixtures/geiger/build.sh` (needs
 m68k-amigaos-gcc, which `CC` names if it is not on the `PATH`).
+
+## Disk-device fixtures: `testdev` and `devclient`
+
+`testdev` is a hand-authored `RTF_AUTOINIT` `NT_DEVICE` (`testdev.s`, vasm),
+installed as `DEVS:test.device` to test `OpenDevice` loading a device from disk
+(issue #629): unit 0 opens (counting openers, setting `io_Device`), any other unit
+is refused with `IOERR_OPENFAIL`, and `Close` hands back the segList on the last
+close. `devclient` (`devclient.c`) opens it twice, has a unit refused, closes it,
+checks it left `DeviceList`, loads it again and opens a device that is not there,
+printing `<step>: ok` for each. Build both with `build_testdev.sh`; see
+`crates/volamos/tests/disk_device_e2e.rs`.
