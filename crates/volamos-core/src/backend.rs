@@ -1251,10 +1251,9 @@ impl M68kCpu {
     /// `run_batch`'s `u32::MAX`-as-"unbounded" convention, so there is
     /// no single call that can express "run until something interesting
     /// happens" the way the JIT path's batch size does. Each call is
-    /// simply capped at `i32::MAX` cycles instead (a hair over three and
-    /// a half minutes of emulated time even at a generous 10 MHz, far
-    /// longer than any single guest instruction sequence between two
-    /// library-call traps takes in practice) and re-issued on
+    /// simply capped at `i32::MAX / 2` cycles instead (a hair under a
+    /// minute and three quarters of emulated time at a generous 10 MHz;
+    /// a longer run is just several batches) and re-issued on
     /// `BudgetExhausted`, exactly mirroring how [`Cpu::run`]'s
     /// `run_batch` loop already treats its own `BudgetExhausted` exit as
     /// "nothing happened yet, keep going".
@@ -1298,7 +1297,16 @@ impl M68kCpu {
     fn run_via_cycles(&mut self, mem: &mut FlatMemory) -> StopReason {
         use m68k::CycleBatchExit;
 
-        const CYCLE_BUDGET: i32 = i32::MAX;
+        // Half of `i32::MAX`, not all of it: the crate finishes the instruction
+        // that exhausts the budget, so `cycles_remaining` ends a few cycles
+        // *below* zero, and the batch's count (`initial - remaining`) does not
+        // fit an `i32`. m68k 0.18.4 wrapped it negative, so `max(0)` below made
+        // the whole batch free (a program that ran 2^31 cycles with no library
+        // call lost all of them, issue #621); 0.19.0 saturates, which drops
+        // only the overshoot, up to one instruction's cycles, from the total
+        // and from `ReadEClock`. With room to spare neither can happen and
+        // the total is exact.
+        const CYCLE_BUDGET: i32 = i32::MAX / 2;
 
         let (read, write) = misaligned_costs(self.core.cpu_type);
         mem.set_misaligned_costs(read, write);
@@ -3272,6 +3280,59 @@ mod tests {
             cpu.emulated_cycles()
         );
         assert_eq!(cpu.clock_hz(), Some(25_000_000.0));
+    }
+
+    /// Runs `loop: divu d1,d2; subq.l #1,d3; bne loop` for `iterations` iterations
+    /// under `--clock-mhz` and returns the emulated cycles. `DIVU` is a hundred or so
+    /// cycles, so a billion cycles is a few million iterations, not a few hundred
+    /// million.
+    fn divu_loop_cycles(iterations: u32) -> u64 {
+        let words: &[u16] = &[
+            0x7201, // MOVEQ #1,D1
+            0x243C,
+            0x0000,
+            0xFFFF, // MOVE.L #$FFFF,D2
+            0x263C,
+            (iterations >> 16) as u16,
+            iterations as u16, // MOVE.L #n,D3
+            0x84C1,            // [loop] DIVU D1,D2
+            0x5383,            // SUBQ.L #1,D3
+            0x66FA,            // BNE loop
+            0xA000,            // A-line trap: stop here
+        ];
+        let mut mem = FlatMemory::new(TEST_MEM_SIZE);
+        load_words(&mut mem, TRAP_TABLE_END, words);
+        let mut cpu = M68kCpu::new();
+        cpu.set_clock_mhz(Some(7.09));
+        cpu.set_pc(TRAP_TABLE_END);
+        let reason = cpu.run(&mut mem);
+        assert!(matches!(
+            reason,
+            StopReason::Trap(TrapInfo {
+                kind: TrapKind::ALine { opcode: 0xA000 },
+                ..
+            })
+        ));
+        assert_eq!(cpu.data_register(DataRegister(3)), 0);
+        cpu.emulated_cycles()
+    }
+
+    /// A program that runs more than one batch of cycles without a library call (and
+    /// more than the `i32::MAX` a batch once was) loses none of them (issue #621): the
+    /// crate finishes the instruction that exhausts a batch, whose count then does not
+    /// fit an `i32` (m68k 0.18.4 wrapped it negative and the whole batch was dropped;
+    /// 0.19.0 saturates and drops the overshoot, which this test, being exact, sees).
+    /// The total is exactly the loop's own cost per iteration times its iterations.
+    #[test]
+    fn clock_mhz_mode_loses_no_cycles_when_a_batch_runs_out_of_budget() {
+        let (a, b) = (divu_loop_cycles(1000), divu_loop_cycles(2000));
+        let per_iteration = (b - a) / 1000;
+        assert!(per_iteration >= 100, "DIVU alone is more: {per_iteration}");
+        // Past 2^31 cycles: more than one batch, and the old budget's overflow.
+        let iterations = (u64::from(u32::MAX) / 2 / per_iteration * 11 / 10) as u32 + 1;
+        let expected = a + u64::from(iterations - 1000) * per_iteration;
+        assert!(expected > 1 << 31);
+        assert_eq!(divu_loop_cycles(iterations), expected);
     }
 
     #[test]
