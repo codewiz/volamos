@@ -1810,3 +1810,12 @@ request), which `devio` (`devio.c`) drives with `DoIO`, `SendIO`, `WaitIO`, `Che
 checks it left `DeviceList`, loads it again and opens a device that is not there,
 printing `<step>: ok` for each. Build both with `build_testdev.sh`; see
 `crates/volamos/tests/disk_device_e2e.rs`.
+
+## Redirection fixtures: `sysredir` and `redirchild`
+
+`redirchild` prints its arguments (`args: [a] [b]`), copies its standard input to its
+standard output with an `in: ` prefix, writes `err` to its error stream and exits with the
+number of input lines. `sysredir MODE COMMAND...` runs COMMAND with `SystemTagList`
+(`sync` or `async`) or `Execute` (`execute`) and prints the result. Together they test
+redirection in the command string (issue #637; `crates/volamos/tests/system_redirect_e2e.rs`).
+Build with `build_redirect.sh`.

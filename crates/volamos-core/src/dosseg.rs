@@ -1727,6 +1727,101 @@ fn parse_run_line(line: &[u8]) -> Option<RunLine> {
     })
 }
 
+/// A command line with its redirections taken off, as the Shell does for any
+/// command (`SystemTagList`'s autodoc: "Normal Shell command-line parsing will
+/// be done including redirection on 'command'").
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Redirected {
+    input: Redirect,
+    output: Redirect,
+    /// The line without them: everything else as it was, spacing and quotes
+    /// included, since the command parses its own arguments.
+    command: Vec<u8>,
+}
+
+/// Takes `>file`, `>>file` and `<file` off `line` (see [`run_tokens`] for what
+/// a redirection is: outside double quotes, `prog>file` included, a space
+/// allowed after the operator). `Ok(None)` if there is none, `Err` with
+/// `IoErr` [`crate::dosargs::ERROR_REQUIRED_ARG_MISSING`] if an operator has
+/// no name after it. `NIL:` is [`Redirect::Nil`]. Where a redirection of the
+/// same stream is given twice the last one counts.
+fn strip_redirections(line: &[u8]) -> Result<Option<Redirected>, i32> {
+    let mut kept = Vec::with_capacity(line.len());
+    let (mut input, mut output) = (Redirect::Default, Redirect::Default);
+    let mut found = false;
+    let mut i = 0;
+    // Where a word that starts at `at` ends: the first space, tab, `>` or `<`
+    // outside quotes (inside them `*` escapes the next character).
+    let word_end = |at: usize| {
+        let mut i = at;
+        let mut quoted = false;
+        while i < line.len() {
+            let byte = line[i];
+            if quoted && byte == b'*' {
+                i += 2;
+                continue;
+            }
+            if byte == b'"' {
+                quoted = !quoted;
+            } else if !quoted && matches!(byte, b' ' | b'\t' | b'>' | b'<') {
+                break;
+            }
+            i += 1;
+        }
+        i.min(line.len())
+    };
+    while i < line.len() {
+        match line[i] {
+            op @ (b'>' | b'<') => {
+                found = true;
+                let append = op == b'>' && line.get(i + 1) == Some(&b'>');
+                i += if append { 2 } else { 1 };
+                while matches!(line.get(i), Some(b' ' | b'\t')) {
+                    i += 1;
+                }
+                let end = word_end(i);
+                if end == i {
+                    return Err(crate::dosargs::ERROR_REQUIRED_ARG_MISSING);
+                }
+                // A quoted name is read as `ReadItem` reads one (its `*`
+                // escapes undone), as the command's own name is.
+                let word = &line[i..end];
+                let name = match crate::dosargs::read_quoted_item(word) {
+                    Some((bytes, used)) if word.starts_with(b"\"") && used == word.len() => {
+                        guest_name(&bytes)
+                    }
+                    _ => guest_name(word).trim_matches('"').to_string(),
+                };
+                i = end;
+                let redirect = if name.eq_ignore_ascii_case("NIL:") {
+                    Redirect::Nil
+                } else {
+                    Redirect::File { name, append }
+                };
+                if op == b'>' {
+                    output = redirect;
+                } else {
+                    input = redirect;
+                }
+            }
+            b' ' | b'\t' => {
+                kept.push(line[i]);
+                i += 1;
+            }
+            _ => {
+                let end = word_end(i).max(i + 1);
+                kept.extend_from_slice(&line[i..end]);
+                i = end;
+            }
+        }
+    }
+    Ok(found.then(|| Redirected {
+        input,
+        output,
+        command: kept.trim_ascii().to_vec(),
+    }))
+}
+
 /// What a `Run` command line failed at.
 enum RunError {
     /// A redirection could not be opened: the Shell's command fails, with this
@@ -1899,9 +1994,9 @@ fn system_tag_list_handler<C: Cpu + 'static>(
         match done.code {
             Some(code) => {
                 ctx.dos.system_waits.remove(&ctx.current_task);
-                ctx.cpu.set_data_register(DataRegister(0), code as u32);
+                finish_wait(ctx, code, false);
             }
-            None => wait_for_system_child(ctx, done.wait_id)?,
+            None => wait_for_system_child(ctx, done.wait_id, false)?,
         }
         return Ok(());
     }
@@ -1911,12 +2006,39 @@ fn system_tag_list_handler<C: Cpu + 'static>(
     let copy_vars = crate::exectask::tag_data(ctx.mem, tags, crate::exectask::NP_COPYVARS)
         .is_none_or(|value| value != 0);
     ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
-    let code = if let Some(run) = parse_run_line(&command_line) {
+    let run_line = parse_run_line(&command_line);
+    // Any other command line may carry redirections, which the Shell takes off.
+    let redirected = match &run_line {
+        Some(_) => None,
+        None => match strip_redirections(&command_line) {
+            Ok(redirected) => redirected,
+            Err(io_err) => {
+                ctx.dos.set_io_err(io_err);
+                ctx.cpu.set_data_register(DataRegister(0), (-1i32) as u32);
+                return Ok(());
+            }
+        },
+    };
+    let code = if let Some(run) = run_line {
         // Its output, unless it redirects it: `SYS_Output`, as measured on
         // Kickstart 3.1 (`[CLI 3]` went to the file, and the command's
         // `Output()` was not the console), and the console without one.
         let output = crate::exectask::tag_data(ctx.mem, tags, SYS_OUTPUT).filter(|&bptr| bptr != 0);
         run_builtin_result(ctx, &run, copy_vars, output)
+    } else if let Some(redirected) = redirected {
+        match start_redirected(ctx, &redirected, tags, copy_vars, asynch) {
+            Ok(_) if asynch => 0,
+            Ok(child) => {
+                // A synchronous command with files of its own runs here, as
+                // a process, and the caller waits for it.
+                wait_for_new_child(ctx, child, false)?;
+                return Ok(());
+            }
+            Err(io_err) => {
+                ctx.dos.set_io_err(io_err);
+                -1
+            }
+        }
     } else if asynch {
         match start_system_child(ctx, &command_line, tags, copy_vars, None) {
             Ok(_) => 0,
@@ -1932,17 +2054,7 @@ fn system_tag_list_handler<C: Cpu + 'static>(
         // a process of its own and the caller waits for it, as DOS does.
         match start_system_child(ctx, &command_line, tags, copy_vars, Some(streams)) {
             Ok(child) => {
-                let wait_id = ctx.dos.next_pipe_id;
-                ctx.dos.next_pipe_id += 1;
-                ctx.dos.system_waits.insert(
-                    ctx.current_task,
-                    crate::dosfile::SystemWait {
-                        child,
-                        wait_id,
-                        code: None,
-                    },
-                );
-                wait_for_system_child(ctx, wait_id)?;
+                wait_for_new_child(ctx, child, false)?;
                 return Ok(());
             }
             Err(io_err) => {
@@ -1990,18 +2102,142 @@ fn guest_handler_streams<C: Cpu>(ctx: &HandlerContext<'_, C>, tags: u32) -> Opti
     })
 }
 
+/// Starts `redirected`'s command as a process of this runtime with its
+/// redirections open as its standard streams: `<file` its input, `>file`
+/// (created or truncated) or `>>file` (added to) or `>NIL:` its output; a
+/// stream not redirected is the call's `SYS_Input`/`SYS_Output`/`SYS_Error`, else
+/// the caller's own. The process closes what was opened for it, and, for an
+/// `asynch` command, what the tags gave it (a synchronous command's tag
+/// streams stay the caller's). On failure nothing is left open.
+fn start_redirected<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    redirected: &Redirected,
+    tags: u32,
+    copy_vars: bool,
+    asynch: bool,
+) -> Result<u32, i32> {
+    use crate::dosfile::{MODE_NEWFILE, MODE_READWRITE, OFFSET_END};
+    let mut opened: Vec<u32> = Vec::new();
+    let mut close = 0;
+    let streams = (|| {
+        let mut open = |ctx: &mut HandlerContext<'_, C>, name: &str, mode| {
+            let bptr = ctx.dos.open(ctx.heap, ctx.mem, name, mode)?;
+            opened.push(bptr);
+            Ok::<u32, i32>(bptr)
+        };
+        let tag = |ctx: &HandlerContext<'_, C>, id| {
+            crate::exectask::tag_data(ctx.mem, tags, id).filter(|&bptr| bptr != 0)
+        };
+        let own = |ctx: &HandlerContext<'_, C>, offset| ctx.mem.read_u32(ctx.current_task + offset);
+        let input = match &redirected.input {
+            Redirect::Default => match tag(ctx, SYS_INPUT) {
+                Some(bptr) => {
+                    if asynch {
+                        close |= crate::exectask::PRF_CLOSEINPUT;
+                    }
+                    bptr
+                }
+                None => own(ctx, crate::exectask::PR_CIS_OFFSET),
+            },
+            Redirect::Nil => {
+                close |= crate::exectask::PRF_CLOSEINPUT;
+                open(ctx, "NIL:", MODE_OLDFILE)?
+            }
+            Redirect::File { name, .. } => {
+                close |= crate::exectask::PRF_CLOSEINPUT;
+                open(ctx, name, MODE_OLDFILE)?
+            }
+        };
+        let output = match &redirected.output {
+            Redirect::Default => match tag(ctx, SYS_OUTPUT) {
+                Some(bptr) => {
+                    if asynch {
+                        close |= crate::exectask::PRF_CLOSEOUTPUT;
+                    }
+                    bptr
+                }
+                None => own(ctx, crate::exectask::PR_COS_OFFSET),
+            },
+            Redirect::Nil => {
+                close |= crate::exectask::PRF_CLOSEOUTPUT;
+                open(ctx, "NIL:", MODE_OLDFILE)?
+            }
+            Redirect::File {
+                name,
+                append: false,
+            } => {
+                close |= crate::exectask::PRF_CLOSEOUTPUT;
+                open(ctx, name, MODE_NEWFILE)?
+            }
+            Redirect::File { name, append: true } => {
+                close |= crate::exectask::PRF_CLOSEOUTPUT;
+                let bptr = open(ctx, name, MODE_READWRITE)?;
+                ctx.dos.seek(addr_from_bptr(bptr), 0, OFFSET_END)?;
+                bptr
+            }
+        };
+        // A redirection of the output leaves the error stream alone.
+        let error = match tag(ctx, SYS_ERROR) {
+            Some(bptr) => {
+                if asynch {
+                    close |= crate::exectask::PRF_CLOSEERROR;
+                }
+                bptr
+            }
+            None => own(ctx, crate::exectask::PR_CES_OFFSET),
+        };
+        Ok::<ChildStreams, i32>(ChildStreams {
+            input,
+            output,
+            error,
+            close,
+        })
+    })();
+    let started = streams.and_then(|streams| {
+        start_system_child(ctx, &redirected.command, tags, copy_vars, Some(streams))
+    });
+    if started.is_err() {
+        for bptr in opened {
+            ctx.dos.close(ctx.heap, addr_from_bptr(bptr));
+        }
+    }
+    started
+}
+
+/// Records that the caller of a synchronous in-process command waits for
+/// `child`, and parks it ([`wait_for_system_child`]).
+fn wait_for_new_child<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    child: u32,
+    execute: bool,
+) -> Result<(), DispatchError> {
+    let wait_id = ctx.dos.next_pipe_id;
+    ctx.dos.next_pipe_id += 1;
+    ctx.dos.system_waits.insert(
+        ctx.current_task,
+        crate::dosfile::SystemWait {
+            child,
+            wait_id,
+            code: None,
+        },
+    );
+    wait_for_system_child(ctx, wait_id, execute)
+}
+
 /// Parks the caller of a synchronous in-process `SystemTagList` until its
 /// command's process ends ([`crate::dosfile::SystemWait`]); the call is entered
 /// again then.
 fn wait_for_system_child<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     wait_id: u32,
+    execute: bool,
 ) -> Result<(), DispatchError> {
-    let lvo = crate::dospipe::dos_lvo("SystemTagList");
+    let call = if execute { "Execute" } else { "SystemTagList" };
+    let lvo = crate::dospipe::dos_lvo(call);
     let reason = "would deadlock: its command is blocked for good, no other task is \
                   runnable and no pending timer could ever change that";
     loop {
-        match crate::dospipe::park_on(ctx, wait_id, lvo, "SystemTagList", reason)? {
+        match crate::dospipe::park_on(ctx, wait_id, lvo, call, reason)? {
             crate::dospipe::Parked::Switched => return Ok(()),
             crate::dospipe::Parked::Retry => {
                 // The timer that fired let the command end: collect it.
@@ -2012,12 +2248,19 @@ fn wait_for_system_child<C: Cpu>(
                     .and_then(|wait| wait.code)
                 {
                     ctx.dos.system_waits.remove(&ctx.current_task);
-                    ctx.cpu.set_data_register(DataRegister(0), code as u32);
+                    finish_wait(ctx, code, execute);
                     return Ok(());
                 }
             }
         }
     }
+}
+
+/// The result of a call that waited for its command: `SystemTagList`'s is the
+/// command's return code, `Execute`'s only that it was run.
+fn finish_wait<C: Cpu>(ctx: &mut HandlerContext<'_, C>, code: i32, execute: bool) {
+    let result = if execute { DOSTRUE } else { code as u32 };
+    ctx.cpu.set_data_register(DataRegister(0), result);
 }
 
 /// `SystemTagList(.., SYS_Asynch, TRUE, ..)`: loads the command's
@@ -2124,6 +2367,18 @@ fn start_system_child<C: Cpu>(
 /// docs' scope cuts). `D0` = `DOSTRUE`/`DOSFALSE` (whether the command was
 /// successfully invoked, *not* its exit code -- see the module docs).
 fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    // Back from waiting for a redirected command (below): the call is entered
+    // again once it has ended.
+    if let Some(done) = ctx.dos.system_waits.get(&ctx.current_task).copied() {
+        match done.code {
+            Some(code) => {
+                ctx.dos.system_waits.remove(&ctx.current_task);
+                finish_wait(ctx, code, true);
+            }
+            None => wait_for_system_child(ctx, done.wait_id, true)?,
+        }
+        return Ok(());
+    }
     let cmd_ptr = ctx.cpu.data_register(DataRegister(1));
     let _input_bptr = ctx.cpu.data_register(DataRegister(2)); // unused: see module docs
     let _output_bptr = ctx.cpu.data_register(DataRegister(3)); // only a Run line's output
@@ -2135,6 +2390,26 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
         ctx.cpu
             .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
         return Ok(());
+    }
+    match strip_redirections(&command_line) {
+        Ok(Some(redirected)) => {
+            // A command with redirections runs here, as a process, and the
+            // caller waits for it, as for `SystemTagList`.
+            match start_redirected(ctx, &redirected, 0, true, false) {
+                Ok(child) => return wait_for_new_child(ctx, child, true),
+                Err(io_err) => {
+                    ctx.dos.set_io_err(io_err);
+                    ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
+                    return Ok(());
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(io_err) => {
+            ctx.dos.set_io_err(io_err);
+            ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
+            return Ok(());
+        }
     }
     let names = ctx.dos.local_var_names(ctx.mem);
     let ok = ctx.dos.execute(&command_line, &names);
@@ -3332,6 +3607,63 @@ mod tests {
         }));
         let code = dos.system(b"\"SYS:my prog\" \"a  b\" caf\xE9", true, &HashMap::new());
         assert_eq!(code, 42);
+    }
+
+    fn redirected(line: &str) -> Option<Redirected> {
+        strip_redirections(line.as_bytes()).unwrap()
+    }
+
+    fn file(name: &str, append: bool) -> Redirect {
+        Redirect::File {
+            name: name.to_string(),
+            append,
+        }
+    }
+
+    #[test]
+    fn redirections_come_off_a_command_line_and_the_rest_is_left_alone() {
+        assert_eq!(redirected("echoargs hi there"), None);
+        let r = redirected("echoargs hi >RAM:out.txt").unwrap();
+        assert_eq!(r.command, b"echoargs hi");
+        assert_eq!(r.output, file("RAM:out.txt", false));
+        assert_eq!(r.input, Redirect::Default);
+        // Appending, input, no space after the operator, `prog>file`, NIL:,
+        // and a space after the operator.
+        let r = redirected("cmd a>>log.txt <in.txt   b").unwrap();
+        assert_eq!(r.command, b"cmd a    b");
+        assert_eq!(r.output, file("log.txt", true));
+        assert_eq!(r.input, file("in.txt", false));
+        let r = redirected("cmd > NIL: < nil:").unwrap();
+        assert_eq!((r.output, r.input), (Redirect::Nil, Redirect::Nil));
+        assert_eq!(redirected("cmd x>y").unwrap().command, b"cmd x");
+    }
+
+    #[test]
+    fn a_quoted_operator_is_an_argument_and_the_last_redirection_counts() {
+        assert_eq!(redirected(r#"echoargs "a>b" "<c""#), None);
+        let r = redirected(r#"cmd ">name with space.txt" >out"#).unwrap();
+        assert_eq!(r.command, br#"cmd ">name with space.txt""#.to_vec());
+        assert_eq!(r.output, file("out", false));
+        let r = redirected("cmd >one >two").unwrap();
+        assert_eq!(r.output, file("two", false));
+        // A quoted name keeps its spaces and loses its quotes, and its `*`
+        // escapes are undone.
+        let r = redirected(r#"cmd >"my file""#).unwrap();
+        assert_eq!(r.output, file("my file", false));
+        assert_eq!(r.command, b"cmd");
+        let r = redirected(r#"cmd >"a*"b""#).unwrap();
+        assert_eq!(r.output, file(r#"a"b"#, false));
+    }
+
+    #[test]
+    fn a_redirection_without_a_name_is_a_missing_argument() {
+        for line in ["cmd >", "cmd >>", "cmd <", "cmd > >x", "cmd >  "] {
+            assert_eq!(
+                strip_redirections(line.as_bytes()),
+                Err(crate::dosargs::ERROR_REQUIRED_ARG_MISSING),
+                "{line:?}"
+            );
+        }
     }
 
     #[test]

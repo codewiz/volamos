@@ -137,8 +137,21 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   without one, unless `>` says otherwise.
   Not there: the `[CLI n]` a real `Run` prints (nothing here numbers
   CLIs), and a command that can't be found is a note on stderr, not the new
-  process's message; `System()` is 0 either way, as on Kickstart. Other
-  command lines still get no redirection of their own.
+  process's message; `System()` is 0 either way, as on Kickstart.
+- Redirection in any other `System()`, `SystemTagList()` or `Execute()` command
+  line, as the Shell does it (the `SystemTagList` autodoc: "Normal Shell
+  command-line parsing will be done including redirection"): `>file` creates or
+  truncates, `>>file` appends, `<file` is the input and `NIL:` discards or
+  empties, outside double quotes (a quoted `">"` is an argument), written
+  `prog>file` or `> file`; the command gets the rest of the line unchanged. A
+  stream not redirected is the call's `SYS_Input`/`SYS_Output`/`SYS_Error` if
+  given, else the caller's own (a command's error stream is not redirected by
+  `>`). A redirected command runs as a process of the same run, like the
+  guest-handler case above, and the caller waits for it (`Execute()` answers
+  `DOSTRUE` once it ran, whatever it returned). A name missing after an operator
+  fails `SystemTagList()` with `-1` and `IoErr` 116 (`Execute()` with `DOSFALSE`), and
+  a file that cannot be opened fails it with its own error. Only redirection: `;`, `if` and the Shell's other line syntax
+  are not parsed.
 - Locks and directory traversal: `Lock`/`UnLock`/`DupLock`/
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/
   `ExAllEnd`/`CurrentDir`/`ParentDir`/`ParentOfFH`/`SameLock`/
