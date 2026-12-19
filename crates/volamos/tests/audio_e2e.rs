@@ -169,3 +169,30 @@ fn the_report_json_has_an_audio_section() {
         assert!(json.contains(needle), "{needle} not in {json}");
     }
 }
+
+/// `--audio-stems DIR` makes `master.wav` and a `source-1.wav` for the one start of the
+/// driver, the same samples as the `--audio-wav` file of the same run.
+#[test]
+fn audio_stems_writes_a_master_and_a_source() {
+    let dir = TempDir::new("stems");
+    let wav = dir.0.join("out.wav");
+    let stems = dir.0.join("stems");
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .args(["--cpu", "68020", "--clock-mhz", "25", "--audio-wav"])
+        .arg(&wav)
+        .arg("--audio-stems")
+        .arg(&stems)
+        .arg(fixture())
+        .output()
+        .expect("failed to run volamos");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = std::fs::read(&wav).unwrap();
+    assert!(expected.len() > 44);
+    assert_eq!(std::fs::read(stems.join("master.wav")).unwrap(), expected);
+    assert_eq!(std::fs::read(stems.join("source-1.wav")).unwrap(), expected);
+    assert!(!stems.join("source-2.wav").exists());
+}

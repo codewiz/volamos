@@ -1147,8 +1147,9 @@ and whose "hardware" is the WAV file or the host's audio device. Without a flag,
   `AHIsub_AllocAudio` gets `AHISF_ERROR` until the first is freed.
 - **Time.** Passes are paced by the run's clock: the host's normally, emulated time
   under `--clock-mhz` (the same file every run). See [`--clock-mhz`](CLI-Reference.md#-clock-mhz-n).
-- **Where it plays.** A WAV file ([`--audio-wav`](CLI-Reference.md#-audio-wav-file)), the host's
-  audio device ([`--audio`](CLI-Reference.md#-audio), a build with the `host-audio` feature), or both.
+- **Where it plays.** A WAV file ([`--audio-wav`](CLI-Reference.md#-audio-wav-file)), a directory
+  of stem files ([`--audio-stems`](CLI-Reference.md#-audio-stems-dir)), the host's
+  audio device ([`--audio`](CLI-Reference.md#-audio), a build with the `host-audio` feature), or any of them together.
 - **An AHI program.** `ahi.device` itself loads from `DEVS:` (see
   [exec.library](#execlibrary)), so a program that plays through it works with
   this driver behind it: ARI's `ahi.device` plays into `--audio-wav` or

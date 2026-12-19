@@ -162,6 +162,10 @@ pub trait AudioSink: Send {
     /// that runs dry after the last buffer has reached the end of the audio,
     /// not fallen behind. A file does not care.
     fn input_ended(&mut self, _ended: bool) {}
+    /// A new source of audio begins: the driver was started again after an
+    /// allocation (one program's, or one run of it). Only [`StemSink`] tells
+    /// them apart.
+    fn begin_source(&mut self) {}
 }
 
 /// Several sinks at once (`--audio` and `--audio-wav` together): each gets
@@ -224,6 +228,12 @@ impl AudioSink for TeeSink {
         }
     }
 
+    fn begin_source(&mut self) {
+        for sink in &mut self.sinks {
+            sink.begin_source();
+        }
+    }
+
     fn input_ended(&mut self, ended: bool) {
         for sink in &mut self.sinks {
             sink.input_ended(ended);
@@ -254,6 +264,144 @@ impl AudioSink for NullSink {
     fn submit(&mut self, _samples: &[i16]) {}
     fn finish(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// `--audio-stems DIR`: the audio as `master.wav` (everything the driver
+/// played) and one `source-N.wav` for each time the driver was started
+/// ([`AudioSink::begin_source`]; N from 1), the way Copperline writes
+/// stems. Every file is as long as the master and time-aligned with it, a
+/// source's file silent wherever the master holds another source's audio, so
+/// the sources sum to the master. A source is a start of the driver, not a
+/// channel: `ahi.device` mixes a program's channels before the driver sees
+/// them, so there is no per-channel audio here to write.
+pub struct StemSink {
+    dir: PathBuf,
+    master: WavSink,
+    sources: Vec<WavSink>,
+    /// The source being played, an index into `sources`; `None` before
+    /// the first and after the limit.
+    current: Option<usize>,
+    /// The rate the master started at; 0 before that.
+    rate: u32,
+    /// Interleaved samples submitted so far: what a new source's file is
+    /// padded with first.
+    samples: u64,
+    /// Zeros for the files of sources that are not playing, reused.
+    silence: Vec<i16>,
+    failed: Option<String>,
+}
+
+impl StemSink {
+    /// The most source files: a program that restarts the driver without end
+    /// goes on into the master only.
+    pub const MAX_SOURCES: usize = 64;
+
+    /// Creates `dir` (and its parents) and `master.wav` in it.
+    pub fn create(dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            master: WavSink::create(&dir.join("master.wav"))?,
+            sources: Vec::new(),
+            current: None,
+            rate: 0,
+            samples: 0,
+            silence: Vec::new(),
+            failed: None,
+        })
+    }
+
+    /// The directory the files are in.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn fail(&mut self, message: String) {
+        self.failed.get_or_insert(message);
+    }
+}
+
+impl AudioSink for StemSink {
+    fn start(&mut self, rate: u32) -> io::Result<()> {
+        self.master.start(rate)?;
+        self.rate = rate;
+        Ok(())
+    }
+
+    fn begin_source(&mut self) {
+        if self.rate == 0 {
+            return;
+        }
+        if self.sources.len() >= Self::MAX_SOURCES {
+            self.current = None;
+            self.fail(format!(
+                "more than {} sources: the rest are in master.wav only",
+                Self::MAX_SOURCES
+            ));
+            return;
+        }
+        let path = self
+            .dir
+            .join(format!("source-{}.wav", self.sources.len() + 1));
+        let made = WavSink::create(&path).and_then(|mut sink| {
+            sink.start(self.rate)?;
+            // Silent up to where this source begins.
+            let silence = vec![0i16; 4096];
+            let mut left = self.samples;
+            while left > 0 {
+                let n = left.min(silence.len() as u64) as usize;
+                sink.submit(&silence[..n]);
+                left -= n as u64;
+            }
+            Ok(sink)
+        });
+        match made {
+            Ok(sink) => {
+                self.sources.push(sink);
+                self.current = Some(self.sources.len() - 1);
+            }
+            Err(error) => {
+                self.current = None;
+                let _ = std::fs::remove_file(&path);
+                self.fail(format!("{}: {error}", path.display()));
+            }
+        }
+    }
+
+    fn submit(&mut self, samples: &[i16]) {
+        self.master.submit(samples);
+        self.samples += samples.len() as u64;
+        if self.sources.len() > 1 {
+            // Only built when another source's file has to be kept in step.
+            self.silence.clear();
+            self.silence.resize(samples.len(), 0);
+        }
+        for (index, source) in self.sources.iter_mut().enumerate() {
+            if Some(index) == self.current {
+                source.submit(samples);
+            } else {
+                source.submit(&self.silence);
+            }
+        }
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        let mut errors = Vec::new();
+        if let Err(error) = self.master.finish() {
+            errors.push(format!("master.wav: {error}"));
+        }
+        for (index, source) in self.sources.iter_mut().enumerate() {
+            if let Err(error) = source.finish() {
+                errors.push(format!("source-{}.wav: {error}", index + 1));
+            }
+        }
+        errors.extend(self.failed.take());
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("; ")))
+        }
     }
 }
 
@@ -766,6 +914,7 @@ fn start_pump<C: Cpu>(ctx: &mut HandlerContext<'_, C>, ac: u32) -> u32 {
         audio.stats.rate = rate;
     }
     if let Some(sink) = audio.sink.as_mut() {
+        sink.begin_source();
         sink.input_ended(false);
     }
     audio.pump = Some(Pump {
@@ -1231,6 +1380,43 @@ mod tests {
         assert_eq!(&audm[64..], b"volamos:16 bit stereo++\0");
         // Chunk bodies of odd length are padded, so the whole file is even.
         assert_eq!(file.len() % 2, 0);
+    }
+
+    fn read_wav_samples(path: &Path) -> Vec<i16> {
+        let bytes = std::fs::read(path).unwrap();
+        bytes[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect()
+    }
+
+    /// Every stem is as long as the master and lined up with it: a source is silent
+    /// where another's audio is, and a source that begins late is padded first.
+    #[test]
+    fn stems_are_aligned_with_the_master_and_sum_to_it() {
+        let dir = std::env::temp_dir().join(format!("volamos-stems-test-{}", std::process::id()));
+        let mut sink = StemSink::create(&dir).unwrap();
+        sink.start(22050).unwrap();
+        sink.begin_source();
+        sink.submit(&[1, 2, 3, 4]);
+        sink.begin_source();
+        sink.submit(&[5, 6]);
+        sink.finish().unwrap();
+        assert_eq!(
+            read_wav_samples(&dir.join("master.wav")),
+            [1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            read_wav_samples(&dir.join("source-1.wav")),
+            [1, 2, 3, 4, 0, 0]
+        );
+        assert_eq!(
+            read_wav_samples(&dir.join("source-2.wav")),
+            [0, 0, 0, 0, 5, 6]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

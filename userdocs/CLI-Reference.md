@@ -2103,6 +2103,33 @@ Only the top-level program has audio, not programs it starts with `System()` or
 `Execute()`. CLI-only (there is no config-file key). With [`--audio`](#-audio) the same
 audio also plays through the host's audio device.
 
+## `--audio-stems DIR`
+
+Like [`--audio-wav`](#-audio-wav-file) (it makes the same driver and mode file
+available), but writes stem files into `DIR`, created if needed, the way
+Copperline does:
+
+- `master.wav`: everything the driver played;
+- `source-1.wav`, `source-2.wav`, ...: one per time the driver was started
+  (`AHIsub_Start` after an `AHIsub_AllocAudio`), at most 64.
+
+Every file is as long as the master and lined up with it. A source's file is
+silent wherever the master holds another source's audio, so the sources sum to
+the master. A program that starts the driver once, as most do, gets
+`source-1.wav` equal to `master.wav`. Only the files this run writes are
+touched: leftover `source-N.wav` files from an earlier run in the same `DIR`
+are not removed. The files are at the rate of the first start; a later start
+at a different rate is played at that first rate, as it is for `--audio-wav`.
+
+```sh
+volamos --audio-stems stems/ --clock-mhz 25 --cpu 68020 ari-or-an-ahi-program
+```
+
+A source is a start of the driver, not a channel: `ahi.device` mixes a
+program's channels before the driver sees them, so volamos has no per-channel
+audio to write (Copperline's `--audio-stems-mode channel` has no counterpart).
+It combines with `--audio` and `--audio-wav`. CLI-only.
+
 ## `--stack-report`
 
 Tracks the lowest `A7` ever reached on each distinct stack region the
@@ -2164,7 +2191,7 @@ something that was not asked for are `null`, never missing.
 | `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
 | `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total` (an empty list when no library call was ever dispatched) |
 | `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report) and `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) |
-| `audio` | `null` without [`--audio`](#-audio) or [`--audio-wav`](#-audio-wav-file), else `sink` (`wav`, `host` or `wav+host`), `file` (`null` without `--audio-wav`), `rate`, `passes`, `frames`, `skipped_passes`, `late_passes`, `format_errors`, `underruns`, `underrun_frames`, `overruns`, `overrun_frames` (all 0 for a file) and `error` (the sink's failure, else `null`) |
+| `audio` | `null` without [`--audio`](#-audio), [`--audio-wav`](#-audio-wav-file) or [`--audio-stems`](#-audio-stems-dir), else `sink` (`wav`, `host` or `wav+host`), `file` (`null` without `--audio-wav`), `stems_dir` (`null` without `--audio-stems`), `rate`, `passes`, `frames`, `skipped_passes`, `late_passes`, `format_errors`, `underruns`, `underrun_frames`, `overruns`, `overrun_frames` (all 0 for a file) and `error` (the sink's failure, else `null`) |
 
 `outcome.reason` is one of:
 
