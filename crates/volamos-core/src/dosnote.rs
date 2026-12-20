@@ -45,6 +45,11 @@ fn set_comment_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         let host_path = vfs
             .resolve(&name, ResolveMode::MustExist)
             .map_err(|e| crate::dosfile::map_vfs_error(&e))?;
+        // A root's sidecar would be written beside the volume's directory,
+        // outside it.
+        if vfs.is_volume_root(&host_path) {
+            return Err(crate::dosfile::ERROR_OBJECT_WRONG_TYPE);
+        }
         ctx.dos.check_not_in_use(&host_path)?;
         // Touch the target so a missing object fails cleanly (SetComment
         // has no other host-side effect to fail on otherwise).

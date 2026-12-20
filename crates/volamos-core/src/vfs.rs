@@ -657,7 +657,7 @@ impl Vfs {
             return false;
         }
         let entry = canonical_entry(host_path);
-        let target = fs::canonicalize(host_path).ok();
+        let target = Some(canonical_target(host_path));
         self.read_only_roots.iter().any(|root| {
             let root = self.canonical_root(root);
             entry.starts_with(root.as_ref())
@@ -689,6 +689,18 @@ impl Vfs {
             });
         }
         Ok(())
+    }
+
+    /// Whether `host_path` is the host directory a volume is rooted at. The
+    /// guest may not delete, rename or change the protection of it: on
+    /// AmigaOS the root of a volume is not an object `Delete` or `Rename`
+    /// can reach, and here it would remove or move the host directory the
+    /// whole volume is made of.
+    pub fn is_volume_root(&self, host_path: &Path) -> bool {
+        let entry = canonical_entry(host_path);
+        self.volume_roots
+            .iter()
+            .any(|root| self.canonical_root(root).as_ref() == entry)
     }
 
     /// The configured volume named `name` (case-insensitively), with its
@@ -1378,6 +1390,32 @@ fn canonical_entry(path: &Path) -> PathBuf {
     }
 }
 
+/// Where writing through `path` would land: its canonical form, and for
+/// a link whose target does not exist yet (a dangling soft link, which
+/// `fs::canonicalize` refuses) the place the link points at, followed
+/// link by link. Creating the target through such a link is a write
+/// there, so [`Vfs::is_read_only`] has to judge that place, not the
+/// link's own.
+fn canonical_target(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    // A cycle of links ends at the limit, as the host's own resolution does.
+    for _ in 0..40 {
+        if let Ok(canon) = fs::canonicalize(&path) {
+            return canon;
+        }
+        match fs::read_link(canonical_entry(&path)) {
+            Ok(link) => {
+                path = match canonical_entry(&path).parent() {
+                    Some(parent) => parent.join(link),
+                    None => link,
+                };
+            }
+            Err(_) => break,
+        }
+    }
+    canonical_entry(&path)
+}
+
 /// Whether `name` may be used as one host path component taken from a
 /// guest-supplied Amiga path. Rejects the names that would let a guest
 /// leave the directory it is resolving under -- `.`, `..`, anything
@@ -1794,6 +1832,42 @@ mod tests {
         let link = tmp.path().join("other/link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(vfs.is_read_only(&link));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_into_a_read_only_volume_is_protected() {
+        // Creating the missing target through the link is a write there.
+        let tmp = TempDir::new("ro-dangling");
+        let vfs = read_only_vfs(&tmp, &["SRC"]);
+        let link = tmp.path().join("other/link");
+        std::os::unix::fs::symlink(tmp.path().join("src/not-yet"), &link).unwrap();
+        assert!(vfs.is_read_only(&link));
+        assert!(vfs.check_writable(&link).is_err());
+
+        // A chain of links, the last one dangling.
+        let first = tmp.path().join("other/first");
+        std::os::unix::fs::symlink(&link, &first).unwrap();
+        assert!(vfs.is_read_only(&first));
+
+        // A dangling link elsewhere is still writable, and a cycle ends.
+        let free = tmp.path().join("other/free");
+        std::os::unix::fs::symlink(tmp.path().join("other/nowhere"), &free).unwrap();
+        assert!(!vfs.is_read_only(&free));
+        let loop_a = tmp.path().join("other/loop_a");
+        std::os::unix::fs::symlink(tmp.path().join("other/loop_b"), &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, tmp.path().join("other/loop_b")).unwrap();
+        assert!(!vfs.is_read_only(&loop_a));
+    }
+
+    #[test]
+    fn is_volume_root_is_true_for_a_volumes_directory_only() {
+        let tmp = TempDir::new("volume-root");
+        let vfs = read_only_vfs(&tmp, &[]);
+        assert!(vfs.is_volume_root(tmp.path()));
+        assert!(vfs.is_volume_root(&tmp.path().join("src")));
+        assert!(!vfs.is_volume_root(&tmp.path().join("src/libs")));
+        assert!(!vfs.is_volume_root(&tmp.path().join("other")));
     }
 
     #[test]

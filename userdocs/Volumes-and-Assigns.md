@@ -326,6 +326,16 @@ write-protected floppy:
   packets behind them;
 - global variables (`SetVar` with `GVF_GLOBAL_ONLY`) when `ENV:` is on
   it, and icons written with `PutDiskObject`.
+- a soft link whose target doesn't exist yet counts as the place it
+  points at, so creating the target through it fails the same way, and
+  a link can't be made with, or renamed to, a name ending `.uaem` in any
+  case (the metadata sidecars are never visible to the program, and one
+  that is a link is never written or read).
+
+Whatever the volume's mode, the root of a volume (`SYS:`, `WORK:`) can't
+be deleted, renamed, or given new protection bits, a comment or a date;
+those calls fail with `ERROR_OBJECT_WRONG_TYPE` (212), even when something
+holds a lock on it.
 
 `Info`, and real `C:Info`, report the volume as "Read Only". For a
 read-only assign inside a writable volume, `Info` on a lock there

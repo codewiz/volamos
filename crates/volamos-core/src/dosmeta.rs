@@ -136,6 +136,13 @@ pub(crate) fn sidecar_path(target: &Path) -> PathBuf {
 pub(crate) fn is_sidecar_name(file_name: &str) -> bool {
     file_name.ends_with(".uaem")
 }
+/// Whether `file_name` would be a sidecar on a host whose names ignore case
+/// (macOS, Windows): what the guest may not create as a link or rename onto.
+pub(crate) fn is_sidecar_name_any_case(file_name: &str) -> bool {
+    file_name.len() >= 5
+        && file_name.is_char_boundary(file_name.len() - 5)
+        && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".uaem")
+}
 
 fn prot_to_flags(prot: u32) -> [u8; 8] {
     let mut out = [b'-'; 8];
@@ -221,7 +228,11 @@ fn parse_timestamp(s: &[u8]) -> Option<(i32, i32, i32)> {
 /// fails closed rather than propagating a host I/O error into an
 /// AmigaDOS `IoErr()` for what's an optional enhancement).
 pub(crate) fn read_sidecar(target: &Path) -> Option<Meta> {
-    let raw = std::fs::read(sidecar_path(target)).ok()?;
+    let sidecar = sidecar_path(target);
+    if is_symlink(&sidecar) {
+        return None;
+    }
+    let raw = std::fs::read(sidecar).ok()?;
     let line_end = raw.iter().position(|&b| b == b'\n').unwrap_or(raw.len());
     let mut line = &raw[..line_end];
     if line.last() == Some(&b'\r') {
@@ -260,7 +271,23 @@ pub(crate) fn write_sidecar(target: &Path, meta: &Meta) -> std::io::Result<()> {
         line.extend_from_slice(comment);
     }
     line.push(b'\n');
-    std::fs::write(sidecar_path(target), line)
+    let sidecar = sidecar_path(target);
+    // A sidecar that is a soft link would send this write to wherever it
+    // points -- a file on a read-only volume, say -- past every
+    // `check_writable` the caller made on `target` itself. The guest can
+    // plant one with `MakeLink`, so it is refused here, at the one place
+    // that writes them.
+    if is_symlink(&sidecar) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "a .uaem sidecar may not be a link",
+        ));
+    }
+    std::fs::write(sidecar, line)
+}
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 #[cfg(test)]
@@ -358,6 +385,27 @@ mod tests {
         let s = format_timestamp(0, 123, 7);
         assert_eq!(s, "1978-01-01 02:03:00.14");
         assert_eq!(parse_timestamp(s.as_bytes()), Some((0, 123, 7)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sidecar_that_is_a_link_is_neither_written_nor_read() {
+        let tmp = TempDir::new("sidecar-link");
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"keep").unwrap();
+        let target = tmp.path().join("f.txt");
+        fs::write(&target, b"x").unwrap();
+        std::os::unix::fs::symlink(&victim, sidecar_path(&target)).unwrap();
+
+        let meta = Meta {
+            prot: 0,
+            date: (1, 2, 3),
+            comment: None,
+        };
+        let err = write_sidecar(&target, &meta).expect_err("must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(read_sidecar(&target).is_none());
     }
 
     #[test]

@@ -432,6 +432,9 @@ impl DosState {
         let host_path = vfs
             .resolve(name, ResolveMode::MustExist)
             .map_err(|e| map_vfs_error(&e))?;
+        if vfs.is_volume_root(&host_path) {
+            return Err(ERROR_OBJECT_WRONG_TYPE);
+        }
         self.check_not_in_use(&host_path)?;
         vfs.check_writable(&host_path)
             .map_err(|e| map_vfs_error(&e))?;
@@ -490,6 +493,9 @@ impl DosState {
         let old_path = vfs
             .resolve(old_name, ResolveMode::MustExist)
             .map_err(|e| map_vfs_error(&e))?;
+        if vfs.is_volume_root(&old_path) {
+            return Err(ERROR_OBJECT_WRONG_TYPE);
+        }
         self.check_not_in_use(&old_path)?;
         let new_path = vfs
             .resolve(new_name, ResolveMode::ParentMustExist)
@@ -515,6 +521,15 @@ impl DosState {
         } else {
             new_path
         };
+        // Nothing may be renamed onto a sidecar's name (a link moved there
+        // would be one the runtime writes through).
+        if new_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(dosmeta::is_sidecar_name_any_case)
+        {
+            return Err(crate::dosfile::ERROR_INVALID_COMPONENT_NAME);
+        }
         // Both ends: moving an object out of a read-only volume changes
         // it as much as moving one in, and moving a directory that holds
         // a read-only one would take it out from under its protection
@@ -823,6 +838,17 @@ impl DosState {
         if resolved.host_path.exists() {
             return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
         }
+        // `.uaem` names belong to the metadata sidecars, which the guest
+        // never sees; a link by that name would be one the runtime then
+        // writes through.
+        if resolved
+            .host_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(dosmeta::is_sidecar_name_any_case)
+        {
+            return Err(crate::dosfile::ERROR_INVALID_COMPONENT_NAME);
+        }
         vfs.check_writable(&resolved.host_path)
             .map_err(|e| map_vfs_error(&e))?;
         let dest_host_path = self
@@ -872,6 +898,17 @@ impl DosState {
             .map_err(|e| map_vfs_error(&e))?;
         if resolved.host_path.exists() {
             return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
+        }
+        // `.uaem` names belong to the metadata sidecars, which the guest
+        // never sees; a link by that name would be one the runtime then
+        // writes through.
+        if resolved
+            .host_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(dosmeta::is_sidecar_name_any_case)
+        {
+            return Err(crate::dosfile::ERROR_INVALID_COMPONENT_NAME);
         }
         vfs.check_writable(&resolved.host_path)
             .map_err(|e| map_vfs_error(&e))?;
@@ -3280,6 +3317,55 @@ mod tests {
             "link.txt should be a real host symlink"
         );
         assert_eq!(fs::read(&link_path).unwrap(), b"hello");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn make_link_refuses_a_name_that_is_a_sidecar() {
+        let tmp = TempDir::new("makelink-sidecar");
+        fs::write(tmp.path().join("orig.txt"), b"hello").unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        assert_eq!(
+            dos.make_link_soft("SYS:foo.uaem", "SYS:orig.txt"),
+            Err(crate::dosfile::ERROR_INVALID_COMPONENT_NAME)
+        );
+        let lock = dos
+            .lock(&mut heap, &mut mem, "SYS:orig.txt", SHARED_LOCK)
+            .unwrap();
+        assert_eq!(
+            dos.make_link_hard("SYS:foo.uaem", addr_from_bptr(lock)),
+            Err(crate::dosfile::ERROR_INVALID_COMPONENT_NAME)
+        );
+        assert!(!tmp.path().join("foo.uaem").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rename_refuses_a_sidecar_name_in_any_case() {
+        let tmp = TempDir::new("rename-sidecar");
+        fs::write(tmp.path().join("a.txt"), b"x").unwrap();
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        for name in ["SYS:b.uaem", "SYS:b.UAEM"] {
+            assert_eq!(
+                dos.rename("SYS:a.txt", name),
+                Err(crate::dosfile::ERROR_INVALID_COMPONENT_NAME)
+            );
+        }
+        assert!(tmp.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn the_root_of_a_volume_cannot_be_deleted_or_renamed() {
+        let tmp = TempDir::new("volume-root-ops");
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        assert_eq!(dos.delete_file("SYS:"), Err(ERROR_OBJECT_WRONG_TYPE));
+        assert_eq!(
+            dos.rename("SYS:", "SYS:other"),
+            Err(ERROR_OBJECT_WRONG_TYPE)
+        );
+        assert!(tmp.path().is_dir());
     }
 
     #[test]
