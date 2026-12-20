@@ -1475,7 +1475,12 @@ impl DosState {
                     OFFSET_END => len + position as i64,
                     _ => return Err(ERROR_SEEK_ERROR),
                 };
-                if !(0..=len).contains(&target) {
+                // `Seek` speaks 32-bit signed positions; one beyond that has
+                // no honest answer, so it is an error, not a wrapped value.
+                if !(0..=len).contains(&target) || target > i64::from(i32::MAX) {
+                    return Err(ERROR_SEEK_ERROR);
+                }
+                if old > i64::from(i32::MAX) {
                     return Err(ERROR_SEEK_ERROR);
                 }
                 f.seek(SeekFrom::Start(target as u64))
@@ -1518,7 +1523,8 @@ impl DosState {
                     OFFSET_END => len + offset as i64,
                     _ => return Err(ERROR_SEEK_ERROR),
                 };
-                if target < 0 {
+                // The result is a 32-bit signed length (see `Self::seek`).
+                if !(0..=i64::from(i32::MAX)).contains(&target) {
                     return Err(ERROR_SEEK_ERROR);
                 }
                 if let Err(e) = f.set_len(target as u64) {
@@ -1785,6 +1791,13 @@ fn name_from_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     let buf_addr = ctx.cpu.data_register(DataRegister(2));
     let cap = ctx.cpu.data_register(DataRegister(3)) as usize;
     let addr = addr_from_bptr(bptr);
+
+    // No room even for the NUL: write nothing rather than one byte past the buffer.
+    if cap == 0 {
+        ctx.dos.set_io_err(crate::dospattern::ERROR_LINE_TOO_LONG);
+        ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
+        return Ok(());
+    }
 
     match ctx.dos.name_from_fh(addr) {
         Ok(path) if path.len() < cap => {
@@ -3832,6 +3845,26 @@ mod tests {
             dos.set_file_size(addr, -100, OFFSET_END),
             Err(ERROR_SEEK_ERROR)
         );
+    }
+
+    #[test]
+    fn set_file_size_refuses_a_length_beyond_32_bits_without_extending_the_file() {
+        let tmp = TempDir::new("setfilesize_32bit");
+        fs::write(tmp.path().join("f.txt"), b"0123456789").unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = FlatMemory::new(0x2000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let bptr = dos
+            .open(&mut heap, &mut mem, "SYS:f.txt", MODE_OLDFILE)
+            .unwrap();
+        let addr = addr_from_bptr(bptr);
+
+        // 10 + i32::MAX does not fit the 32-bit result `SetFileSize` returns.
+        assert_eq!(
+            dos.set_file_size(addr, i32::MAX, OFFSET_END),
+            Err(ERROR_SEEK_ERROR)
+        );
+        assert_eq!(fs::metadata(tmp.path().join("f.txt")).unwrap().len(), 10);
     }
 
     #[test]

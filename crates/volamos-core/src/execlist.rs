@@ -186,6 +186,8 @@ pub const MN_NODE: u32 = 0;
 pub const MN_REPLYPORT: u32 = 14;
 /// `mn_Length`: `UWORD`, offset 18.
 pub const MN_LENGTH: u32 = 18;
+/// `sizeof(struct Message)`: the least `CreateIORequest` accepts.
+const MESSAGE_SIZE: u32 = 20;
 /// `sizeof(struct Message)` (the fixed header; real messages typically
 /// embed extra payload fields after this, which this module never
 /// touches).
@@ -776,6 +778,12 @@ fn create_io_request(
     port: u32,
     size: u32,
 ) -> Option<u32> {
+    // NDK 3.2 exec.doc: the size "must be at least as large as a `struct
+    // Message`", and a NULL reply port makes the call fail. A smaller block
+    // would have the header writes below land past its end.
+    if port == 0 || size < MESSAGE_SIZE {
+        return None;
+    }
     let addr = heap.alloc(&mut *mem, size).ok()?;
     for i in 0..size {
         mem.write_u8(addr.wrapping_add(i), 0);
@@ -1405,6 +1413,17 @@ mod tests {
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_ne!(code, 0, "CreateIORequest should have succeeded");
+    }
+
+    #[test]
+    fn create_io_request_refuses_a_null_port_or_a_size_under_a_message() {
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = FlatMemory::new(0x3000);
+        let before = heap.free_bytes();
+        assert!(create_io_request(&mut heap, &mut mem, 0x100, 19).is_none());
+        assert!(create_io_request(&mut heap, &mut mem, 0, 32).is_none());
+        assert_eq!(heap.free_bytes(), before);
+        assert!(create_io_request(&mut heap, &mut mem, 0x100, 20).is_some());
     }
 
     #[test]

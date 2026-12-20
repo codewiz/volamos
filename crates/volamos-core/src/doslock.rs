@@ -1619,6 +1619,14 @@ fn get_current_dir_name_handler<C: Cpu>(
     let buf = ctx.cpu.data_register(DataRegister(1));
     let len = ctx.cpu.data_register(DataRegister(2)) as i32;
 
+    // `len <= 0`: no room even for the NUL, so nothing may be written (and
+    // `len - 1` would overflow for `i32::MIN`).
+    if len <= 0 {
+        ctx.dos.set_io_err(crate::dospattern::ERROR_LINE_TOO_LONG);
+        ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
+        return Ok(());
+    }
+
     let name = match ctx.dos.current_dir_name() {
         Ok(name) => name,
         Err(code) => {
@@ -1629,7 +1637,7 @@ fn get_current_dir_name_handler<C: Cpu>(
         }
     };
     let name_bytes = name.as_bytes();
-    let capacity = (len - 1).max(0) as usize;
+    let capacity = (len - 1) as usize;
     let (copy_len, ok) = if name_bytes.len() > capacity {
         (capacity, false)
     } else {
@@ -1733,7 +1741,12 @@ fn read_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     // `ERROR_LINE_TOO_LONG` on truncation (real `ReadLink` documents no
     // specific code for this, so this reuses the sibling call's own
     // choice rather than inventing a second convention).
-    let capacity = (size - 1).max(0) as usize;
+    if size <= 0 {
+        ctx.dos.set_io_err(crate::dospattern::ERROR_LINE_TOO_LONG);
+        ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
+        return Ok(());
+    }
+    let capacity = (size - 1) as usize;
     let (copy_len, ok) = if target.len() > capacity {
         (capacity, false)
     } else {
@@ -1802,6 +1815,13 @@ fn name_from_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
     let buf_addr = ctx.cpu.data_register(DataRegister(2));
     let cap = ctx.cpu.data_register(DataRegister(3)) as usize;
     let addr = addr_from_bptr(bptr);
+
+    // No room even for the NUL: write nothing rather than one byte past the buffer.
+    if cap == 0 {
+        ctx.dos.set_io_err(crate::dospattern::ERROR_LINE_TOO_LONG);
+        ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
+        return Ok(());
+    }
 
     match ctx.dos.name_from_lock(addr) {
         Ok(path) if path.len() < cap => {
