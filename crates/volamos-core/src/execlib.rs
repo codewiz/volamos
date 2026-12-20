@@ -890,6 +890,26 @@ pub fn begin_open<C: Cpu>(
     Ok(LoadAttempt::Started)
 }
 
+/// Unlinks from `list`, and forgets in `registry`, any node inside the refused
+/// open's block `alloc_addr..alloc_addr + size`: a library whose init
+/// routine called `AddLibrary` on its own base and then returned `NULL`.
+fn forget_refused_base(
+    mem: &mut dyn AddressSpace,
+    registry: &mut crate::dispatch::LibraryRegistry,
+    list: u32,
+    alloc_addr: u32,
+    size: u32,
+) {
+    let end = alloc_addr.wrapping_add(size);
+    while let Some(node) = find_list_node(mem, list, |_, node| node >= alloc_addr && node < end) {
+        crate::execlist::remove_impl(mem, node);
+        if let Some(name) = registry.loaded_library_by_base(node) {
+            let name = name.to_string();
+            registry.unregister_loaded(&name);
+        }
+    }
+}
+
 /// Phase 2 (`library-device-loading-plan.md` §2.1): runs once `initFunc`
 /// has returned (or immediately, for the `initFunc == 0` shortcut) with
 /// `init_result` = what `initFunc` left in `D0` (or, for the shortcut,
@@ -940,7 +960,11 @@ fn after_init<C: Cpu>(
         // `testlib_initfail` fixture) gets the block reclaimed here
         // instead, so neither style of failing library leaks.
         let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, pending.seglist_bptr);
-        if let Some((alloc_addr, _)) = pending.alloc {
+        if let Some((alloc_addr, size)) = pending.alloc {
+            // An init that `AddLibrary`'d its own base before refusing has
+            // left it on the list and in the registry: unlink both before
+            // the block goes, or they point at freed memory.
+            forget_refused_base(ctx.mem, ctx.registry, pending.kind.list(), alloc_addr, size);
             let _ = ctx.heap.free(alloc_addr);
         }
         ctx.cpu
@@ -2446,6 +2470,27 @@ mod tests {
 
     /// A malformed `InitStruct` table must not leak the library's block: a guest
     /// that keeps opening such a library would otherwise exhaust the heap.
+    #[test]
+    fn a_refused_open_forgets_a_base_its_init_added_to_the_list() {
+        let mut mem = FlatMemory::new(0x1000);
+        let mut registry = crate::dispatch::LibraryRegistry::new();
+        // An empty list at 0x100, then a node at 0x400 inside the block
+        // 0x3F0..0x440 and another outside it at 0x800.
+        let list = 0x100;
+        mem.write_u32(list, list + 4);
+        mem.write_u32(list + 4, 0);
+        mem.write_u32(list + 8, list);
+        crate::execlist::add_tail_impl(&mut mem, list, 0x400);
+        crate::execlist::add_tail_impl(&mut mem, list, 0x800);
+        registry.register_loaded("refused.library", 0x400, 0, Some((0x3F0, 0x50)));
+
+        forget_refused_base(&mut mem, &mut registry, list, 0x3F0, 0x50);
+
+        assert!(find_list_node(&mem, list, |_, n| n == 0x400).is_none());
+        assert!(find_list_node(&mem, list, |_, n| n == 0x800).is_some());
+        assert!(registry.loaded_library_by_base(0x400).is_none());
+    }
+
     #[test]
     fn make_library_with_a_bad_structure_table_frees_its_block() {
         let mut mem = FlatMemory::new(0x1000);
