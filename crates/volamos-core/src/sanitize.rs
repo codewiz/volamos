@@ -1862,6 +1862,14 @@ impl ShadowMap {
     /// still proceeds (see this module's "why violations, not panics"
     /// doc).
     ///
+    /// The destination is checked as a write (issue #655): a destination
+    /// byte that is `Unaddressable` (a redzone, a freed block, below the
+    /// stack pointer) reports an `InvalidWrite`, once per contiguous run,
+    /// and stays poisoned instead of taking the source's state; the
+    /// below-SP grace band forgives it as it does an ordinary write. The
+    /// new states are all taken from the sources before any is written,
+    /// so overlapping ranges propagate correctly.
+    ///
     /// Reports at most once per *contiguous* run of `Unaddressable`
     /// source bytes, at the run's first address -- not once per byte.
     /// [`Self::check_read`]'s own "report the first offending byte"
@@ -1874,11 +1882,15 @@ impl ShadowMap {
     /// repeats within one bad region, it doesn't cap the whole call to
     /// one report.
     pub(crate) fn copy_range(&mut self, src: u32, dest: u32, len: u32) {
+        // The source pass: what each destination byte becomes, from the
+        // source's states as they are *before* anything is written (the
+        // ranges may overlap, as with a `memmove`-style `CopyMem`), and the
+        // reports for bad source bytes.
+        let mut new_bytes = Vec::with_capacity(len as usize);
         let mut in_unaddressable_run = false;
         for i in 0..len {
             let s = src.wrapping_add(i);
-            let d = dest.wrapping_add(i);
-            let new_byte = match self.state(s) {
+            new_bytes.push(match self.state(s) {
                 ShadowState::Unaddressable => {
                     let reason = self.poison_reason(s);
                     let within_grace = reason == Some(PoisonReason::BelowStackPointer)
@@ -1897,7 +1909,35 @@ impl ShadowMap {
                     in_unaddressable_run = false;
                     VALID_BYTE
                 }
-            };
+            });
+        }
+        // The destination pass. A byte that is `Unaddressable` (a redzone, a
+        // freed block, below the stack pointer) is a write the program must
+        // not make: it reports an `InvalidWrite`, once per contiguous run
+        // like the source side, and keeps its poison, so the next access to
+        // it is caught too. (This used to overwrite it, which hid every
+        // overflow made through `CopyMem`; issue #655.) The below-SP grace
+        // band forgives the write, as it does for an ordinary one, and the
+        // byte then takes the copied state.
+        let mut in_unaddressable_run = false;
+        for (i, new_byte) in new_bytes.into_iter().enumerate() {
+            let d = dest.wrapping_add(i as u32);
+            if self.state(d) == ShadowState::Unaddressable {
+                let reason = self.poison_reason(d);
+                let within_grace = reason == Some(PoisonReason::BelowStackPointer)
+                    && self.below_sp_violation_is_within_grace_band(d);
+                if within_grace {
+                    in_unaddressable_run = false;
+                } else {
+                    if !in_unaddressable_run {
+                        self.record(d, 1, ViolationKind::InvalidWrite, reason);
+                    }
+                    in_unaddressable_run = true;
+                    continue;
+                }
+            } else {
+                in_unaddressable_run = false;
+            }
             if let Some(slot) = self.slot_mut(d) {
                 *slot = new_byte;
             }
@@ -2767,6 +2807,68 @@ mod tests {
             ShadowState::Valid,
             "the destination still ends up Valid, same as any other write"
         );
+    }
+
+    /// Issue #655: a `CopyMem` whose destination runs into a redzone or a freed
+    /// block is an overflow the sanitizer exists to catch. It reports one
+    /// `InvalidWrite` per run of bad bytes and leaves them poisoned.
+    #[test]
+    fn copy_range_reports_a_destination_in_a_redzone_and_keeps_the_poison() {
+        let mut shadow = ShadowMap::new(64);
+        shadow.mark_valid(0, 8);
+        shadow.mark_valid(16, 4);
+        shadow.mark_unaddressable(20, 8, PoisonReason::Redzone);
+
+        // 8 bytes into a 4-byte block followed by its redzone.
+        shadow.copy_range(0, 16, 8);
+
+        assert_eq!(shadow.violation_count(), 1);
+        let violation = &shadow.violations()[0];
+        assert_eq!(violation.kind, ViolationKind::InvalidWrite);
+        assert_eq!(violation.addr, 20);
+        assert_eq!(violation.reason, Some(PoisonReason::Redzone));
+        assert_eq!(
+            shadow.state(19),
+            ShadowState::Valid,
+            "the block's own bytes"
+        );
+        for addr in 20..24 {
+            assert_eq!(
+                shadow.state(addr),
+                ShadowState::Unaddressable,
+                "the redzone stays poisoned at {addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_range_into_a_freed_block_reports_once_per_run() {
+        let mut shadow = ShadowMap::new(64);
+        shadow.mark_valid(0, 8);
+        shadow.mark_unaddressable(16, 8, PoisonReason::Freed);
+
+        shadow.copy_range(0, 16, 8);
+
+        assert_eq!(shadow.violation_count(), 1, "one run, one report");
+        assert_eq!(shadow.violations()[0].kind, ViolationKind::InvalidWrite);
+        assert_eq!(shadow.violations()[0].reason, Some(PoisonReason::Freed));
+        assert_eq!(shadow.state(16), ShadowState::Unaddressable);
+    }
+
+    /// Overlapping ranges: the destination takes the source's states as they were
+    /// before the copy, not as the copy has already changed them.
+    #[test]
+    fn copy_range_with_overlapping_ranges_uses_the_sources_original_states() {
+        let mut shadow = ShadowMap::new(32);
+        shadow.mark_valid(0, 2);
+        shadow.mark_uninit(2, 2);
+
+        // dest = src + 2, forward-overlapping: [V V U U] -> bytes 2..6.
+        shadow.copy_range(0, 2, 4);
+
+        let states: Vec<_> = (0..6).map(|a| shadow.state(a)).collect();
+        use ShadowState::{Uninit as U, Valid as V};
+        assert_eq!(states, [V, V, V, V, U, U]);
     }
 
     #[test]

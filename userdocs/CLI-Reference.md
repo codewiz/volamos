@@ -1438,6 +1438,12 @@ What it catches:
   `AllocMem`/`AllocVec`/`AllocPooled` block — including the padding
   between the size a program asked for and the 8-byte-rounded size it
   actually got.
+- **Overruns through `CopyMem`/`CopyMemQuick`**, a `memcpy` routed through
+  exec's `CopyMem` being the usual way a C program overflows a block: a copy
+  whose destination runs into a redzone, a freed block or the area below the
+  stack pointer is reported as one invalid write per run of bad bytes, and
+  the bytes stay poisoned (a source that is bad is reported as a read, as
+  before).
 - **Use-after-free**, by poisoning a block on `FreeMem` and holding its
   address out of circulation in a free quarantine, so the bug doesn't
   hide behind an address that happens not to have been reused yet.
