@@ -361,7 +361,9 @@ pub(crate) fn release_and_hand_over<M: AddressSpace>(
     }
 
     let mut granted_shared = false;
-    loop {
+    // Bounded (issue #361): a wait queue the guest has looped back on itself
+    // would otherwise never run empty.
+    for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
         let request = mem.read_u32(sem + SS_WAIT_QUEUE_HEAD);
         if mem.read_u32(request + crate::execlist::LN_SUCC) == 0 {
             break; // empty

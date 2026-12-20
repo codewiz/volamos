@@ -1927,13 +1927,13 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
             .free(stack_block)
             .unwrap_or_else(|e| panic!("exiting task's own stack block: {e}"));
     }
-    ctx.heap
-        .free(name_addr)
-        .unwrap_or_else(|e| panic!("exiting task's own process-name string: {e}"));
+    // These fields are the guest's to change (`ln_Name = "static"` is the usual
+    // way a process renames itself), so the pointers read back here may no
+    // longer name a block of ours: a failed free is not a host invariant
+    // breaking, and must not panic the host.
+    let _ = ctx.heap.free(name_addr);
     if args_addr != 0 {
-        ctx.heap
-            .free(args_addr)
-            .unwrap_or_else(|e| panic!("exiting task's own NP_Arguments copy: {e}"));
+        let _ = ctx.heap.free(args_addr);
     }
     // A process started with its own CLI (`SystemTagList`) owns that
     // struct and its command-name BSTR; one loaded from a seglist owns
@@ -1958,9 +1958,7 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         }
         let name_bstr =
             crate::guestmem::addr_from_bptr(ctx.mem.read_u32(cli + CLI_COMMAND_NAME_OFFSET));
-        ctx.heap
-            .free(name_bstr)
-            .unwrap_or_else(|e| panic!("exiting task's own cli_CommandName: {e}"));
+        let _ = ctx.heap.free(name_bstr);
         // Its other buffers, which `spawn_process` makes, or a `SetPrompt`
         // or `SetCurrentDirName` on a CLI without them does. Not every
         // block is ours to free (a program may have pointed a field at
@@ -1975,9 +1973,7 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
                 let _ = ctx.heap.free(buffer);
             }
         }
-        ctx.heap
-            .free(cli)
-            .unwrap_or_else(|e| panic!("exiting task's own CommandLineInterface: {e}"));
+        let _ = ctx.heap.free(cli);
     }
     // `NP_FreeSeglist`: the seglist is the guest's, so it may already be
     // gone (`UnLoadSeg`'d by the caller, or shared with another child

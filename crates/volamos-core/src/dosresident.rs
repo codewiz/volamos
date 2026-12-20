@@ -65,7 +65,12 @@ pub(crate) fn internal_command_entry(
     seg: u32,
 ) -> Option<u32> {
     let mut next = dos.resident_head;
-    while next != 0 {
+    // Bounded: the entries are guest memory, and a `seg_Next` that loops
+    // back would otherwise hang the host.
+    for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
+        if next == 0 {
+            break;
+        }
         let entry = addr_from_bptr(next);
         if mem.read_u32(entry + SEG_SEG) == seg
             && mem.read_u32(entry + SEG_UC) as i32 == CMD_INTERNAL
@@ -124,7 +129,10 @@ fn find_segment_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     } else {
         ctx.mem.read_u32(start + SEG_NEXT)
     };
-    while next != 0 {
+    for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
+        if next == 0 {
+            break;
+        }
         let seg = addr_from_bptr(next);
         let uc = ctx.mem.read_u32(seg + SEG_UC) as i32;
         if uc_matches(uc, system)
@@ -159,10 +167,17 @@ fn rem_segment_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let target = bptr_from_addr(seg);
     let mut prev: Option<u32> = None;
     let mut cur = ctx.dos.resident_head;
-    while cur != 0 && cur != target {
+    for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
+        if cur == 0 || cur == target {
+            break;
+        }
         let addr = addr_from_bptr(cur);
         prev = Some(addr);
         cur = ctx.mem.read_u32(addr + SEG_NEXT);
+    }
+    // A walk that ran out of steps (a looped list) did not find `seg`.
+    if cur != 0 && cur != target {
+        cur = 0;
     }
     let uc = ctx.mem.read_u32(seg + SEG_UC) as i32;
     if cur == 0 || !(0..=1).contains(&uc) {
@@ -228,6 +243,19 @@ mod tests {
     use crate::memory::FlatMemory;
 
     const RTS: u16 = 0x4E75;
+
+    /// A `seg_Next` that loops back must end the walks, not hang the host.
+    #[test]
+    fn a_looped_resident_list_does_not_hang_the_walks() {
+        let mut mem = FlatMemory::new(0x1000);
+        let mut dos = crate::dosfile::DosState::new(None);
+        // One entry whose `seg_Next` is itself (BPTRs are address / 4).
+        mem.write_u32(0x400 + SEG_NEXT, bptr_from_addr(0x400));
+        mem.write_u32(0x400 + SEG_SEG, 0x1234);
+        mem.write_u32(0x400 + SEG_UC, 1);
+        dos.resident_head = bptr_from_addr(0x400);
+        assert_eq!(internal_command_entry(&mem, &dos, 0x5678), None);
+    }
 
     /// `move.l #imm32,Dn`.
     fn push_move_imm_to_d(words: &mut Vec<u16>, dn: u16, imm: u32) {

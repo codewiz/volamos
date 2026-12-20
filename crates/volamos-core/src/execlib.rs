@@ -519,8 +519,15 @@ fn build_library(
             resident.id_string_ptr,
         );
     }
-    if structure != 0 {
-        init_struct(mem, structure, base, 0).map_err(MakeLibraryError::InitStruct)?;
+    if structure != 0
+        && let Err(e) = init_struct(mem, structure, base, 0)
+    {
+        // The block is not a library yet and nobody holds its address:
+        // without this a guest that keeps opening a library with a
+        // malformed `InitStruct` table leaks one base per open until the
+        // heap is gone.
+        let _ = heap.free(alloc_addr);
+        return Err(MakeLibraryError::InitStruct(e));
     }
     mem.write_u16(base.wrapping_add(LIB_NEGSIZE_OFFSET), negsize as u16);
     mem.write_u16(base.wrapping_add(LIB_POSSIZE_OFFSET), d_size as u16);
@@ -2435,6 +2442,22 @@ mod tests {
 
         put_bytes(&mut mem, 0x100, &[0xB0, 0, 0, 0]);
         assert!(init_struct(&mut mem, 0x100, 0x400, 0).is_err());
+    }
+
+    /// A malformed `InitStruct` table must not leak the library's block: a guest
+    /// that keeps opening such a library would otherwise exhaust the heap.
+    #[test]
+    fn make_library_with_a_bad_structure_table_frees_its_block() {
+        let mut mem = FlatMemory::new(0x1000);
+        let mut heap = GuestHeap::new(0x100, 0x900);
+        let resident = dummy_resident(0x1234, 0);
+        // A source-size nibble of 3 is no valid initializer.
+        put_bytes(&mut mem, 0xF00, &[0xB0, 0, 0, 0]);
+        let before = heap.free_bytes();
+        for _ in 0..8 {
+            assert!(make_library(&mut mem, &mut heap, &resident, 34, 0xF00, &[]).is_err());
+        }
+        assert_eq!(heap.free_bytes(), before);
     }
 
     #[test]

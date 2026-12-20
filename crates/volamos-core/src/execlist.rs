@@ -357,7 +357,12 @@ pub(crate) fn remove_impl<M: AddressSpace + ?Sized>(mem: &mut M, node: u32) {
 /// any other message is left queued.
 pub(crate) fn take_msg_impl<M: AddressSpace>(mem: &mut M, port: u32, msg: u32) -> bool {
     let mut node = mem.read_u32(port + MP_MSGLIST + LH_HEAD);
-    while mem.read_u32(node + LN_SUCC) != 0 {
+    // Bounded like every other walk of a guest list (issue #361): a queue
+    // that loops back on itself must not hang the host.
+    for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
+        if mem.read_u32(node + LN_SUCC) == 0 {
+            break;
+        }
         if node == msg {
             remove_impl(mem, node);
             return true;
