@@ -1,0 +1,222 @@
+/* cpuprobe: records how the CPU it runs on behaves, as one line per test, so the output of a real
+ * Amiga and of volamos (--cpu ...) can be diffed (issue #668).
+ *
+ * Each test is a few raw instruction words run in user mode under a trap catcher. If the CPU takes
+ * an exception, the catcher (exec's tc_TrapCode, entered in supervisor mode with the exception
+ * number pushed on top of the CPU's own stack frame, RKRM Libraries, "Exec Tasks") records the
+ * vector number and the frame, throws the frame away and goes back to user mode after the test. A
+ * test that does not trap reports the registers it left. Instructions are raw words, not
+ * mnemonics, so the result does not depend on what the assembler knows, and an instruction the
+ * running CPU lacks is still run: the trap is the answer.
+ *
+ * Built for the plain 68000 so it runs anywhere. No test writes a vector, a control register or
+ * memory it does not own. Run it from a Shell and redirect the output:
+ *
+ *     cpuprobe >RAM:result.txt
+ *
+ * Boot normally if you want what a program sees, with the CPU library and SetPatch; boot without
+ * them to see the chip itself. The header says which. */
+#include <exec/execbase.h>
+#include <exec/tasks.h>
+#include <proto/exec.h>
+#include <stdio.h>
+#include <string.h>
+
+#define PROBE_VERSION 1
+
+extern struct ExecBase *SysBase;
+
+/* What the catcher leaves behind (all of it written in supervisor mode, read back in user mode). */
+extern volatile long probe_vector;         /* -1: the test ran to its end without an exception */
+extern volatile long probe_bad_format;     /* the frame's format is not one the catcher knows */
+extern volatile long probe_frame_size;     /* bytes the CPU pushed */
+extern volatile unsigned short probe_frame[24]; /* the first 24 words of the frame */
+extern volatile long probe_d0, probe_d1;   /* D0 and D1 after a test that did not trap */
+extern volatile long probe_is_010;         /* set by main: frames carry a format word */
+extern unsigned char probe_scratch[32];    /* what A0 (even) and A1 (odd) point into */
+
+/* probe_run(test): runs `test` with D0 = D1 = 0, A0 = probe_scratch, A1 = probe_scratch + 1. */
+extern void probe_run(void (*test)(void)) __asm__("_probe_run");
+extern void probe_trap(void) __asm__("_probe_trap");
+
+#define TEST(name) extern void name(void) __asm__("_" #name)
+TEST(t_move_from_ccr);
+TEST(t_move_from_sr);
+TEST(t_movec_sfc);
+TEST(t_movec_vbr);
+TEST(t_movec_cacr);
+TEST(t_movec_pcr);
+TEST(t_bkpt);
+TEST(t_extb_l);
+TEST(t_bfextu);
+TEST(t_mulu_l);
+TEST(t_divu_l);
+TEST(t_cmp2_b);
+TEST(t_pack);
+TEST(t_movep_w);
+TEST(t_illegal);
+TEST(t_divu_w_zero);
+TEST(t_chk_w);
+TEST(t_trapv);
+TEST(t_trap0);
+TEST(t_odd_word_read);
+TEST(t_odd_long_read);
+TEST(t_fnop);
+TEST(t_fmovecr);
+TEST(t_fsin);
+
+struct test {
+    const char *name;
+    void (*fn)(void);
+};
+
+static const struct test tests[] = {
+    {"move.w ccr,d0", t_move_from_ccr},
+    {"move.w sr,d0", t_move_from_sr},
+    {"movec sfc,d0", t_movec_sfc},
+    {"movec vbr,d0", t_movec_vbr},
+    {"movec cacr,d0", t_movec_cacr},
+    {"movec pcr,d0", t_movec_pcr},
+    {"bkpt #0", t_bkpt},
+    {"extb.l d0", t_extb_l},
+    {"bfextu d0{0:32},d1", t_bfextu},
+    {"mulu.l d0,d1", t_mulu_l},
+    {"divu.l d0,d1", t_divu_l},
+    {"cmp2.b (a0),d0", t_cmp2_b},
+    {"pack d0,d1,#0", t_pack},
+    {"movep.w d0,0(a0)", t_movep_w},
+    {"illegal", t_illegal},
+    {"divu.w d1,d0 (d1=0)", t_divu_w_zero},
+    {"chk.w d0,d1 (d1=-1)", t_chk_w},
+    {"trapv (v set)", t_trapv},
+    {"trap #0", t_trap0},
+    {"move.w (a1),d0 (odd)", t_odd_word_read},
+    {"move.l (a1),d0 (odd)", t_odd_long_read},
+    {"fnop", t_fnop},
+    {"fmovecr #0,fp0", t_fmovecr},
+    {"fsin fp0", t_fsin},
+};
+
+#define COUNT (sizeof tests / sizeof tests[0])
+
+/* What one test left behind, copied out of the catcher's variables so that nothing is printed
+ * (and no stdio runs) while the trap code is ours. */
+struct record {
+    long vector, bad_format, frame_size, d0, d1;
+    unsigned short frame[24];
+};
+static struct record records[COUNT];
+
+/* A word of the frame that holds an address: shown relative to the test's code or to the scratch
+ * buffer when it lies in either, so two machines print the same thing. */
+static void print_addr(unsigned long a, const struct test *t)
+{
+    unsigned long code = (unsigned long)t->fn, data = (unsigned long)probe_scratch;
+
+    if (a >= code && a < code + 256)
+        printf("code%+ld", (long)(a - code));
+    else if (a >= data && a < data + sizeof probe_scratch)
+        printf("scratch%+ld", (long)(a - data));
+    else
+        printf("%08lx", a);
+}
+
+static unsigned long frame_long(const struct record *r, unsigned word)
+{
+    return ((unsigned long)r->frame[word] << 16) | r->frame[word + 1];
+}
+
+/* What the CPU pushed. SR and PC are in every frame, but not where: a 68000 bus or address error
+ * has a longer one with them at the end. Addresses are shown relative where the layout is known
+ * (the 68000 access address, a 68010 format 8 fault address, a format 2 instruction address); any
+ * other format is printed as raw words, whose addresses are absolute and so differ between
+ * machines. */
+static void print_frame(const struct record *r, const struct test *t)
+{
+    unsigned i, words = (unsigned)r->frame_size / 2;
+
+    printf("trap vector=%ld", r->vector);
+    if (!probe_is_010 && (r->vector == 2 || r->vector == 3)) {
+        /* Only the function code, instruction/not and read/write bits of the status word are
+         * defined; the rest is whatever the bus left. */
+        printf(" status=%02x access=", r->frame[0] & 0x1F);
+        print_addr(frame_long(r, 1), t);
+        printf(" ir=%04x sr=%04x pc=", r->frame[3], r->frame[4]);
+        print_addr(frame_long(r, 5), t);
+        return;
+    }
+    printf(" sr=%04x pc=%+ld", r->frame[0], (long)(frame_long(r, 1) - (unsigned long)t->fn));
+    if (!probe_is_010)
+        return;
+    printf(" format=%x voffset=%03x", r->frame[3] >> 12, r->frame[3] & 0xFFF);
+    if (r->bad_format)
+        printf(" UNKNOWN-FORMAT");
+    if ((r->frame[3] >> 12) == 2 && words >= 6) {
+        printf(" instr=");
+        print_addr(frame_long(r, 4), t);
+        return;
+    }
+    if ((r->frame[3] >> 12) == 8 && words >= 7) {
+        printf(" ssw=%04x fault=", r->frame[4]);
+        print_addr(frame_long(r, 5), t);
+        return;
+    }
+    if (words > 4) {
+        printf(" extra=");
+        for (i = 4; i < words && i < 24; i++)
+            printf("%04x%s", r->frame[i], i + 1 < words ? "." : "");
+    }
+}
+
+static void run_one(unsigned n)
+{
+    struct record *r = &records[n];
+    unsigned i;
+
+    memset(probe_scratch, 0, sizeof probe_scratch);
+    probe_run(tests[n].fn);
+    r->vector = probe_vector;
+    r->bad_format = probe_bad_format;
+    r->frame_size = probe_frame_size;
+    r->d0 = probe_d0;
+    r->d1 = probe_d1;
+    for (i = 0; i < 24; i++)
+        r->frame[i] = probe_frame[i];
+}
+
+static void print_one(unsigned n)
+{
+    const struct record *r = &records[n];
+
+    printf("%s\t", tests[n].name); /* a tab, so a result file splits cleanly */
+    if (r->vector < 0)
+        printf("ok d0=%08lx d1=%08lx", (unsigned long)r->d0, (unsigned long)r->d1);
+    else
+        print_frame(r, &tests[n]);
+    printf("\n");
+}
+
+int main(void)
+{
+    struct Task *me = FindTask(NULL);
+    APTR old_trap = me->tc_TrapCode;
+    unsigned i, attn = SysBase->AttnFlags;
+
+    printf("cpuprobe %d\n", PROBE_VERSION);
+    printf("exec %d.%d\n", SysBase->LibNode.lib_Version, SysBase->LibNode.lib_Revision);
+    printf("attnflags %04x\n", attn);
+    /* AttnFlags bit 0 is the 68010, which has a format word in its frames; every later CPU
+     * sets it as well. Used only to tell the two frame layouts apart. */
+    probe_is_010 = (attn & AFF_68010) != 0;
+    printf("frames %s\n", probe_is_010 ? "format-word" : "68000");
+
+    /* Run everything first and print afterwards, so no stdio and no other code runs while the
+     * trap code is ours. */
+    me->tc_TrapCode = (APTR)probe_trap;
+    for (i = 0; i < COUNT; i++)
+        run_one(i);
+    me->tc_TrapCode = old_trap;
+    for (i = 0; i < COUNT; i++)
+        print_one(i);
+    return 0;
+}

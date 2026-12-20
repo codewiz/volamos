@@ -1,0 +1,87 @@
+# cpuprobe
+
+A program that records how the CPU it runs on behaves, one line per test, so a real Amiga's
+answers and volamos's (`--cpu ...`) can be diffed (issue #668). It is built for the plain 68000 and
+is meant for any Amiga with Kickstart 2.0 or later.
+
+**Status: not yet run on real hardware.** It runs to the end under volamos for every `--cpu`, and
+that is all the tests check; the trap catcher's assumptions about exec (the exception number
+pushed on the CPU's frame, supervisor mode, the frame sizes by format) come from the RKRM and
+have not been confirmed on a machine. A first real result is what this needs.
+
+## Running it on a real Amiga
+
+Copy `cpuprobe` over, and from a Shell:
+
+```
+cpuprobe >RAM:result.txt
+```
+
+then send `result.txt` in (an issue or a PR adding it under `results/`), with what the machine is:
+the model, the accelerator and its CPU and clock, the Kickstart version, and whether the CPU
+library (`68040.library`, `68060.library`) and SetPatch ran. Boot as you normally do for what a
+program sees; boot without the CPU library to see the chip itself. The two differ for the
+instructions the library emulates, and the file says nothing about which you did, so please say.
+Exec itself may also answer before the probe sees anything: Kickstart is believed to emulate
+`move sr,<ea>` in its privilege-violation handler on a 68010 and later, so that line can read `ok`
+on real hardware whatever the chip does, and the 68040 and 68060 libraries may take `movep`,
+`cmp2`, `pack` and the 32-bit multiply and divide as well. `bkpt` starts a breakpoint
+acknowledge cycle on a 68010 and later, whose result depends on the accelerator and the chipset.
+
+It writes no vector, no control register and nothing outside its own buffers, and restores
+`tc_TrapCode` when it ends. It runs in user mode.
+
+## Reading the result
+
+```
+cpuprobe 1
+exec 40.68
+attnflags 0003
+frames format-word
+move.w ccr,d0   ok d0=00000004 d1=00000000
+movec cacr,d0   trap vector=8 sr=0004 pc=+0 format=0 voffset=020
+divu.w d1,d0 (d1=0)   trap vector=5 sr=0004 pc=+6 format=2 voffset=014 instr=code+4
+```
+
+Each test is a few raw instruction words, so the result does not depend on what the assembler knew
+of the CPU. An instruction the CPU lacks is run anyway: the trap is the answer. `ok` lines show
+D0 and D1 after the test; `trap` lines show the exception number exec pushed, then the frame the
+CPU pushed: the status register, the program counter as an offset from the test's code, and on a
+68010 or later the format and vector offset. Addresses are shown relative to the code or the scratch
+buffer where the frame's layout is known (a 68000 bus or address error, a 68010 format 8 frame, a
+format 2 frame), so two machines print the same text; any other format is printed as raw words, which hold absolute
+addresses and so differ between machines. The tab between a test's name and its
+result is a real tab.
+
+`attnflags` is what exec says about the CPU. It is printed, not trusted: the tests are what
+identify the CPU.
+
+## Comparing
+
+```
+./diff_results.py hardware.txt volamos.txt
+```
+
+prints the headers that differ and each test whose line differs, and exits 1 if any test does.
+To get the volamos side for a CPU:
+
+```
+volamos --cpu 68040 cpuprobe > volamos-68040.txt
+```
+
+## Building
+
+```
+./build.sh                       # needs m68k-amigaos-gcc
+```
+
+The binary is committed so that someone with a real Amiga can run it without a toolchain.
+
+## What is not here yet
+
+The first slice: CPU identification by behaviour, the exception frames of the common faults, and
+the instructions a 68060 leaves to its support package. Still to come (see #668): the frames of
+bus and address errors on the 68020 and later, FPU results and FPSR/FPCR flags, MMU and cache
+control registers, a section on instruction timing, and a Kickstart-replacement build for
+questions that need a machine nothing has touched. The tests are listed in `cpuprobe.c` and
+`probe_asm.S`; adding one is a few words of raw instruction and a line in the table.
