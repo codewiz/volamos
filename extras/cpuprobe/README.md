@@ -39,8 +39,8 @@ exec 40.68
 attnflags 0003
 frames format-word
 move.w ccr,d0   ok d0=00000004 d1=00000000
-movec cacr,d0   trap vector=8 sr=0004 pc=+0 format=0 voffset=020
-divu.w d1,d0 (d1=0)   trap vector=5 sr=0004 pc=+6 format=2 voffset=014 instr=code+4
+movec cacr,d0   trap vector=8 sr=0004 pc=code+0 format=0 voffset=020
+divu.w d1,d0 (d1=0)   trap vector=5 sr=0004 pc=code+6 format=2 voffset=014 addr=code+4
 ```
 
 Each test is a few raw instruction words, so the result does not depend on what the assembler knew
@@ -77,11 +77,29 @@ volamos --cpu 68040 cpuprobe > volamos-68040.txt
 
 The binary is committed so that someone with a real Amiga can run it without a toolchain.
 
+## What it tests
+
+60 tests, in the order of the table in `cpuprobe.c`:
+
+- **Which instructions exist:** the ones that arrived with the 68010 (`move from ccr`, `bkpt`,
+  `rtd`, `movec`, `moves`), the 68020 (`extb`, bit fields, 32-bit `mulu`/`divu`, `cmp2`/`chk2`,
+  `pack`, `cas`/`cas2`, `trapcc`), the 68040 (`move16`, `cpusha`) and the 68881/68882/68040/68060
+  FPU, each run so that an absent instruction shows as the exception the CPU takes.
+- **The exception frames** of the common faults: illegal instruction, divide by zero, `chk`,
+  `chk2`, `trapv`, `trapcc`, `trap`, privilege violation, Line-F, and the address error from a
+  `jmp` to an odd address, which gives a different frame on every CPU family.
+- **FPU results**, with every FPU exception disabled: the FPSR condition codes and accrued
+  exceptions, FPIAR, and the result as a 12-byte extended number (`x=`), for arithmetic, compares,
+  rounding, the constant ROM and the transcendentals. The FPU's state is cleared afterwards.
+  A machine without an FPU shows a Line-F trap on each.
+
 ## What is not here yet
 
-The first slice: CPU identification by behaviour, the exception frames of the common faults, and
-the instructions a 68060 leaves to its support package. Still to come (see #668): the frames of
-bus and address errors on the 68020 and later, FPU results and FPSR/FPCR flags, MMU and cache
-control registers, a section on instruction timing, and a Kickstart-replacement build for
-questions that need a machine nothing has touched. The tests are listed in `cpuprobe.c` and
-`probe_asm.S`; adding one is a few words of raw instruction and a line in the table.
+Still to come (see #668): the register reads that need supervisor mode (VBR, CACR, PCR and the
+MMU registers, which need `Supervisor()` and a catcher that resumes inside it), a single-step
+trace frame, tests with FPU exceptions enabled (they need to know exec routes vectors 48-63 to the
+task's trap code, so the first thing to find out on real hardware is whether it does), packed
+decimal and denormal operands (which a bare 68040 or 68060 leaves to its library), a section on
+instruction timing, and a Kickstart-replacement build for questions that need a machine nothing has
+touched. Adding a test is a few words of raw instruction and a line in the table; add its mnemonic and
+words to `check_encodings.py`, which checks the words against the toolchain's assembler.

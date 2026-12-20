@@ -33,7 +33,12 @@ extern volatile long probe_frame_size;     /* bytes the CPU pushed */
 extern volatile unsigned short probe_frame[24]; /* the first 24 words of the frame */
 extern volatile long probe_d0, probe_d1;   /* D0 and D1 after a test that did not trap */
 extern volatile long probe_is_010;         /* set by main: frames carry a format word */
-extern unsigned char probe_scratch[32];    /* what A0 (even) and A1 (odd) point into */
+/* What A0 (aligned to 16, for MOVE16) and A1 (odd) point into: 32 bytes inside a larger buffer,
+ * since a hunk's BSS is only longword aligned. */
+static unsigned char probe_scratch_raw[48];
+unsigned char *probe_scratch_ptr __asm__("_probe_scratch_ptr");
+#define probe_scratch probe_scratch_ptr
+#define SCRATCH_SIZE 32
 
 /* probe_run(test): runs `test` with D0 = D1 = 0, A0 = probe_scratch, A1 = probe_scratch + 1. */
 extern void probe_run(void (*test)(void)) __asm__("_probe_run");
@@ -64,11 +69,57 @@ TEST(t_odd_long_read);
 TEST(t_fnop);
 TEST(t_fmovecr);
 TEST(t_fsin);
+TEST(t_jmp_odd);
+TEST(t_trapeq);
+TEST(t_trapeq_w);
+TEST(t_trapf);
+TEST(t_rtd);
+TEST(t_chk2_l);
+TEST(t_divs_l_overflow);
+TEST(t_divu_l_zero);
+TEST(t_divs_l_64);
+TEST(t_mulu_l_64);
+TEST(t_cas_w_odd);
+TEST(t_cas2_l);
+TEST(t_moves_l);
+TEST(t_pflusha);
+TEST(t_cpusha);
+TEST(t_move16);
+TEST(t_fadd);
+TEST(t_fdiv_zero);
+TEST(t_fsqrt_neg);
+TEST(t_fcmp);
+TEST(t_fcmp_nan);
+TEST(t_ftst_neg_zero);
+TEST(t_fint);
+TEST(t_fintrz);
+TEST(t_fmovecr_pi);
+TEST(t_fmovecr_e);
+TEST(t_fmovecr_zero);
+TEST(t_fmovecr_one);
+TEST(t_fmovecr_ten);
+TEST(t_fsin_x);
+TEST(t_fetoxm1);
+TEST(t_flognp1);
+TEST(t_fscale);
+TEST(t_frem);
+TEST(t_fmod);
+TEST(t_fgetexp);
+
+/* How a test's result is shown. */
+enum { PLAIN, FP };
 
 struct test {
     const char *name;
     void (*fn)(void);
+    int kind;                    /* FP: D0 is FPSR, D1 FPIAR, and the scratch holds FP0 */
+    const unsigned char *init;   /* copied to the start of the scratch buffer first */
+    unsigned init_len;
+    unsigned show;               /* scratch bytes to print after an ok result */
 };
+
+static const unsigned char bounds_1_2[] = {0, 0, 0, 1, 0, 0, 0, 2};
+static const unsigned char pattern16[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
 
 static const struct test tests[] = {
     {"move.w ccr,d0", t_move_from_ccr},
@@ -95,6 +146,42 @@ static const struct test tests[] = {
     {"fnop", t_fnop},
     {"fmovecr #0,fp0", t_fmovecr},
     {"fsin fp0", t_fsin},
+    {"jmp (a1) (odd)", t_jmp_odd, PLAIN, 0, 0, 0},
+    {"trapeq (z set)", t_trapeq, PLAIN, 0, 0, 0},
+    {"trapeq.w #$1234 (z set)", t_trapeq_w, PLAIN, 0, 0, 0},
+    {"trapf", t_trapf, PLAIN, 0, 0, 0},
+    {"rtd #4", t_rtd, PLAIN, 0, 0, 0},
+    {"chk2.l (a0),d0 (0 < 1)", t_chk2_l, PLAIN, bounds_1_2, sizeof bounds_1_2, 0},
+    {"divs.l d0,d1 (overflow), trapv", t_divs_l_overflow, PLAIN, 0, 0, 0},
+    {"divu.l d0,d1 (d0=0)", t_divu_l_zero, PLAIN, 0, 0, 0},
+    {"divs.l d0,d2:d1 (64/32)", t_divs_l_64, PLAIN, 0, 0, 0},
+    {"mulu.l d0,d2:d1 (64 bit)", t_mulu_l_64, PLAIN, 0, 0, 0},
+    {"cas.w d0,d1,(a1) (odd)", t_cas_w_odd, PLAIN, 0, 0, 4},
+    {"cas2.l d0:d1,d2:d3,(a0):(a2)", t_cas2_l, PLAIN, 0, 0, 12},
+    {"moves.l (a0),d0", t_moves_l, PLAIN, 0, 0, 0},
+    {"pflusha", t_pflusha, PLAIN, 0, 0, 0},
+    {"cpusha dc", t_cpusha, PLAIN, 0, 0, 0},
+    {"move16 (a0)+,(a1)+", t_move16, PLAIN, pattern16, sizeof pattern16, 32},
+    {"fadd.x 1+2", t_fadd, FP, 0, 0, 0},
+    {"fdiv.x 1/0", t_fdiv_zero, FP, 0, 0, 0},
+    {"fsqrt.x -1", t_fsqrt_neg, FP, 0, 0, 0},
+    {"fcmp.x 1:2", t_fcmp, FP, 0, 0, 0},
+    {"fcmp.x nan:1", t_fcmp_nan, FP, 0, 0, 0},
+    {"ftst.x -0", t_ftst_neg_zero, FP, 0, 0, 0},
+    {"fint.x 2.5", t_fint, FP, 0, 0, 0},
+    {"fintrz.x -2.5", t_fintrz, FP, 0, 0, 0},
+    {"fmovecr #$00 (pi)", t_fmovecr_pi, FP, 0, 0, 0},
+    {"fmovecr #$0c (e)", t_fmovecr_e, FP, 0, 0, 0},
+    {"fmovecr #$0f (0)", t_fmovecr_zero, FP, 0, 0, 0},
+    {"fmovecr #$32 (1)", t_fmovecr_one, FP, 0, 0, 0},
+    {"fmovecr #$33 (10)", t_fmovecr_ten, FP, 0, 0, 0},
+    {"fsin.x 1", t_fsin_x, FP, 0, 0, 0},
+    {"fetoxm1.x 1", t_fetoxm1, FP, 0, 0, 0},
+    {"flognp1.x 1", t_flognp1, FP, 0, 0, 0},
+    {"fscale.x 1 by 2", t_fscale, FP, 0, 0, 0},
+    {"frem.x 2.5 rem 2", t_frem, FP, 0, 0, 0},
+    {"fmod.x 2.5 mod 2", t_fmod, FP, 0, 0, 0},
+    {"fgetexp.x 2.5", t_fgetexp, FP, 0, 0, 0},
 };
 
 #define COUNT (sizeof tests / sizeof tests[0])
@@ -104,6 +191,7 @@ static const struct test tests[] = {
 struct record {
     long vector, bad_format, frame_size, d0, d1;
     unsigned short frame[24];
+    unsigned char scratch[SCRATCH_SIZE];
 };
 static struct record records[COUNT];
 
@@ -115,7 +203,7 @@ static void print_addr(unsigned long a, const struct test *t)
 
     if (a >= code && a < code + 256)
         printf("code%+ld", (long)(a - code));
-    else if (a >= data && a < data + sizeof probe_scratch)
+    else if (a >= data && a < data + SCRATCH_SIZE)
         printf("scratch%+ld", (long)(a - data));
     else
         printf("%08lx", a);
@@ -145,15 +233,25 @@ static void print_frame(const struct record *r, const struct test *t)
         print_addr(frame_long(r, 5), t);
         return;
     }
-    printf(" sr=%04x pc=%+ld", r->frame[0], (long)(frame_long(r, 1) - (unsigned long)t->fn));
+    printf(" sr=%04x pc=", r->frame[0]);
+    print_addr(frame_long(r, 1), t);
     if (!probe_is_010)
         return;
     printf(" format=%x voffset=%03x", r->frame[3] >> 12, r->frame[3] & 0xFFF);
     if (r->bad_format)
         printf(" UNKNOWN-FORMAT");
     if ((r->frame[3] >> 12) == 2 && words >= 6) {
-        printf(" instr=");
+        /* The address of the instruction that trapped, or of the fault for an 040/060 address
+         * error. */
+        printf(" addr=");
         print_addr(frame_long(r, 4), t);
+        return;
+    }
+    if (((r->frame[3] >> 12) == 0xA || (r->frame[3] >> 12) == 0xB) && words >= 10) {
+        /* 68020/030 short and long bus-fault frames: the special status word at offset $A and
+         * the fault address at $10. */
+        printf(" ssw=%04x fault=", r->frame[5]);
+        print_addr(frame_long(r, 8), t);
         return;
     }
     if ((r->frame[3] >> 12) == 8 && words >= 7) {
@@ -173,7 +271,9 @@ static void run_one(unsigned n)
     struct record *r = &records[n];
     unsigned i;
 
-    memset(probe_scratch, 0, sizeof probe_scratch);
+    memset(probe_scratch, 0, SCRATCH_SIZE);
+    if (tests[n].init)
+        memcpy(probe_scratch, tests[n].init, tests[n].init_len);
     probe_run(tests[n].fn);
     r->vector = probe_vector;
     r->bad_format = probe_bad_format;
@@ -182,6 +282,17 @@ static void run_one(unsigned n)
     r->d1 = probe_d1;
     for (i = 0; i < 24; i++)
         r->frame[i] = probe_frame[i];
+    for (i = 0; i < sizeof r->scratch; i++)
+        r->scratch[i] = probe_scratch[i];
+}
+
+static void print_scratch(const struct record *r, unsigned bytes)
+{
+    unsigned i;
+
+    printf(" x=");
+    for (i = 0; i < bytes && i < sizeof r->scratch; i++)
+        printf("%02x%s", r->scratch[i], (i & 3) == 3 && i + 1 < bytes ? "." : "");
 }
 
 static void print_one(unsigned n)
@@ -189,10 +300,17 @@ static void print_one(unsigned n)
     const struct record *r = &records[n];
 
     printf("%s\t", tests[n].name); /* a tab, so a result file splits cleanly */
-    if (r->vector < 0)
+    if (r->vector < 0 && tests[n].kind == FP) {
+        printf("ok fpsr=%08lx fpiar=", (unsigned long)r->d0);
+        print_addr((unsigned long)r->d1, &tests[n]);
+        print_scratch(r, 12);
+    } else if (r->vector < 0) {
         printf("ok d0=%08lx d1=%08lx", (unsigned long)r->d0, (unsigned long)r->d1);
-    else
+        if (tests[n].show)
+            print_scratch(r, tests[n].show);
+    } else {
         print_frame(r, &tests[n]);
+    }
     printf("\n");
 }
 
@@ -202,6 +320,7 @@ int main(void)
     APTR old_trap = me->tc_TrapCode;
     unsigned i, attn = SysBase->AttnFlags;
 
+    probe_scratch = (unsigned char *)(((unsigned long)probe_scratch_raw + 15) & ~15UL);
     printf("cpuprobe %d\n", PROBE_VERSION);
     printf("exec %d.%d\n", SysBase->LibNode.lib_Version, SysBase->LibNode.lib_Revision);
     printf("attnflags %04x\n", attn);

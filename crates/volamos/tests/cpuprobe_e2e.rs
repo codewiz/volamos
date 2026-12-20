@@ -42,7 +42,7 @@ fn every_cpu_runs_every_test_and_the_rows_that_hold_on_any_680x0_do() {
         let lines = probe(cpu, None);
         assert_eq!(lines[0], "cpuprobe 1", "--cpu {cpu}");
         let tests = lines.iter().filter(|l| l.contains('\t')).count();
-        assert_eq!(tests, 24, "--cpu {cpu}: {lines:#?}");
+        assert_eq!(tests, 60, "--cpu {cpu}: {lines:#?}");
         // Exceptions every CPU takes, with their vector numbers.
         assert!(result(&lines, "illegal").starts_with("trap vector=4 "));
         assert!(result(&lines, "divu.w d1,d0 (d1=0)").starts_with("trap vector=5 "));
@@ -79,4 +79,22 @@ fn the_68060_leaves_movep_to_its_support_package() {
             .iter()
             .any(|l| l.starts_with("movep.w d0,0(a0)\tok "))
     );
+}
+
+#[test]
+fn the_fpu_tests_give_the_results_every_fpu_gives_and_a_missing_fpu_traps_in_line_f() {
+    // 1 + 2 = 3 and 1 / 0 = infinity with the divide-by-zero flag, in extended precision.
+    let with_fpu = probe("68040", None);
+    assert!(result(&with_fpu, "fadd.x 1+2").contains(" x=40000000.c0000000.00000000"));
+    let div = result(&with_fpu, "fdiv.x 1/0");
+    assert!(div.contains(" x=7fff0000.00000000.00000000"), "{div}");
+    let fpsr = u32::from_str_radix(&div["ok fpsr=".len().."ok fpsr=".len() + 8], 16).unwrap();
+    assert_ne!(fpsr & 0x0000_0400, 0, "DZ status bit: {div}");
+    // No FPU: every FPU test is a Line-F trap on the instruction itself.
+    let without = probe("68020", None);
+    assert!(result(&without, "fadd.x 1+2").starts_with("trap vector=11 "));
+    // The 68020 and later take TRAPcc and CHK2; a 68000 finds them illegal.
+    assert!(result(&without, "trapf").starts_with("ok "));
+    assert!(result(&without, "chk2.l (a0),d0 (0 < 1)").starts_with("trap vector=6 "));
+    assert!(result(&probe("68000", None), "trapf").starts_with("trap vector=4 "));
 }
