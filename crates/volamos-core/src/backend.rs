@@ -906,7 +906,12 @@ impl M68kCpu {
             && !mem.has_store_ports()
             && self.profiler.is_none()
         {
-            u32::MAX
+            // Not `u32::MAX`: with no run limit to cut a batch short, a jump to
+            // unmapped memory would execute its zero words (`ORI.B #0,D0`) for
+            // billions of instructions -- about 20 s -- and wrap into low memory
+            // before the mapped-PC check above ran again. The PC is checked every
+            // `LIMIT_CHECK_BATCH` instructions instead (issue #655).
+            LIMIT_CHECK_BATCH
         } else {
             1
         };
