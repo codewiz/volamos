@@ -932,21 +932,33 @@ impl DosState {
         Ok(target.to_string_lossy().into_owned().into_bytes())
     }
 
-    /// `NameFromLock(lock)`: the absolute Amiga path that produced
-    /// `lock` (`lock == 0` resolves to the literal string `"SYS:"`,
-    /// matching the RKRM's own documented quirk for the `ZERO` lock --
-    /// see the module docs). Fails with [`ERROR_INVALID_LOCK`] if
-    /// `addr != 0` isn't a currently-open lock.
+    /// The name AmigaDOS gives an object reached as `amiga_path`, for
+    /// `NameFromLock` and `NameFromFH`: its absolute name on its volume.
+    /// A path through an assign (`C:`, `PROGDIR:`) is named from the host
+    /// volume holding `host_path` (`SYS:C`). A path that starts with a
+    /// volume keeps it, so two volumes over the same host directory stay
+    /// apart, and so does an object outside every host volume, such as
+    /// one on a mounted disk image or a generated file.
+    pub(crate) fn name_on_volume(&self, amiga_path: &str, host_path: &Path) -> String {
+        let leading = amiga_path.split_once(':').map_or("", |(name, _)| name);
+        self.vfs
+            .as_ref()
+            .filter(|vfs| vfs.is_assign_name(leading))
+            .and_then(|vfs| vfs.amiga_path_for_host_dir(host_path))
+            .unwrap_or_else(|| amiga_path.to_string())
+    }
+
+    /// `NameFromLock(lock)`: the object's absolute name on its volume (see
+    /// [`Self::name_on_volume`]). `lock == 0` resolves to the literal
+    /// string `"SYS:"`, matching the RKRM's own documented quirk for the
+    /// `ZERO` lock -- see the module docs. Fails with
+    /// [`ERROR_INVALID_LOCK`] if `addr != 0` isn't a currently-open lock.
     pub fn name_from_lock(&self, addr: u32) -> Result<String, i32> {
         if addr == 0 {
             return Ok("SYS:".to_string());
         }
-        Ok(self
-            .locks
-            .get(&addr)
-            .ok_or(ERROR_INVALID_LOCK)?
-            .amiga_path
-            .clone())
+        let entry = self.locks.get(&addr).ok_or(ERROR_INVALID_LOCK)?;
+        Ok(self.name_on_volume(&entry.amiga_path, &entry.host_path))
     }
 
     /// `ParentDir(lock)`: a [`SHARED_LOCK`] on the parent directory of
@@ -2457,6 +2469,106 @@ mod tests {
         let bptr = dos.lock(&mut heap, &mut mem, "work", SHARED_LOCK).unwrap();
         let addr = addr_from_bptr(bptr);
         assert_eq!(dos.name_from_lock(addr).unwrap(), "SYS:work");
+    }
+
+    #[test]
+    fn name_from_lock_and_fh_name_an_object_through_an_assign_from_its_volume() {
+        let tmp = TempDir::new("namefromlock-assign");
+        let (sys, ram) = (tmp.path().join("sys"), tmp.path().join("ram"));
+        fs::create_dir_all(sys.join("work/sub")).unwrap();
+        fs::write(sys.join("work/file.txt"), b"x").unwrap();
+        fs::create_dir_all(ram.join("T")).unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x8000);
+        let mut mem = FlatMemory::new(0x8000);
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![
+                ("SYS".to_string(), sys.clone()),
+                ("RAM".to_string(), ram.clone()),
+            ],
+            assigns: vec![
+                ("MYDIR".to_string(), vec!["SYS:work".to_string()]),
+                ("TMP".to_string(), vec!["RAM:T".to_string()]),
+            ],
+            auto_assign_root: None,
+            cwd: "SYS:".to_string(),
+            ..Default::default()
+        })
+        .expect("build vfs");
+        let mut dos = DosState::new(Some(vfs));
+        for (name, want) in [
+            ("MYDIR:", "SYS:work"),
+            ("MYDIR:sub", "SYS:work/sub"),
+            ("MYDIR:file.txt", "SYS:work/file.txt"),
+            ("TMP:", "RAM:T"),
+        ] {
+            let bptr = dos.lock(&mut heap, &mut mem, name, SHARED_LOCK).unwrap();
+            assert_eq!(
+                dos.name_from_lock(addr_from_bptr(bptr)).unwrap(),
+                want,
+                "{name}"
+            );
+        }
+        let fh = dos
+            .open(&mut heap, &mut mem, "MYDIR:file.txt", MODE_OLDFILE)
+            .unwrap();
+        assert_eq!(
+            dos.name_from_fh(addr_from_bptr(fh)).unwrap(),
+            "SYS:work/file.txt"
+        );
+    }
+
+    /// A path that starts with a volume keeps it, also when another volume
+    /// has the same host root.
+    #[test]
+    fn name_from_lock_keeps_the_volume_a_lock_was_taken_on() {
+        let tmp = TempDir::new("namefromlock-two-volumes");
+        fs::create_dir(tmp.path().join("work")).unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![
+                ("SYS".to_string(), tmp.path().to_path_buf()),
+                ("WORK".to_string(), tmp.path().to_path_buf()),
+            ],
+            auto_assign_root: None,
+            cwd: "SYS:".to_string(),
+            ..Default::default()
+        })
+        .expect("build vfs");
+        let mut dos = DosState::new(Some(vfs));
+        for name in ["SYS:work", "WORK:work"] {
+            let bptr = dos.lock(&mut heap, &mut mem, name, SHARED_LOCK).unwrap();
+            assert_eq!(dos.name_from_lock(addr_from_bptr(bptr)).unwrap(), name);
+        }
+    }
+
+    /// An object outside every host volume, here a generated file reached
+    /// through an assign, keeps the path it was locked with.
+    #[test]
+    fn name_from_lock_keeps_the_path_of_a_lock_outside_every_volume() {
+        let tmp = TempDir::new("namefromlock-virtual");
+        fs::create_dir_all(tmp.path().join("Devs")).unwrap();
+        let generated =
+            crate::vfs::write_virtual_files(&[("DEVS:AudioModes/VOLAMOS", b"mode".as_slice())])
+                .unwrap();
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![("SYS".to_string(), tmp.path().to_path_buf())],
+            assigns: vec![("DEVS".to_string(), vec!["SYS:Devs".to_string()])],
+            cwd: "SYS:".to_string(),
+            virtual_files: generated.files.clone(),
+            ..Default::default()
+        })
+        .expect("build vfs");
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs));
+        let bptr = dos
+            .lock(&mut heap, &mut mem, "DEVS:AudioModes/VOLAMOS", SHARED_LOCK)
+            .unwrap();
+        assert_eq!(
+            dos.name_from_lock(addr_from_bptr(bptr)).unwrap(),
+            "DEVS:AudioModes/VOLAMOS"
+        );
     }
 
     #[test]

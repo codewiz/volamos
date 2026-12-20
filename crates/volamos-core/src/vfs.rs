@@ -569,8 +569,12 @@ pub struct Vfs {
     /// when this `Vfs` was built, each with its canonical form once that
     /// can be had: a lazy default volume's directory may not exist until
     /// first use, so it is looked for again until it does (see
-    /// [`Self::read_only_root`]).
+    /// [`Self::canonical_root`]).
     read_only_roots: Vec<(PathBuf, std::sync::OnceLock<PathBuf>)>,
+    /// The host roots of [`VfsConfig::volumes`], in the same order, with
+    /// their canonical forms cached the same way, for
+    /// [`Self::amiga_path_for_host_dir`].
+    volume_roots: Vec<(PathBuf, std::sync::OnceLock<PathBuf>)>,
     /// The names of the volumes held in disk images (issue #461), which
     /// [`crate::dosdev`] serves and this must not: see
     /// [`Self::set_device_volumes`].
@@ -584,9 +588,15 @@ impl Vfs {
     /// Build a `Vfs` from a config, validating that `cwd` resolves, and
     /// that every [`VfsConfig::read_only`] name does.
     pub fn new(config: VfsConfig) -> Result<Self, VfsError> {
+        let volume_roots = config
+            .volumes
+            .iter()
+            .map(|(_, root)| (root.clone(), std::sync::OnceLock::new()))
+            .collect();
         let mut vfs = Vfs {
             config,
             read_only_roots: Vec::new(),
+            volume_roots,
             device_volumes: Vec::new(),
             cwd_on_device: false,
         };
@@ -649,7 +659,7 @@ impl Vfs {
         let entry = canonical_entry(host_path);
         let target = fs::canonicalize(host_path).ok();
         self.read_only_roots.iter().any(|root| {
-            let root = self.read_only_root(root);
+            let root = self.canonical_root(root);
             entry.starts_with(root.as_ref())
                 || target
                     .as_ref()
@@ -671,7 +681,7 @@ impl Vfs {
         }
         let entry = canonical_entry(host_path);
         if self.read_only_roots.iter().any(|root| {
-            let root = self.read_only_root(root);
+            let root = self.canonical_root(root);
             entry.starts_with(root.as_ref()) || root.starts_with(&entry)
         }) {
             return Err(VfsError::ReadOnly {
@@ -690,8 +700,9 @@ impl Vfs {
             .find(|(vol, _)| vol.eq_ignore_ascii_case(name))
     }
 
-    /// A read-only root's canonical host path, cached once it exists.
-    /// The root as configured keeps the assign's own spelling, so on a
+    /// A root's canonical host path, cached once it exists: a read-only
+    /// root, or a volume's. The root as configured keeps the assign's own
+    /// spelling, so on a
     /// case-sensitive host it is first matched to the directory's real
     /// name, as path resolution would (`LIBS: -> SYS:libs` finding
     /// `SYS/Libs`). Until it exists it is canonicalized as far as it
@@ -700,7 +711,7 @@ impl Vfs {
     /// `/private/var`). That costs a directory listing per missing
     /// component on each check -- only for a root that doesn't exist yet,
     /// and only on a host where the exact spelling is missing.
-    fn read_only_root<'a>(
+    fn canonical_root<'a>(
         &self,
         (root, canonical): &'a (PathBuf, std::sync::OnceLock<PathBuf>),
     ) -> std::borrow::Cow<'a, Path> {
@@ -731,10 +742,11 @@ impl Vfs {
     /// host path at all); the *longest* matching root wins, so a
     /// directory under a more specific volume mapping isn't
     /// mis-attributed to a broader one that happens to also contain
-    /// it. Paths are canonicalized before comparing (falling back to
-    /// the as-given path if canonicalization fails, e.g. it doesn't
-    /// exist) so relative `-V`/program-path arguments and `..`
-    /// components don't defeat the prefix match.
+    /// it. Paths are canonicalized before comparing (`dir` falling back to
+    /// the as-given path if canonicalization fails, e.g. it doesn't exist;
+    /// the roots cached by [`Self::canonical_root`]) so relative
+    /// `-V`/program-path arguments and `..` components don't defeat the
+    /// prefix match.
     ///
     /// Added for `PROGDIR:` (issue #17): the launched binary's own
     /// containing directory is a host path (`<program>` on the CLI is
@@ -746,9 +758,9 @@ impl Vfs {
     pub fn amiga_path_for_host_dir(&self, dir: &Path) -> Option<String> {
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         let mut best: Option<(&str, PathBuf, usize)> = None;
-        for (name, root) in &self.config.volumes {
-            let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            if let Ok(rel) = dir.strip_prefix(&root_canon) {
+        for ((name, _), root) in self.config.volumes.iter().zip(&self.volume_roots) {
+            let root_canon = self.canonical_root(root);
+            if let Ok(rel) = dir.strip_prefix(root_canon.as_ref()) {
                 let depth = root_canon.components().count();
                 if best.as_ref().is_none_or(|(_, _, d)| depth > *d) {
                     best = Some((name, rel.to_path_buf(), depth));

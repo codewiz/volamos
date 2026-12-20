@@ -1588,14 +1588,18 @@ impl DosState {
         true
     }
 
-    /// `NameFromFH`: the normalized Amiga path `addr`'s handle was
-    /// opened from (recorded on it by [`Self::open`]). Fails with
+    /// `NameFromFH`: the file's absolute name on its volume, as
+    /// `NameFromLock` gives it (see [`Self::name_on_volume`]). Fails with
     /// [`ERROR_INVALID_LOCK`] for an unknown handle, or
     /// [`ERROR_ACTION_NOT_KNOWN`] for the `Input()`/`Output()` default
     /// handles (stdin/stdout aren't Amiga path-backed objects at all).
     pub fn name_from_fh(&self, addr: u32) -> Result<String, i32> {
         match self.handles.get(&addr) {
-            Some(HostHandle::HostFile { amiga_path, .. }) => Ok(amiga_path.clone()),
+            Some(HostHandle::HostFile {
+                amiga_path,
+                host_path,
+                ..
+            }) => Ok(self.name_on_volume(amiga_path, host_path)),
             Some(HostHandle::Device { path, .. }) => Ok(path.clone()),
             Some(HostHandle::Stdin)
             | Some(HostHandle::Stdout)
