@@ -14,19 +14,88 @@
  *
  *     cpuprobe >RAM:result.txt
  *     cpuprobe RAM:result.txt
+ *     cpuprobe -s RAM:result.txt      also send each result to the serial port as it is made
+ *
+ * The results are printed after all the tests have run, so a crash or a hang part way loses them.
+ * With -s (or -sBAUD, default 9600, 8N1) each result is also written to the serial port straight
+ * after its test, by poking Paula, with no OS calls, so what was sent survives whatever the test
+ * did. "# running NAME" goes out first, so the last one seen names the test that hung. Lines that
+ * start with # are not results. It takes the serial port over without asking serial.device.
  *
  * Boot normally if you want what a program sees, with the CPU library and SetPatch; boot without
  * them to see the chip itself. The header says which. */
 #include <exec/execbase.h>
 #include <exec/tasks.h>
 #include <proto/exec.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define PROBE_VERSION 1
 
 /* Where the result goes: stdout, or the file named on the command line. */
 static FILE *out;
+
+/* The serial port, driven through Paula's registers so that nothing here can be disturbed by a
+ * test, nor disturb one. SERDATR bit 13 is "transmit buffer empty", bit 12 "shift register empty". */
+#define SERDATR (*(volatile unsigned short *)0xDFF018)
+#define SERDAT (*(volatile unsigned short *)0xDFF030)
+#define SERPER (*(volatile unsigned short *)0xDFF032)
+#define TBE 0x2000
+#define TSRE 0x1000
+/* Many seconds even on a fast CPU, far longer than a character takes at 300 baud (33 ms). */
+#define SPIN_LIMIT 20000000UL
+static int serial_on, serial_failed;
+static int to_serial; /* outf goes to the serial port instead of `out` */
+
+static void serial_putc(unsigned char c)
+{
+    unsigned long spin;
+
+    if (!serial_on)
+        return;
+    for (spin = 0; !(SERDATR & TBE); spin++)
+        if (spin > SPIN_LIMIT) { /* no Paula answering: give up rather than hang */
+            serial_on = 0;
+            serial_failed = 1;
+            return;
+        }
+    SERDAT = 0x100 | c; /* bit 8 is the stop bit; 8 data bits, no parity */
+}
+
+static void serial_flush(void)
+{
+    unsigned long spin;
+
+    for (spin = 0; serial_on && !(SERDATR & TSRE) && spin < SPIN_LIMIT; spin++)
+        ;
+}
+
+static void serial_open(unsigned long baud)
+{
+    /* the colour clock is five times the EClock, which is what the system exposes */
+    SERPER = (unsigned short)((SysBase->ex_EClockFrequency * 5UL) / baud - 1);
+    serial_on = 1;
+}
+
+/* All output goes through here: to the file/stdout, or (to_serial) only to the serial port. */
+static void outf(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    const char *p;
+
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (!to_serial) {
+        fputs(buf, out);
+        return;
+    }
+    for (p = buf; *p; p++)
+        serial_putc((unsigned char)*p);
+}
 
 extern struct ExecBase *SysBase;
 
@@ -207,11 +276,11 @@ static void print_addr(unsigned long a, const struct test *t)
     unsigned long code = (unsigned long)t->fn, data = (unsigned long)probe_scratch;
 
     if (a >= code && a < code + 256)
-        fprintf(out, "code%+ld", (long)(a - code));
+        outf("code%+ld", (long)(a - code));
     else if (a >= data && a < data + SCRATCH_SIZE)
-        fprintf(out, "scratch%+ld", (long)(a - data));
+        outf("scratch%+ld", (long)(a - data));
     else
-        fprintf(out, "%08lx", a);
+        outf("%08lx", a);
 }
 
 static unsigned long frame_long(const struct record *r, unsigned word)
@@ -228,64 +297,68 @@ static void print_frame(const struct record *r, const struct test *t, unsigned u
 {
     unsigned i, words = (unsigned)r->frame_size / 2;
 
-    fprintf(out, "trap vector=%ld", r->vector);
+    outf("trap vector=%ld", r->vector);
     if (!probe_is_010 && (r->vector == 2 || r->vector == 3)) {
         /* Only the function code, instruction/not and read/write bits of the status word are
          * defined; the rest is whatever the bus left. */
-        fprintf(out, " status=%02x access=", r->frame[0] & 0x1F);
+        outf(" status=%02x access=", r->frame[0] & 0x1F);
         print_addr(frame_long(r, 1), t);
-        fprintf(out, " ir=%04x sr=%04x pc=", r->frame[3], r->frame[4]);
+        outf(" ir=%04x sr=%04x pc=", r->frame[3], r->frame[4]);
         print_addr(frame_long(r, 5), t);
         return;
     }
-    fprintf(out, " sr=%04x pc=", r->frame[0] & ~undef_sr);
+    outf(" sr=%04x pc=", r->frame[0] & ~undef_sr);
     print_addr(frame_long(r, 1), t);
     if (!probe_is_010)
         return;
-    fprintf(out, " format=%x voffset=%03x", r->frame[3] >> 12, r->frame[3] & 0xFFF);
+    outf(" format=%x voffset=%03x", r->frame[3] >> 12, r->frame[3] & 0xFFF);
     if (r->bad_format)
-        fprintf(out, " UNKNOWN-FORMAT");
+        outf(" UNKNOWN-FORMAT");
     if ((r->frame[3] >> 12) == 2 && words >= 6) {
         /* The address of the instruction that trapped, or of the fault for an 040/060 address
          * error. */
-        fprintf(out, " addr=");
+        outf(" addr=");
         print_addr(frame_long(r, 4), t);
         return;
     }
     if (((r->frame[3] >> 12) == 0xA || (r->frame[3] >> 12) == 0xB) && words >= 10) {
         /* 68020/030 short and long bus-fault frames: the special status word at offset $A and
          * the fault address at $10. */
-        fprintf(out, " ssw=%04x fault=", r->frame[5]);
+        outf(" ssw=%04x fault=", r->frame[5]);
         print_addr(frame_long(r, 8), t);
         /* A long (format B) frame also holds the stage B address at offset $24, where an
          * instruction-fetch fault puts the address. */
         if ((r->frame[3] >> 12) == 0xB && words >= 20) {
-            fprintf(out, " stageb=");
+            outf(" stageb=");
             print_addr(frame_long(r, 18), t);
         }
         return;
     }
     if ((r->frame[3] >> 12) == 8 && words >= 7) {
-        fprintf(out, " ssw=%04x fault=", r->frame[4]);
+        outf(" ssw=%04x fault=", r->frame[4]);
         print_addr(frame_long(r, 5), t);
         return;
     }
     if (words > 4) {
-        fprintf(out, " extra=");
+        outf(" extra=");
         for (i = 4; i < words && i < 24; i++)
-            fprintf(out, "%04x%s", r->frame[i], i + 1 < words ? "." : "");
+            outf("%04x%s", r->frame[i], i + 1 < words ? "." : "");
     }
 }
 
 static void run_one(unsigned n)
 {
+    struct Task *me = FindTask(NULL);
+    APTR old_trap = me->tc_TrapCode;
     struct record *r = &records[n];
     unsigned i;
 
     memset(probe_scratch, 0, SCRATCH_SIZE);
     if (tests[n].init)
         memcpy(probe_scratch, tests[n].init, tests[n].init_len);
+    me->tc_TrapCode = (APTR)probe_trap;
     probe_run(tests[n].fn);
+    me->tc_TrapCode = old_trap;
     r->vector = probe_vector;
     r->bad_format = probe_bad_format;
     r->frame_size = probe_frame_size;
@@ -301,61 +374,98 @@ static void print_scratch(const struct record *r, unsigned bytes)
 {
     unsigned i;
 
-    fprintf(out, " x=");
+    outf(" x=");
     for (i = 0; i < bytes && i < sizeof r->scratch; i++)
-        fprintf(out, "%02x%s", r->scratch[i], (i & 3) == 3 && i + 1 < bytes ? "." : "");
+        outf("%02x%s", r->scratch[i], (i & 3) == 3 && i + 1 < bytes ? "." : "");
 }
 
 static void print_one(unsigned n)
 {
     const struct record *r = &records[n];
 
-    fprintf(out, "%s\t", tests[n].name); /* a tab, so a result file splits cleanly */
+    outf("%s\t", tests[n].name); /* a tab, so a result file splits cleanly */
     if (r->vector < 0 && tests[n].kind == FP) {
-        fprintf(out, "ok fpsr=%08lx fpiar=", (unsigned long)r->d0);
+        outf("ok fpsr=%08lx fpiar=", (unsigned long)r->d0);
         print_addr((unsigned long)r->d1, &tests[n]);
         print_scratch(r, 12);
     } else if (r->vector < 0) {
-        fprintf(out, "ok d0=%08lx d1=%08lx", (unsigned long)r->d0, (unsigned long)r->d1);
+        outf("ok d0=%08lx d1=%08lx", (unsigned long)r->d0, (unsigned long)r->d1);
         if (tests[n].show)
             print_scratch(r, tests[n].show);
     } else {
         print_frame(r, &tests[n], tests[n].undef_sr);
     }
-    fprintf(out, "\n");
+    outf("\n");
+}
+
+static void print_header(unsigned attn)
+{
+    outf("cpuprobe %d\n", PROBE_VERSION);
+    outf("exec %d.%d\n", SysBase->LibNode.lib_Version, SysBase->LibNode.lib_Revision);
+    outf("attnflags %04x\n", attn);
+    outf("frames %s\n", probe_is_010 ? "format-word" : "68000");
 }
 
 int main(int argc, char **argv)
 {
-    struct Task *me = FindTask(NULL);
-    APTR old_trap = me->tc_TrapCode;
     unsigned i, attn = SysBase->AttnFlags;
+    unsigned long baud = 0;
+    int a;
 
     out = stdout;
-    if (argc > 1) {
-        out = fopen(argv[1], "w");
-        if (!out) {
-            fprintf(stderr, "cpuprobe: cannot write %s\n", argv[1]);
+    for (a = 1; a < argc; a++) {
+        if (argv[a][0] == '-' && argv[a][1] == 's') {
+            char *end = argv[a] + 2;
+
+            baud = argv[a][2] ? strtoul(argv[a] + 2, &end, 10) : 9600;
+            if (*end || baud < 300 || baud > 115200) {
+                fprintf(stderr, "cpuprobe: bad baud rate in %s\n", argv[a]);
+                return 10;
+            }
+        } else if (argv[a][0] == '-' || out != stdout) {
+            fprintf(stderr, "usage: cpuprobe [-s[BAUD]] [FILE]\n");
             return 10;
+        } else {
+            out = fopen(argv[a], "w");
+            if (!out) {
+                fprintf(stderr, "cpuprobe: cannot write %s\n", argv[a]);
+                return 10;
+            }
         }
     }
     probe_scratch = (unsigned char *)(((unsigned long)probe_scratch_raw + 15) & ~15UL);
-    fprintf(out, "cpuprobe %d\n", PROBE_VERSION);
-    fprintf(out, "exec %d.%d\n", SysBase->LibNode.lib_Version, SysBase->LibNode.lib_Revision);
-    fprintf(out, "attnflags %04x\n", attn);
     /* AttnFlags bit 0 is the 68010, which has a format word in its frames; every later CPU
      * sets it as well. Used only to tell the two frame layouts apart. */
     probe_is_010 = (attn & AFF_68010) != 0;
-    fprintf(out, "frames %s\n", probe_is_010 ? "format-word" : "68000");
+    print_header(attn);
+    if (baud) {
+        serial_open(baud);
+        to_serial = 1;
+        print_header(attn);
+        to_serial = 0;
+    }
 
-    /* Run everything first and print afterwards, so no stdio and no other code runs while the
-     * trap code is ours. */
-    me->tc_TrapCode = (APTR)probe_trap;
-    for (i = 0; i < COUNT; i++)
+    /* The trap code is ours only while a test runs (in run_one), so formatting and stdio never run
+     * under it. Without -s, printing waits until every test has run. */
+    for (i = 0; i < COUNT; i++) {
+        if (serial_on) {
+            to_serial = 1;
+            outf("# running %s\n", tests[i].name);
+        }
         run_one(i);
-    me->tc_TrapCode = old_trap;
+        if (serial_on)
+            print_one(i);
+        to_serial = 0;
+    }
     for (i = 0; i < COUNT; i++)
         print_one(i);
+    if (baud) {
+        to_serial = 1;
+        outf("# done\n");
+        serial_flush();
+    }
+    if (serial_failed)
+        fprintf(stderr, "cpuprobe: the serial port did not accept data; serial output stopped\n");
     if (out != stdout)
         fclose(out);
     return 0;

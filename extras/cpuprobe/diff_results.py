@@ -15,7 +15,7 @@ def read(path):
     with open(path, encoding="latin-1") as f:
         for line in f:
             line = line.rstrip("\n")
-            if not line:
+            if not line or line.startswith("#"):
                 continue
             name, tab, result = line.partition("\t")
             if tab:

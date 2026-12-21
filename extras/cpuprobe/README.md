@@ -81,6 +81,25 @@ file to `results/`. The files already there, and what they showed, are in
 
 You can also name an output file instead of redirecting: `cpuprobe RAM:result.txt`.
 
+### Serial output, for a machine that may crash
+
+The results are printed once every test has run, so a test that hangs or crashes the machine (a
+real 68060 may do either) loses them all. Run `cpuprobe -s` to also send each result to the serial
+port straight after its test:
+
+```
+cpuprobe -s RAM:result.txt       # 9600 baud, 8N1
+cpuprobe -s19200 RAM:result.txt  # or name the speed
+```
+
+Capture the other end with a terminal program or `cat /dev/ttyUSB0 > serial.txt`. Each test is
+announced first as `# running NAME`, so if the machine dies the last such line names the test that
+did it; the result lines are the same as in the file, and `diff_results.py` ignores lines starting
+with `#`. The serial port is written through Paula's registers directly, not through
+`serial.device`, so it works on a machine with a crashing test and cannot be disturbed by one, but
+it takes the port over and changes its speed: do not use it if something else is using the port.
+Under an emulator, Copperline's `--serial stdout` shows it.
+
 ## Building
 
 ```
