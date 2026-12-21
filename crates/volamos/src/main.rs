@@ -3159,11 +3159,9 @@ fn dir_of(file: &Path) -> PathBuf {
 
 /// The host-side `System()`/`Execute()` runner installed on the
 /// top-level [`Runtime`] this CLI builds (see [`volamos_core::dosseg`]'s
-/// module docs for the overall architecture): loads `host_path` through
-/// the ordinary [`loader::load`] path into a *fresh* guest address space
-/// (deliberately not `dosseg::build_seglist`'s seglist framing -- that's
-/// a different in-guest-memory representation meant for `LoadSeg`
-/// callers, not for actually executing a program) and runs it to
+/// module docs for the overall architecture): loads `host_path` as a seglist,
+/// as `LoadSeg` does and as the top-level program is loaded (issue #680), into a
+/// *fresh* guest address space and runs it to
 /// completion in a brand-new [`Runtime`], sharing `vfs_config` (the same
 /// volumes/assigns the parent run was given) and `stack_size`.
 ///
@@ -4304,10 +4302,12 @@ fn build_nested_runtime(
     mounts: &volamos_core::dispatch::SharedMounts,
 ) -> Option<Runtime<M68kCpu>> {
     let bytes = program.read().ok()?;
-    let hunk_file = loader::parse(&bytes).ok()?;
+    // Only to refuse what is not a hunk executable before a runtime is built;
+    // the seglist is made from the file again by `load_top_level_program`.
+    loader::parse(&bytes).ok()?;
     let ram_size = layout.contiguous_prefix().0 as u32;
     let mut mem = new_guest_memory(&layout, cpu_type);
-    // Right after construction, before `loader::load` populates it --
+    // Right after construction, before the program is loaded into it --
     // harmless either way (see `FlatMemory::enable_sanitizer`'s doc for
     // why the default `Valid` shadow state makes the ordering a
     // non-issue), this is just the more obvious place to put the call.
@@ -4329,21 +4329,14 @@ fn build_nested_runtime(
     }
     enable_fetch_stall_for_cpu(&mut mem, cpu_type, cache, mem_wait);
     sanitize.install_debug_ports(&mut mem, cpu_type);
-    // An overlay executable is loaded through the guest heap once the
-    // runtime exists (below), as the top-level run does it: its manager
-    // reads a `FileHandle` of its own file, which `loader::load` can't give.
-    let overlay = hunk_file.overlay.is_some();
-    let (entry, load_end) = if overlay {
-        (0, TRAP_TABLE_END)
-    } else {
-        let load_result = loader::load(&hunk_file, &mut mem, TRAP_TABLE_END).ok()?;
-        (load_result.entry, load_result.end)
-    };
-    check_ram_fits(load_end, stack_size, ram_size).ok()?;
+    // The program is loaded through the guest heap once the runtime exists
+    // (below), as the top-level run does it (issue #680): a seglist, as
+    // `LoadSeg` makes one.
+    check_ram_fits(TRAP_TABLE_END, stack_size, ram_size).ok()?;
 
     let config = StartConfig {
-        entry,
-        load_end,
+        entry: 0, // set by load_top_level_program, below
+        load_end: TRAP_TABLE_END,
         args: Vec::new(),
         raw_command_line: Some(args.to_vec()),
         stack_size,
@@ -4433,16 +4426,14 @@ fn build_nested_runtime(
     if let Some(name) = cpu_library {
         runtime.prepare_cpu_library(name).ok()?;
     }
-    if overlay {
-        // After the volumes and the Vfs are in place: the loader opens the
-        // file through them.
-        match program {
-            volamos_core::dosseg::ProgramSource::Host(host_path) => {
-                runtime.load_top_level_program(host_path).ok()?;
-            }
-            volamos_core::dosseg::ProgramSource::Device { name, .. } => {
-                runtime.load_top_level_device_program(name).ok()?;
-            }
+    // After the volumes and the Vfs are in place: the loader opens the file
+    // through them.
+    match program {
+        volamos_core::dosseg::ProgramSource::Host(host_path) => {
+            runtime.load_top_level_program(host_path).ok()?;
+        }
+        volamos_core::dosseg::ProgramSource::Device { name, .. } => {
+            runtime.load_top_level_device_program(name).ok()?;
         }
     }
 
@@ -4606,9 +4597,8 @@ fn read_link_map(program: &Path) -> Option<(PathBuf, volamos_core::linkmap::Link
 }
 
 /// Builds a [`Runtime`] and installs its `Vfs`/`PROGDIR:` from `opts`
-/// (shared by both of [`run`]'s loading strategies, see that function's
-/// doc). `mem`/`config` are already fully built by the caller -- this
-/// only handles the `Vfs`/program-dir wiring common to both.
+/// (see [`run`]). `mem`/`config` are already fully built by the caller --
+/// this only handles the `Vfs`/program-dir wiring.
 fn build_runtime_with_vfs(
     opts: &Options,
     cpu: M68kCpu,
@@ -4661,12 +4651,13 @@ fn build_runtime_with_vfs(
         runtime.enable_audio(sink);
     }
     if opts.sanitize.enabled {
-        // Pairs with the `mem.enable_sanitizer()` both of `run`'s
-        // loading strategies already did: that installs the shadow map,
-        // this makes the heap reserve redzones and quarantine freed
-        // blocks so there is something for `crate::execmem`'s handlers
-        // to poison. Done here rather than in each branch so the
-        // overlay and flat loading paths can't drift apart.
+        // Pairs with the `mem.enable_sanitizer()` `run` already did: that
+        // installs the shadow map, this makes the heap reserve redzones and
+        // quarantine freed blocks so there is something for
+        // `crate::execmem`'s handlers to poison. The program's own
+        // segments are heap blocks too (issue #680), so under `--sanitize`
+        // they have redzones, and a segment the program frees is
+        // quarantined like any block.
         runtime.enable_heap_sanitizer();
     }
     if opts.sanitize.dirty_heap {
@@ -4783,25 +4774,19 @@ fn run(opts: &Options) -> Result<i32, String> {
     let program_name = program_name_from_path(std::path::Path::new(&opts.program));
     let vfs_config = vfs_config_from_opts(opts);
 
-    // Overlay executables (crate::loader's module docs) need the real
-    // AmigaOS seglist framing (seg_length/next_seg immediately before
-    // every hunk) -- their manager reads its own next_seg field to find
-    // its second hunk before making a single library call, and its
-    // OverlayHeader needs a real, open guest FileHandle. The ordinary
-    // flat crate::loader::load placement doesn't provide either, and a
-    // program built that way runs straight into a wild-PC crash --
-    // found running a real overlay-linked binary. See
-    // Runtime::load_top_level_program's doc for the full story.
-    // `None` on the overlay path, which loads via
-    // `load_top_level_program` and produces no `LoadResult` -- those
-    // runs simply report addresses without source locations.
-    let mut loaded: Option<loader::LoadResult> = None;
-    // --workbench needs the seglist too: it is the message's sm_Segment.
-    let mut runtime = if hunk_file.overlay.is_some() || opts.workbench || opts.shell {
-        // The overlay path loads through the guest heap, not
-        // `loader::load`, so its stack was never checked against RAM at
-        // all: an oversized `--stack` panicked deep in heap setup instead
-        // of failing cleanly (issue #363).
+    // The program is loaded the way `LoadSeg` loads it (issue #680): each hunk
+    // a guest-heap block with the real AmigaOS size and next-segment
+    // longwords before it, so a program may rely on them (an overlay
+    // manager reads its own next_seg; an executable packer's stub walks the
+    // seglist and `FreeMem`s its own segment; both are what a flat load
+    // could not give), on `HUNKF_CHIP`/`FAST` placement, and on its segments
+    // being `AllocMem` blocks. `Runtime::load_top_level_program`'s doc has the
+    // rest. `--workbench` and `--shell` need the seglist as well: it is the
+    // message's sm_Segment.
+    let mut runtime = {
+        // The stack is checked against RAM before the heap is set up: an
+        // oversized `--stack` panicked deep in heap setup instead of failing
+        // cleanly (issue #363).
         check_ram_fits(TRAP_TABLE_END, opts.stack_size, opts.ram_size)?;
         let mut mem = new_guest_memory(&opts.layout, opts.cpu_type);
         // Right after construction, before anything is loaded into it
@@ -4842,50 +4827,25 @@ fn run(opts: &Options) -> Result<i32, String> {
         let mut runtime = build_runtime_with_vfs(opts, cpu, mem, config, vfs_config.clone())?;
         runtime
             .load_top_level_program(std::path::Path::new(&opts.program))
-            .map_err(|e| format!("couldn't LoadSeg '{}': IoErr {e}", opts.program))?;
+            .map_err(|e| {
+                // ERROR_NO_FREE_STORE: the heap, which also holds the stack,
+                // has no room for a hunk (this was once the flat load's
+                // `check_ram_fits` message).
+                let hint = if e == 103 {
+                    " (not enough memory: the program and --stack have to fit in --ram)"
+                } else {
+                    ""
+                };
+                format!("couldn't LoadSeg '{}': IoErr {e}{hint}", opts.program)
+            })?;
         runtime
+    };
+    // Where the hunks went, for the reports that name addresses (issue #74);
+    // an overlay executable's are not all loaded up front.
+    let loaded: Option<loader::LoadResult> = if hunk_file.overlay.is_some() {
+        None
     } else {
-        let mut mem = new_guest_memory(&opts.layout, opts.cpu_type);
-        if opts.sanitize.enabled {
-            mem.enable_sanitizer();
-            opts.sanitize.apply(&mut mem);
-        }
-        // --cache (issue #148): see `icache_size_for_cpu`'s doc for the
-        // per-`--cpu` sizing; `None` there (68000/68010/scc68070) makes
-        // this a no-op regardless of `opts.cache`.
-        if opts.cache
-            && let Some(size) = icache_size_for_cpu(opts.cpu_type)
-        {
-            mem.enable_icache(size);
-        }
-        // --mem-wait (issue #148): the data cache is sized by --cpu and
-        // may legitimately be 0 bytes (a 68020 has no data cache), so
-        // unlike --cache there's no `None` case to skip -- a part with
-        // no cache still pays for its accesses.
-        if let Some(model) = opts.mem_wait {
-            mem.enable_mem_timing(dcache_geometry_for_cpu(opts.cpu_type), model);
-        }
-        enable_fetch_stall_for_cpu(&mut mem, opts.cpu_type, opts.cache, opts.mem_wait);
-        opts.sanitize.install_debug_ports(&mut mem, opts.cpu_type);
-        let load_result = loader::load(&hunk_file, &mut mem, TRAP_TABLE_END)
-            .map_err(|e| format!("couldn't load '{}': {e}", opts.program))?;
-        check_ram_fits(load_result.end, opts.stack_size, opts.ram_size)?;
-        // Kept for the sanitizer report's source-location lookup (issue
-        // #74): the debug info records hunk-relative offsets, so a PC
-        // needs its hunk's load address subtracted, which only this
-        // result knows.
-        loaded = Some(load_result.clone());
-        let config = StartConfig {
-            entry: load_result.entry,
-            load_end: load_result.end,
-            args: Vec::new(),
-            raw_command_line: Some(guest_command_line(opts)),
-            stack_size: opts.stack_size,
-            attn_flags: attn_flags_for(opts.cpu_type, opts.fpu, opts.cpu_library.is_some()),
-            program_name,
-            memory_layout: Some(opts.layout.clone()),
-        };
-        build_runtime_with_vfs(opts, cpu, mem, config, vfs_config.clone())?
+        runtime.top_level_load_result()
     };
 
     if opts.shell {

@@ -401,9 +401,11 @@ fn gdb_runs_to_a_breakpoint_steps_changes_a_register_and_sees_the_exit() {
 
 #[test]
 fn qoffsets_reports_how_far_each_hunk_moved_from_where_it_was_linked() {
-    // The loader packs the hunks one after the other, as the linker laid
-    // them out from address 0, so all three moved by the same distance:
-    // the address of the code hunk.
+    // The linker laid the hunks out one after the other from address 0
+    // (code 0..8, data 8..20, bss 20..40). The program is loaded as a seglist
+    // (issue #680): each hunk is its own block, a multiple of 8 bytes, behind
+    // an 8-byte header, so the data hunk sits 16 bytes and the bss 40 bytes
+    // past the code, and each moved by its own distance.
     let dir = TempDir::new("offsets");
     let mut gdb = Session::start(&dir.write("three", &hunk_file(&ADD_PROGRAM, 3, 5)));
     let start = gdb.register(REG_PC);
@@ -414,8 +416,8 @@ fn qoffsets_reports_how_far_each_hunk_moved_from_where_it_was_linked() {
         offsets,
         [
             ("Text".to_string(), start),
-            ("Data".to_string(), start),
-            ("Bss".to_string(), start),
+            ("Data".to_string(), start + 8),
+            ("Bss".to_string(), start + 20),
         ]
     );
 
@@ -836,8 +838,8 @@ fn monitor_segments_lists_the_programs_hunks() {
         format!(
             "program:\n  code  0x{code:08x}  8 bytes\n  data  0x{:08x}  12 bytes\n  \
              bss   0x{:08x}  20 bytes\n",
-            code + 8,
-            code + 20
+            code + 16, // each hunk is a block with an 8-byte header
+            code + 40
         )
     );
     assert!(gdb.monitor("help").starts_with("monitor segments -- "));

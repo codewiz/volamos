@@ -1623,6 +1623,11 @@ pub fn parse_overlay_node(bytes: &[u8], file_offset: usize) -> Result<OverlayNod
 /// writes their content (zero-filling BSS), applies all `RELOC32`
 /// fixups, and returns the resulting entry point and per-hunk addresses.
 ///
+/// There is none of the seglist framing `LoadSeg` gives its hunks, and the
+/// CLI no longer loads a program this way (issue #680: it loads a seglist, as
+/// `LoadSeg` does, which a program may rely on); this is for tests that need
+/// a program at a fixed address.
+///
 /// Relocation semantics match the standard AmigaOS convention: the
 /// longword already present at a relocation's offset is treated as an
 /// addend, and the target hunk's load address is added to it in place

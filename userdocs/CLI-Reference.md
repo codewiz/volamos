@@ -2701,13 +2701,11 @@ Limitations:
   the code it reaches.
 - gdb has no symbols for a library loaded from disk: see
   `monitor segments` above for its addresses.
-- An overlay executable and a program started with
-  [`--workbench`](#-workbench) or [`--shell`](#-shell) are loaded
-  through the guest's `LoadSeg`, and their addresses are not reported
-  to gdb or by `monitor segments`: breakpoints by symbol name do not
-  work there. With `--workbench` or `--shell`, gdb's first stop is in
-  the startup code or the shell that loads the program, not at the
-  program's first instruction.
+- An overlay executable's addresses are not reported to gdb or by
+  `monitor segments` (its hunks are not all loaded up front): breakpoints by
+  symbol name do not work there. With [`--workbench`](#-workbench) or
+  [`--shell`](#-shell), gdb's first stop is in the startup code or the shell
+  that loads the program, not at the program's first instruction.
 - Watchpoints.
 
 A debugged program runs on the interpreter, about as fast as with
@@ -2840,8 +2838,7 @@ so `--workbench hello hello.c` works as typed. `sm_ToolWindow` is `NULL`.
 - `CON:` and `RAW:`, with or without a window specification, open the
   host's console, as `*` already did. There are no windows to size.
 - The program is loaded as a seglist (as Workbench does, and as the
-  message's `sm_Segment` needs), so `--sanitize` reports for it carry
-  addresses but no source locations.
+  message's `sm_Segment` needs), like every program.
 - A tool reads its tool types the usual way: `GetDiskObject` on the
   name in `wa_Name` (with `CurrentDir` on `wa_Lock`) loads `<name>.info`
   from the host, and `FindToolType` works on the result. Put the

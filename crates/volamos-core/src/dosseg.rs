@@ -174,13 +174,12 @@
 //! installs is free to build a brand-new `M68kCpu`/`FlatMemory`/`Runtime`
 //! internally (sharing whatever `Vfs` configuration the CLI was given)
 //! and actually run the nested program. `crates/volamos/src/main.rs`
-//! does exactly this: `run_nested_program` loads `req.
-//! resolved_program_host_path` through the ordinary
-//! [`crate::loader::load`] path (a full separate guest address space --
-//! *not* reusing this module's [`build_seglist`] seglist framing, since
-//! that's a different in-guest-memory representation meant for `LoadSeg`
-//! callers, not for actually executing a program), builds a fresh
-//! `Runtime`, and runs it to completion, writing to `std::io::stdout()`
+//! does exactly this: `run_nested_program` builds a fresh `Runtime` (a full
+//! separate guest address space), loads `req.resolved_program_host_path` into
+//! it as a seglist with [`crate::dispatch::Runtime::load_top_level_program`]
+//! -- this module's own [`build_seglist`] framing, as `LoadSeg` makes it and
+//! as the top-level program is loaded too (issue #680) -- and runs it to
+//! completion, writing to `std::io::stdout()`
 //! directly rather than threading the parent run's `out` sink through
 //! (see the next section for why).
 //!
@@ -365,9 +364,20 @@ fn alloc_hunk(
     total: u32,
     memory: loader::HunkMemory,
 ) -> Result<u32, GuestHeapError> {
+    // Sized and aligned as `AllocMem` makes a block (a multiple of 8 bytes, on
+    // an 8-byte boundary): the segment is one, and a program that frees it
+    // (an executable packer's stub frees its own unpacker segment) gives
+    // `FreeMem` the `seg_length` it finds there, which has to be that size.
+    let size = total
+        .checked_next_multiple_of(crate::execmem::MEMBLOCKSIZE)
+        .ok_or(GuestHeapError::OutOfMemory {
+            requested: u32::MAX,
+            available: 0,
+        })?;
     let wanted = crate::execmem::placement(memory.requirements());
-    match heap.alloc_for(mem, total, total, wanted) {
-        Err(_) if memory.is_preference() => heap.alloc_for(mem, total, total, 0),
+    let block = crate::execmem::MEMBLOCKSIZE;
+    match heap.alloc_aligned_for(mem, size, total, wanted, block) {
+        Err(_) if memory.is_preference() => heap.alloc_aligned_for(mem, size, total, 0, block),
         other => other,
     }
 }
@@ -3178,6 +3188,63 @@ mod tests {
             free_before,
             "UnLoadSeg should free everything LoadSeg allocated"
         );
+    }
+
+    /// The top-level program is loaded as `LoadSeg` loads one (issue #680): a
+    /// program finds the size and next-segment longwords before each
+    /// segment, and a segment is a block of a multiple of 8 bytes, as
+    /// `AllocMem` makes it. The first hunk reads its own `next_seg` and exits
+    /// with it. (An executable packer, the AROS nightly's C: commands, walks
+    /// the chain from there and frees its own last segment.)
+    #[test]
+    fn the_top_level_program_is_a_seglist_a_program_can_walk() {
+        let tmp = TempDir::new("top-level-seglist");
+        // lea -6(pc),a0 (the next_seg longword, 4 before the code);
+        // move.l (a0),d0; rts -- then a DATA hunk to be the next segment.
+        let mut full = Vec::new();
+        let push = |buf: &mut Vec<u8>, words: &[u32]| {
+            for w in words {
+                buf.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+        // HUNK_HEADER: no names, table of 2 hunks (first 0, last 1), sizes 2 and 1.
+        push(&mut full, &[0x3F3, 0, 2, 0, 1, 2, 1]);
+        push(&mut full, &[0x3E9, 2, 0x41FA_FFFA, 0x2010_4E75, 0x3F2]);
+        push(&mut full, &[0x3EA, 1, 0xDEAD_BEEF, 0x3F2]);
+        fs::write(tmp.path().join("prog"), &full).unwrap();
+
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            FlatMemory::new(0x2_0000),
+            StartConfig {
+                entry: 0,
+                load_end: TRAP_TABLE_END,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.load_top_level_program(&tmp.path().join("prog"))
+            .expect("a valid hunk file loads");
+        let load = rt.top_level_load_result().expect("a program is loaded");
+        assert_eq!(load.hunk_addrs.len(), 2);
+        assert_eq!(load.entry, load.hunk_addrs[0]);
+        for &payload in &load.hunk_addrs {
+            let seg_length = rt.memory().read_u32(payload - SEG_HEADER_SIZE);
+            assert_eq!(seg_length % 8, 0, "a block of whole 8-byte units");
+            assert_eq!(
+                (payload - SEG_HEADER_SIZE) % 8,
+                0,
+                "the block is 8-byte aligned, as AllocMem's are"
+            );
+            assert_eq!(
+                rt.heap_mut().size_of_live_alloc(payload - SEG_HEADER_SIZE),
+                Some(seg_length),
+                "seg_length is the block's size: FreeMem(seg, seg_length) works"
+            );
+        }
+        let next = bptr_from_addr(load.hunk_addrs[1] - NEXT_SEG_OFFSET);
+        let code = rt.run(&mut Vec::new(), None).expect("the program runs");
+        assert_eq!(code as u32, next, "the program read its own next_seg");
     }
 
     /// `tiny_single_hunk_file` with a `HUNK_SYMBOL` block naming offset 0 `start`.

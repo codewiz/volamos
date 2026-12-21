@@ -330,8 +330,10 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   they cannot be met); an unflagged hunk takes any memory, preferring fast
   RAM like `AllocMem(MEMF_ANY)`. A hunk that does not fit fails the
   `LoadSeg` and frees what it had allocated. The program you start from
-  the command line is laid out in low memory, which is chip RAM, whatever
-  its flags say, so its `HUNKF_FAST` hunks load into chip RAM too.
+  the command line is loaded the same way, as a seglist (each hunk a block
+  with the size and next-segment longwords before it, as `LoadSeg` makes it),
+  so it is placed by its own flags, and a program may walk its seglist or free
+  its own segments.
 - `CheckSignal`.
 - `CreateNewProc` — a real second task, cooperatively scheduled
   alongside the main one (see `exec.library`'s "Tasks and signals"

@@ -4589,20 +4589,20 @@ impl<C: Cpu + 'static> Runtime<C> {
 
     /// Loads `host_path` as this runtime's own program via a real seglist
     /// (see `crate::dosseg`'s module docs), overriding [`StartConfig::
-    /// entry`] with the loaded seglist's own entry point. Unlike the
-    /// ordinary flat [`crate::loader::load`] placement `Runtime::new`'s
-    /// caller typically uses instead, a seglist carries the real
-    /// AmigaOS `seg_length`/`next_seg` framing immediately before every
-    /// hunk -- required for an **overlay executable**, whose manager
-    /// (guest code in hunk 0) reads its own `next_seg` field to find its
-    /// second hunk before it's ever made a single library call, and
-    /// whose `OverlayHeader` needs a real, `Seek`/`Read`-able
+    /// entry`] with the loaded seglist's own entry point. This is how every
+    /// program is loaded (issue #680), as `LoadSeg` does it: each hunk is an
+    /// `AllocMem`-style block with the AmigaOS `seg_length`/`next_seg`
+    /// framing immediately before it, which a program may rely on -- an
+    /// **overlay executable**'s manager (guest code in hunk 0) reads its own
+    /// `next_seg` field to find its second hunk before it has made a single
+    /// library call, and its `OverlayHeader` needs a real, `Seek`/`Read`-able
     /// `oh_FileHandle` this method's [`crate::dosseg::DosState::
-    /// load_seg_from_host_path`] call provides -- found the hard way,
-    /// running a real overlay-linked binary (`AExplorer`, Aminet)
-    /// straight into a wild-PC crash under the flat loader before this
-    /// method existed. Also correct (if unnecessary) for an ordinary,
-    /// non-overlay program.
+    /// load_seg_from_host_path`] call provides; an executable packer's stub
+    /// (the AROS nightly's C: commands) walks the chain to its last segment
+    /// and frees it with its `seg_length`. A flat [`crate::loader::load`]
+    /// placement gave a program neither: found the hard way, running a real
+    /// overlay-linked binary (`AExplorer`, Aminet) and the AROS commands
+    /// straight into a wild-PC crash.
     ///
     /// Must be called after [`Self::set_vfs`]/[`Self::set_program_dir`]
     /// if the caller wants those to apply, and before [`Self::run`] (it
@@ -4617,6 +4617,35 @@ impl<C: Cpu + 'static> Runtime<C> {
             .load_seg_from_host_path(&mut self.heap, &mut self.mem, host_path)?;
         self.start_at_seglist(bptr);
         Ok(())
+    }
+
+    /// Where each hunk of the program [`Self::load_top_level_program`] (or
+    /// the device form) loaded went, as the flat loader reported it: the
+    /// first instruction to run, and the payload address of every hunk in
+    /// order, from the seglist [`crate::dosseg::DosState`] recorded. Debug
+    /// features that name
+    /// addresses (sanitizer reports, `--profile`, `--gdbserver`) use it with
+    /// the program's own [`crate::loader::HunkFile`]. `end` is one past the
+    /// last segment. `None` before a program is loaded.
+    pub fn top_level_load_result(&self) -> Option<crate::loader::LoadResult> {
+        if self.top_seglist == 0 {
+            return None;
+        }
+        let allocs = self.dos.seglists.get(&self.top_seglist)?;
+        let hunk_addrs: Vec<u32> = allocs
+            .iter()
+            .map(|alloc| alloc.wrapping_add(crate::dosseg::SEG_HEADER_SIZE))
+            .collect();
+        let end = allocs
+            .iter()
+            .map(|&alloc| alloc.wrapping_add(self.mem.read_u32(alloc)))
+            .max()
+            .unwrap_or(0);
+        Some(crate::loader::LoadResult {
+            entry: *hunk_addrs.first()?,
+            hunk_addrs,
+            end,
+        })
     }
 
     /// Makes the seglist `bptr` this runtime's program: execution starts at
