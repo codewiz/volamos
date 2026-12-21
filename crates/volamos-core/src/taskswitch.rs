@@ -169,6 +169,13 @@ pub enum TaskState {
         /// [`crate::dospipe`]'s id for the channel.
         pipe: u32,
     },
+    /// Blocked in `OpenLibrary` of a library that another task is in the
+    /// middle of loading from disk (issue #552): its init routine is
+    /// running, perhaps blocked itself. Becomes [`TaskState::Ready`] when
+    /// [`TaskScheduler::wake_load_waiters`] reports that load done, and then
+    /// re-enters `OpenLibrary` from scratch, which finds the library
+    /// loaded. (Real exec serialises loads in ramlib's one process.)
+    BlockedOnLoad,
     /// Blocked in `Delay` (issue #254), waiting for its own deadline
     /// (tracked in [`crate::exectask::PendingTimers`], not here --
     /// there's nothing guest-visible to key this on the way a
@@ -1150,6 +1157,32 @@ impl TaskScheduler {
     /// What a task waiting for a message on `port` is parked on, if any.
     pub fn reply_waiter(&self, port: u32) -> Option<u32> {
         self.reply_waiters.get(&port).copied()
+    }
+
+    /// As [`Self::block_current_on_signal`], for an `OpenLibrary` of a library
+    /// another task is loading (issue #552): same resume contract (`pc` must be
+    /// `ctx.trap_pc`; the call is re-entered from scratch).
+    pub fn block_current_on_load<C: Cpu, M: AddressSpace>(
+        &mut self,
+        cpu: &C,
+        mem: &M,
+        pc: u32,
+    ) -> Result<(), Deadlock> {
+        self.block_current(cpu, mem, pc, TaskState::BlockedOnLoad)
+    }
+
+    /// Makes every task blocked on a library load [`TaskState::Ready`]: a
+    /// load finished (or failed), so whoever waited can retry. Never switches.
+    pub fn wake_load_waiters(&mut self) {
+        let waiters: Vec<u32> = self
+            .others
+            .iter()
+            .filter(|(_, record)| record.state == TaskState::BlockedOnLoad)
+            .map(|(&addr, _)| addr)
+            .collect();
+        for waiter in waiters {
+            self.mark_ready_if(waiter, TaskState::BlockedOnLoad);
+        }
     }
 
     /// Makes every task blocked on `pipe` [`TaskState::Ready`] (it

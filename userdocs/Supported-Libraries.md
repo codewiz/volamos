@@ -421,6 +421,10 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   Kickstart 3.1: `x.library` and `LIBS:x.library` (or `SYS:Libs/x.library`)
   open the same base, with `lib_OpenCnt` 2. Names are compared with their case,
   as there: `TEST.library` is not `test.library` to the library list.
+  A second task that opens a library while the first is still loading it
+  (its init routine may block) waits for that load and gets the same base,
+  as ramlib's one-at-a-time loading does on a real machine; a library that is
+  a device (`OpenDevice`) does not wait yet.
 - `TaggedOpenLibrary` (V39, a private convenience of the ROM's own
   modules; the Kickstart 3.1 Shell opens `dos.library` with it): opens a
   standard library by number, as `OpenLibrary(name, 0)` -- 1 graphics, 2

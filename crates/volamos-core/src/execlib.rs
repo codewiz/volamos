@@ -892,6 +892,10 @@ pub fn begin_open<C: Cpu>(
             .set_address_register(AddressRegister(0), seglist_bptr);
         ctx.cpu
             .set_address_register(AddressRegister(6), EXEC_LIBRARY_BASE);
+        if matches!(kind, OpenKind::Library) {
+            ctx.registry
+                .begin_loading(&kind.key(name), ctx.current_task);
+        }
         ctx.continuations
             .trampoline(ctx.cpu, ctx.mem, autoinit.init_func, move |ctx| {
                 let init_result = ctx.cpu.data_register(DataRegister(0));
@@ -958,6 +962,13 @@ fn after_init<C: Cpu>(
     pending: PendingOpen,
     init_result: u32,
 ) -> Result<(), DispatchError> {
+    // The init routine is over, so the load is: a task that waited for it
+    // (issue #552) opens the library as it now stands, or as nothing.
+    if matches!(pending.kind, OpenKind::Library) {
+        ctx.registry
+            .finish_loading(&pending.kind.key(&pending.name));
+        ctx.tasks.wake_load_waiters();
+    }
     if init_result == 0 {
         // Both unwind steps below are deliberately best-effort (`let _`),
         // an exception to this codebase's usual loud-failure discipline,
@@ -1630,6 +1641,10 @@ fn begin_direct_init<C: Cpu>(
         .set_address_register(AddressRegister(0), seglist_bptr);
     ctx.cpu
         .set_address_register(AddressRegister(6), EXEC_LIBRARY_BASE);
+    if matches!(kind, OpenKind::Library) {
+        ctx.registry
+            .begin_loading(&kind.key(name), ctx.current_task);
+    }
     ctx.continuations
         .trampoline(ctx.cpu, ctx.mem, resident.init_ptr, move |ctx| {
             let mut base = ctx.cpu.data_register(DataRegister(0));
