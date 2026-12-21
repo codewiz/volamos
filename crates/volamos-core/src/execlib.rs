@@ -3169,6 +3169,94 @@ mod loaded_library_e2e {
         assert_eq!(super::leaf_name("Libs/"), "Libs/");
     }
 
+    /// Opens `lib_name` (which the `LIBS:` volume of [`vfs_with_libs_file`]
+    /// holds as `file_name`/`bytes`) at version 99 `times` times and returns
+    /// what the last open gave.
+    fn open_at_version_99(file_name: &str, bytes: &[u8], lib_name: &[u8], times: usize) -> i32 {
+        let mut words = Vec::new();
+        let mut name_at = Vec::new();
+        for _ in 0..times {
+            name_at.push(words.len());
+            movea_imm(&mut words, 1, 0); // A1 = name, patched
+            movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+            move_imm_dn(&mut words, 0, 99);
+            jsr(&mut words, 6, -552); // OpenLibrary(name, 99)
+        }
+        words.push(RTS);
+        let entry = TRAP_TABLE_END;
+        let str_addr = entry + (words.len() as u32) * 2;
+        for &i in &name_at {
+            words[i + 1] = (str_addr >> 16) as u16;
+            words[i + 2] = str_addr as u16;
+        }
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, entry, &words);
+        crate::guestmem::write_c_string(&mut mem, str_addr, lib_name);
+        let (_tmp, vfs) = vfs_with_libs_file("version-99", file_name, bytes);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: str_addr + lib_name.len() as u32 + 4,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.set_vfs(vfs);
+        rt.run(&mut Vec::new(), None).expect("run should succeed")
+    }
+
+    /// A stand-in made for a library file that will not load takes any version,
+    /// the second time as the first (issue #655).
+    #[test]
+    fn a_fake_library_answers_the_same_version_check_on_every_open() {
+        for times in [1, 2, 3] {
+            let base =
+                open_at_version_99("junk.library", b"not a hunk file", b"junk.library\0", times);
+            assert_ne!(base, 0, "open number {times} of a stand-in at version 99");
+        }
+    }
+
+    /// A directory is no library (the other candidates always said so).
+    #[test]
+    fn a_directory_under_libs_is_not_a_library() {
+        let tmp = TempDir::new("dir-lib");
+        fs::create_dir_all(tmp.path().join("libs").join("dir.library")).unwrap();
+        let mut words = Vec::new();
+        movea_imm(&mut words, 1, 0);
+        movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+        words.push(moveq(0, 0));
+        jsr(&mut words, 6, -552);
+        words.push(RTS);
+        let entry = TRAP_TABLE_END;
+        let str_addr = entry + (words.len() as u32) * 2;
+        words[1] = (str_addr >> 16) as u16;
+        words[2] = str_addr as u16;
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, entry, &words);
+        crate::guestmem::write_c_string(&mut mem, str_addr, b"dir.library");
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![("SYS".to_string(), tmp.path().to_path_buf())],
+            assigns: vec![("LIBS".to_string(), vec!["SYS:libs".to_string()])],
+            cwd: "SYS:".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: str_addr + 32,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.set_vfs(vfs);
+        assert_eq!(rt.run(&mut Vec::new(), None).unwrap(), 0, "NULL");
+    }
+
     /// One loaded copy per library, whatever way it is spelled (issue #553).
     /// Measured on Kickstart 3.1 in Copperline: `test.library` then
     /// `LIBS:test.library`, `LIBS:test.library` then `test.library` and

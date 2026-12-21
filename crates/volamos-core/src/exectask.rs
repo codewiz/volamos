@@ -1874,17 +1874,7 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         0 => 0,
         cli => ctx.mem.read_u32(cli + CLI_RETURN_CODE_OFFSET) as i32,
     };
-    ctx.dos.guest_io.abandon(ctx.tasks, task);
-    let mut woken = Vec::new();
-    for wait in ctx.dos.system_waits.values_mut() {
-        if wait.child == task {
-            wait.code = Some(code);
-            woken.push(wait.wait_id);
-        }
-    }
-    for wait_id in woken {
-        ctx.tasks.wake_pipe(wait_id);
-    }
+    end_dos_waits_on(ctx.dos, ctx.tasks, task, code);
     let flags = ctx.mem.read_u32(task + PR_FLAGS_OFFSET);
     for (flag, offset) in [
         (PRF_CLOSEINPUT, PR_CIS_OFFSET),
@@ -2698,6 +2688,10 @@ fn rem_task_handler<C: Cpu + 'static>(
             },
         )?;
     }
+    // A task removed from outside never reached its exit: whoever waited for it
+    // (a `SystemTagList` caller) or whatever it had in flight with a guest
+    // handler would wait for ever. It ended abnormally, so `RETURN_FAIL`.
+    end_dos_waits_on(ctx.dos, ctx.tasks, task, 20);
     ctx.tasks.remove(task);
     ctx.timers.remove_owned_by(task);
     ctx.bsdsocket.forget_task(task);
@@ -2707,6 +2701,29 @@ fn rem_task_handler<C: Cpu + 'static>(
         crate::execmem::free_entry_impl(ctx, list)?;
     }
     Ok(())
+}
+
+/// What the rest of `dos.library` has to forget when `task` is gone (it ended,
+/// or `RemTask` removed it): its request to a guest handler still in flight, and
+/// a caller of a synchronous `SystemTagList` parked until it ends, which gets
+/// `code` as its return code and is woken.
+fn end_dos_waits_on(
+    dos: &mut crate::dosfile::DosState,
+    tasks: &mut crate::taskswitch::TaskScheduler,
+    task: u32,
+    code: i32,
+) {
+    dos.guest_io.abandon(tasks, task);
+    let mut woken = Vec::new();
+    for wait in dos.system_waits.values_mut() {
+        if wait.child == task {
+            wait.code = Some(code);
+            woken.push(wait.wait_id);
+        }
+    }
+    for wait_id in woken {
+        tasks.wake_pipe(wait_id);
+    }
 }
 
 /// The `MemList` nodes on `task`'s `tc_MemEntry`, head first -- collected
@@ -3407,7 +3424,7 @@ impl PendingTimers {
 
     /// When the still-pending `ioreq` is due, or `None` if it isn't
     /// pending (never sent, already completed, or aborted).
-    fn request_deadline(&self, ioreq: u32) -> Option<std::time::Instant> {
+    pub(crate) fn request_deadline(&self, ioreq: u32) -> Option<std::time::Instant> {
         self.entries
             .iter()
             .find(|e| e.completion == TimerCompletion::Request(ioreq))
@@ -3450,6 +3467,22 @@ impl PendingTimers {
         let before = self.entries.len();
         self.entries
             .retain(|e| e.completion != TimerCompletion::Request(ioreq));
+        self.entries.len() != before
+    }
+
+    /// Removes every pending request that lies in `[start, start + len)`
+    /// without completing it: memory freed with a request still counting down
+    /// in it, whether the block is the request or a larger structure holding
+    /// one. Returns whether any was.
+    pub(crate) fn remove_within(&mut self, start: u32, len: u32) -> bool {
+        let end = u64::from(start) + u64::from(len.max(1));
+        let before = self.entries.len();
+        self.entries.retain(|e| match e.completion {
+            TimerCompletion::Request(ioreq) => {
+                !(u64::from(ioreq) >= u64::from(start) && u64::from(ioreq) < end)
+            }
+            _ => true,
+        });
         self.entries.len() != before
     }
 
@@ -7851,6 +7884,139 @@ mod tests {
             timers.request_deadline(0x1600).is_some(),
             "a different task's entry must be untouched"
         );
+    }
+
+    /// A timer request freed while it is still counting down leaves no entry to
+    /// fire against whatever is allocated there next, however it is freed
+    /// (`FreeMem` always did): `DeleteIORequest` is the usual way, and
+    /// `FreePooled` is another (issue #655).
+    #[test]
+    fn a_timer_request_freed_by_other_calls_than_freemem_is_dropped() {
+        for (free_lvo, via_pool) in [(-660, false), (-714, true)] {
+            let entry = TRAP_TABLE_END;
+            let name = b"timer.device\0";
+            let mut words = movea_exec_base_to_a6().to_vec();
+            let patch_at = |words: &mut Vec<u16>, reg: u16| -> usize {
+                words.push(move_imm_to_a(reg));
+                words.push(0);
+                words.push(0);
+                words.len() - 2
+            };
+            let name_at = patch_at(&mut words, 0); // A0 = name
+            words.push(0x7000); // moveq #0,d0 (unit)
+            let open_ioreq_at = patch_at(&mut words, 1); // A1 = ioreq
+            words.push(0x7200); // moveq #0,d1 (flags)
+            words.extend_from_slice(&jsr_disp16_a6(-444)); // OpenDevice
+            let send_at = patch_at(&mut words, 1); // A1 = ioreq
+            words.extend_from_slice(&jsr_disp16_a6(-462)); // SendIO
+            if via_pool {
+                words.push(move_imm_to_a(0)); // A0 = pool handle (unused by FreePooled)
+                words.push(0);
+                words.push(0);
+            }
+            let free_at = patch_at(&mut words, if via_pool { 1 } else { 0 });
+            if via_pool {
+                words.push(0x7040); // moveq #64,d0 (the block's size)
+            }
+            words.extend_from_slice(&jsr_disp16_a6(free_lvo));
+            words.push(RTS);
+
+            let name_addr = entry + words.len() as u32 * 2;
+            let mut rt = Runtime::new(
+                M68kCpu::new(),
+                FlatMemory::new(0x2_0000),
+                StartConfig {
+                    entry,
+                    load_end: name_addr + 16,
+                    args: Vec::new(),
+                    ..StartConfig::default()
+                },
+            );
+            let (heap, mem) = rt.heap_and_memory_mut();
+            let ioreq = if via_pool {
+                heap.alloc_aligned_for(mem, 64, 64, 0, 8).unwrap()
+            } else {
+                heap.alloc(mem, 64).unwrap()
+            };
+            for i in 0..64 {
+                mem.write_u8(ioreq + i, 0);
+            }
+            let reply_port = heap.alloc(mem, 64).unwrap();
+            for i in 0..64 {
+                mem.write_u8(reply_port + i, 0);
+            }
+            crate::execlist::init_list_header(mem, reply_port + crate::execlist::MP_MSGLIST);
+            mem.write_u8(reply_port + crate::execlist::MP_SIGBIT, 4);
+            mem.write_u16(ioreq + IO_COMMAND_OFFSET, TR_ADDREQUEST);
+            mem.write_u32(ioreq + crate::execlist::MN_REPLYPORT, reply_port);
+            mem.write_u32(ioreq + TR_TIME_SECS_OFFSET, 30); // far in the future
+            for (at, value) in [
+                (name_at, name_addr),
+                (open_ioreq_at, ioreq),
+                (send_at, ioreq),
+                (free_at, ioreq),
+            ] {
+                words[at] = (value >> 16) as u16;
+                words[at + 1] = value as u16;
+            }
+            load_words(mem, entry, &words);
+            crate::guestmem::write_c_string(mem, name_addr, name);
+            let task = rt.current_task();
+            rt.memory_mut()
+                .write_u32(reply_port + crate::execlist::MP_SIGTASK, task);
+
+            rt.run(&mut Vec::new(), None).expect("run should succeed");
+            assert!(
+                !rt.has_pending_timer(ioreq),
+                "lvo {free_lvo}: the freed request's timer entry is gone"
+            );
+        }
+    }
+
+    /// `RemTask(other)` ends a synchronous `SystemTagList` that waits for the
+    /// removed task, as the task ending would, with `RETURN_FAIL`.
+    #[test]
+    fn end_dos_waits_on_gives_a_waiting_caller_the_code_and_wakes_it() {
+        let mut dos = crate::dosfile::DosState::new(None);
+        let mut tasks = crate::taskswitch::TaskScheduler::new(0x1000);
+        dos.system_waits.insert(
+            7,
+            crate::dosfile::SystemWait {
+                child: 0x2000,
+                wait_id: 7,
+                code: None,
+            },
+        );
+        dos.system_waits.insert(
+            8,
+            crate::dosfile::SystemWait {
+                child: 0x3000,
+                wait_id: 8,
+                code: None,
+            },
+        );
+        end_dos_waits_on(&mut dos, &mut tasks, 0x2000, 20);
+        assert_eq!(dos.system_waits[&7].code, Some(20));
+        assert_eq!(
+            dos.system_waits[&8].code, None,
+            "another child's wait is left"
+        );
+    }
+
+    /// Memory freed with a request in it, the request being a field of a larger
+    /// structure, drops the entry.
+    #[test]
+    fn pending_timers_remove_within_drops_a_request_inside_a_freed_block() {
+        let mut timers = PendingTimers::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        timers.push(0x1500, deadline, 0x1000);
+        timers.push(0x1540, deadline, 0x1000);
+        timers.push(0x1600, deadline, 0x1000);
+        assert!(timers.remove_within(0x1500, 0x80));
+        assert!(timers.request_deadline(0x1500).is_none(), "the first byte");
+        assert!(timers.request_deadline(0x1540).is_none(), "inside");
+        assert!(timers.request_deadline(0x1600).is_some(), "outside");
+        assert!(!timers.remove_within(0x1500, 0x80), "nothing left to drop");
     }
 
     #[test]

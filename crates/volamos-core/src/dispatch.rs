@@ -2326,7 +2326,20 @@ impl<C: Cpu> Default for ContinuationStack<C> {
     }
 }
 
+/// How many trampolined calls may be waiting to return at once. A program
+/// nests a few (a `RunCommand` inside a `RunCommand`, a library init that opens
+/// a library): the guest stack holds one 8-byte frame for each, so only a guest
+/// that resets its stack pointer without returning (a `longjmp`, a `StackSwap`
+/// onto a stack that is never unwound) can pile up more, and each one costs the
+/// host a boxed closure.
+pub const MAX_PENDING_CONTINUATIONS: usize = 65_536;
+
 impl<C: Cpu> ContinuationStack<C> {
+    /// Whether more than [`MAX_PENDING_CONTINUATIONS`] are waiting.
+    pub fn is_overfull(&self) -> bool {
+        self.pending.len() > MAX_PENDING_CONTINUATIONS
+    }
+
     /// Creates an empty stack (no continuations pending).
     pub fn new() -> Self {
         Self {
@@ -2714,7 +2727,18 @@ fn open_library_common<C: Cpu>(
         }
     }
 
-    if let Some((base, _)) = known {
+    if let Some((base, kind)) = known {
+        // An auto-created stub accepts any version, on every open, as on its
+        // first (it is a stand-in to keep a program running, with no real
+        // version to check): the second open of `OpenLibrary("x.library", 99)`
+        // no longer comes back `NULL` where the first got a base.
+        if kind == LibraryKind::Faked {
+            *ctx.call_detail = Some(format!(
+                "library {name:?} -> base {base:#010x} (fake, unimplemented)"
+            ));
+            ctx.cpu.set_data_register(DataRegister(0), base);
+            return Ok(());
+        }
         // Real Kickstart checks `lib_Version` with a 68000 `CMP.W`, so
         // only the low word of `requested_version` matters -- same
         // reasoning as `execlib::after_init`/`reopen`'s matching check
@@ -2753,7 +2777,7 @@ fn open_library_common<C: Cpu>(
             .is_some_and(|host| !file_only || host.is_file())
     };
     let (search_path, resolves_on_disk) = if name.contains(':') {
-        (name.to_string(), exists(name, false))
+        (name.to_string(), exists(name, true)) // a directory is no library
     } else {
         // `LIBS:` first, so nothing that opened before opens differently;
         // then the name as given, which the file system takes relative to
@@ -2761,7 +2785,7 @@ fn open_library_common<C: Cpu>(
         // only for a file, since a directory is no library.
         let in_libs = format!("LIBS:{name}");
         let in_sys = format!("SYS:{name}");
-        if exists(&in_libs, false) {
+        if exists(&in_libs, true) {
             (in_libs, true)
         } else if exists(name, true) {
             (name.to_string(), true)
@@ -4679,6 +4703,12 @@ impl<C: Cpu + 'static> Runtime<C> {
             .load_seg_from_host_path(&mut self.heap, &mut self.mem, host_path)?;
         self.start_at_seglist(bptr);
         Ok(())
+    }
+
+    /// Whether a timer request at `ioreq` is still counting down (tests).
+    #[cfg(test)]
+    pub(crate) fn has_pending_timer(&self, ioreq: u32) -> bool {
+        self.timers.request_deadline(ioreq).is_some()
     }
 
     /// Where each hunk of the program [`Self::load_top_level_program`] (or
@@ -6904,6 +6934,18 @@ impl<C: Cpu + 'static> Runtime<C> {
                     if self.continuations.take_skip_epilogue() {
                         continue;
                     }
+                    if self.continuations.is_overfull() {
+                        return Err(RuntimeError::Dispatch(DispatchError::HandlerFailed {
+                            library: "runtime".to_string(),
+                            lvo: 0,
+                            handler_name: "ContinuationStack".to_string(),
+                            message: format!(
+                                "more than {MAX_PENDING_CONTINUATIONS} calls the runtime made into \
+                                 guest code are waiting to return: the program keeps resetting its \
+                                 stack pointer without returning from them"
+                            ),
+                        }));
+                    }
 
                     // Perform the RTS ourselves: pop the return address
                     // the guest's JSR pushed, and resume there.
@@ -7038,6 +7080,20 @@ mod tests {
     /// at `LibList + 14`, on top of ExecBase's PortList..SemaphoreList
     /// span, so `SemaphoreList`'s header overwrote the tail of
     /// "utility.library".
+    /// Only a guest that never returns from what the runtime calls into it can
+    /// pile up trampolined calls; past a (generous) cap that is an error, not
+    /// host memory without end.
+    #[test]
+    fn a_continuation_stack_is_overfull_past_the_cap() {
+        let mut stack = ContinuationStack::<crate::backend::M68kCpu>::new();
+        for _ in 0..MAX_PENDING_CONTINUATIONS {
+            stack.pending.push((false, 0, Box::new(|_| Ok(()))));
+        }
+        assert!(!stack.is_overfull(), "at the cap is allowed");
+        stack.pending.push((false, 0, Box::new(|_| Ok(()))));
+        assert!(stack.is_overfull());
+    }
+
     #[test]
     fn execbase_liblist_names_are_not_clobbered_by_other_execbase_fields() {
         let mut mem = FlatMemory::new(0x2_0000);

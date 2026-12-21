@@ -467,7 +467,9 @@ pub(crate) fn free_mem_block<C: Cpu>(
             // dangling PendingTimers entry that later fires against
             // whatever unrelated data a future allocation reuses this
             // address for (see PendingTimer::owner_task's doc).
-            ctx.timers.remove(addr);
+            // Anywhere in the block: a request embedded in a larger structure
+            // is tracked by its own address.
+            ctx.timers.remove_within(addr, actual);
             // Before the free, while the extent is still queryable --
             // see `poison_freed_block`'s doc comment.
             poison_freed_block(ctx, addr);
@@ -640,6 +642,11 @@ fn free_vec_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         });
     }
 
+    // A request freed while its timer still counts down must not fire later
+    // against whatever is allocated there next (see `free_mem_handler`);
+    // the request is the user pointer.
+    let size = ctx.heap.size_of_live_alloc(block).unwrap_or(1);
+    ctx.timers.remove_within(block, size);
     poison_freed_block(ctx, block);
     ctx.heap
         .free(block)
@@ -1085,6 +1092,7 @@ fn free_pooled_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let rounded = round_up_8(byte_size);
     match ctx.heap.size_of_live_alloc(addr) {
         Some(actual) if actual == rounded => {
+            ctx.timers.remove_within(addr, actual); // see `free_mem_handler`
             poison_freed_block(ctx, addr);
             ctx.heap
                 .free(addr)
