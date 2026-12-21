@@ -1066,11 +1066,20 @@ pub fn create_current_task<M: AddressSpace>(
     // cli_CommandName: a real BSTR with the guest program's own name
     // (an empty BSTR if the caller didn't supply one -- see
     // CLI_COMMAND_NAME_OFFSET's doc), so GetProgramName() has real
-    // data to read instead of NUL/zero bytes.
+    // data to read instead of NUL/zero bytes. The buffer has room for a
+    // full 255-byte name and the NUL after it (the Shell's and
+    // AllocDosObject(DOS_CLI)'s do too), because startup code writes into it: vbcc's startup NUL-terminates
+    // the name in place (`clrb (a0,d0.l)`, found by stepping ACE 3.0.1
+    // through --gdbserver), and a buffer of exactly 1 + len bytes let that
+    // NUL land on the first byte of the command line allocated next, so
+    // the program saw no arguments.
     let name_bytes = program_name.as_bytes();
     let cli_command_name_addr = heap
-        .alloc(&mut *mem, 1 + (name_bytes.len().min(255) as u32))
+        .alloc(&mut *mem, crate::dosfile::CLI_BUFFER_DEFAULT + 2)
         .expect("guest heap has room for the fake cli_CommandName BSTR");
+    for i in 0..crate::dosfile::CLI_BUFFER_DEFAULT + 2 {
+        mem.write_u8(cli_command_name_addr.wrapping_add(i), 0);
+    }
     write_bstr(mem, cli_command_name_addr, name_bytes);
     mem.write_u32(
         cli_addr + CLI_COMMAND_NAME_OFFSET,
@@ -4090,6 +4099,29 @@ mod tests {
             "and it is still registered"
         );
     }
+    /// vbcc's startup NUL-terminates `cli_CommandName` in place, one byte past
+    /// the name, so the buffer must be larger than the name; at exactly
+    /// 1 + len the NUL fell on the first byte of the command line.
+    #[test]
+    fn cli_command_name_has_room_for_startup_code_to_terminate_it() {
+        for name in ["ace".to_string(), "n".repeat(255)] {
+            let mut mem = FlatMemory::new(0x2_0000);
+            let mut heap = GuestHeap::new(0x1000, 0x1_0000);
+            let task = create_current_task(&mut mem, &mut heap, 0x8000, 0x9000, &name, 0, 0, 0);
+            let cli = crate::addr_from_bptr(mem.read_u32(task + PR_CLI_OFFSET));
+            let at = crate::addr_from_bptr(mem.read_u32(cli + CLI_COMMAND_NAME_OFFSET));
+            let extent = heap.extent_of_live_alloc(at).expect("a live allocation");
+            let len = name.len() as u32;
+            assert!(
+                extent.user_size > 1 + len,
+                "the length byte, {len} name bytes and the NUL, not {} bytes",
+                extent.user_size
+            );
+            assert_eq!(mem.read_u8(at), len as u8, "BSTR length");
+            assert_eq!(mem.read_u8(at + 1 + len), 0, "and a NUL after the name");
+        }
+    }
+
     use crate::backend::{M68kCpu, TRAP_TABLE_END};
     use crate::dispatch::{EXIT_STUB_ADDR, Runtime, StartConfig, TraceEvent};
     use crate::memory::FlatMemory;
