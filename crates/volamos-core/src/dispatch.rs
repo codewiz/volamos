@@ -1302,6 +1302,9 @@ pub struct HandlerContext<'a, C: Cpu> {
     pub devices: &'a crate::execio::DeviceRegistry<C>,
     /// `scsi.device`'s units, one per `-D`/`--disk` image (issue #461).
     pub disks: &'a mut crate::scsidev::ScsiDevice,
+    /// Set by `ColdReboot` ([`crate::exectask`]): the run ends as a reset
+    /// would end it. See [`Runtime::cold_rebooted`].
+    pub cold_reboot: &'a mut bool,
 }
 
 /// A host-side implementation of one AmigaOS library call.
@@ -3258,6 +3261,8 @@ pub struct Runtime<C: Cpu> {
     devices: crate::execio::DeviceRegistry<C>,
     /// `scsi.device`'s units -- see [`HandlerContext::disks`].
     disks: crate::scsidev::ScsiDevice,
+    /// Whether the program called `ColdReboot`, which ended the run.
+    cold_reboot: bool,
     /// When the running task's time slice ends (issue #461): armed while
     /// another task of equal or higher priority is `Ready`
     /// ([`TaskScheduler::has_ready_rival`]), cleared at every committed
@@ -4311,6 +4316,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             },
             devices,
             disks: crate::scsidev::ScsiDevice::new(),
+            cold_reboot: false,
             quantum_end: None,
             launch_poll: None,
             launch_tick: LAUNCH_TICK,
@@ -4703,6 +4709,13 @@ impl<C: Cpu + 'static> Runtime<C> {
             .load_seg_from_host_path(&mut self.heap, &mut self.mem, host_path)?;
         self.start_at_seglist(bptr);
         Ok(())
+    }
+
+    /// Whether the program called `ColdReboot`, which ended the run (with
+    /// status 0, as the exit it stands for): a reset ends everything on a real
+    /// machine, and the call never returns.
+    pub fn cold_rebooted(&self) -> bool {
+        self.cold_reboot
     }
 
     /// Whether a timer request at `ioreq` is still counting down (tests).
@@ -6875,6 +6888,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                         timers: &mut self.timers,
                         devices: &self.devices,
                         disks: &mut self.disks,
+                        cold_reboot: &mut self.cold_reboot,
                     };
                     let pushes_before = ctx.continuations.pushes;
                     let call_info = self.table.dispatch(opcode, &mut ctx)?;

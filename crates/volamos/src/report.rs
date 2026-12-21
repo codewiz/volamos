@@ -170,6 +170,9 @@ pub enum Reason {
     Sanitizer,
     /// `--timeout` or `--max-instructions` stopped it, status 97.
     Limit,
+    /// The guest called `ColdReboot`, which ended the run with status 0, as a
+    /// reset ends everything on a real machine.
+    ColdReboot,
     /// volamos could not carry the run through (status 98); the message is
     /// the `volamos: ...` line printed to stderr.
     RuntimeError(String),
@@ -186,6 +189,7 @@ impl Reason {
             Reason::Normal => "normal",
             Reason::Sanitizer => "sanitizer",
             Reason::Limit => "limit",
+            Reason::ColdReboot => "cold_reboot",
             Reason::RuntimeError(_) => "runtime_error",
             Reason::ConfigError(_) => "config_error",
             Reason::Forced => "forced",

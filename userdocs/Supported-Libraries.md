@@ -631,6 +631,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   device. A `DoIO` the device does not complete at once blocks the task
   until the device replies it (from another task, a software interrupt,
   anywhere), as on real exec.
+- `ColdReboot`: ends the whole run with status 0, as a reset would, and says so
+  on stderr (see [Exit codes](CLI-Reference.md#exit-codes)).
 - `Alert`, `RawDoFmt` (a field width or precision is capped at 4096; a `NULL`
   `PutChProc`, V45.1's default `stuffChar`, stores the text and its `NUL` at
   `PutChData`).

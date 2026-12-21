@@ -4000,6 +4000,25 @@ pub(crate) fn eclock_ticks_now<C: Cpu>(cpu: &C) -> u64 {
     }
 }
 
+/// `ColdReboot` (LVO -726, V36): resets the machine, and never returns. Here that
+/// is the end of the whole run, every task included, as an exit with status 0:
+/// the program did what it was written to do, and there is no boot to start
+/// again (a harness that wants to know reads `outcome.reason` of
+/// `--report-json`, `cold_reboot`). One line on stderr says so. Output is
+/// flushed, files closed and an exit hook run as for any exit; the reset
+/// capture vectors (`ColdCapture`, `CoolCapture`, `WarmCapture`) a program may
+/// have installed are not run, as there is no ROM to run them from.
+fn cold_reboot_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    eprintln!("volamos: ColdReboot called, stopping as a reset would");
+    *ctx.cold_reboot = true;
+    // To the exit stub, as if the program had returned with status 0: the
+    // post-dispatch epilogue must not pop the caller's return address.
+    ctx.cpu.set_data_register(DataRegister(0), 0);
+    ctx.cpu.set_pc(crate::dispatch::EXIT_STUB_ADDR);
+    ctx.continuations.skip_epilogue_once();
+    Ok(())
+}
+
 /// Registers every implemented task/signal handler: `exec.library`'s
 /// `FindTask`/`SetSignal`/`SetExcept`/`Wait`/`Signal`/`AllocSignal`/
 /// `FreeSignal`/`StackSwap`/`Forbid`/`Permit`/`Disable`/`Enable`/
@@ -4047,6 +4066,7 @@ pub fn register_exectask_handlers<C: Cpu + 'static>(
     reg_exec!("StackSwap", stack_swap_handler::<C>);
     reg_exec!("AddTask", add_task_handler::<C>);
     reg_exec!("RemTask", rem_task_handler::<C>);
+    reg_exec!("ColdReboot", cold_reboot_handler::<C>);
     reg_exec!("Forbid", forbid_handler::<C>);
     reg_exec!("Permit", permit_handler::<C>);
     reg_exec!("Disable", disable_handler::<C>);

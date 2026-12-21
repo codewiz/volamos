@@ -5153,6 +5153,7 @@ fn run(opts: &Options) -> Result<i32, String> {
     }
     let violated =
         report_sanitizer_violations(&runtime, loaded.as_ref().map(|load| (&hunk_file, load)));
+    let cold_rebooted = runtime.cold_rebooted();
     report_emulated_cycles(&runtime);
     if profiling {
         write_profile_outputs(
@@ -5225,7 +5226,12 @@ fn run(opts: &Options) -> Result<i32, String> {
         other => {
             // An error is `main`'s to describe, with the detail noted above.
             if other.is_ok() {
-                report::set_outcome(guest_exit, report::Reason::Normal);
+                let reason = if cold_rebooted {
+                    report::Reason::ColdReboot
+                } else {
+                    report::Reason::Normal
+                };
+                report::set_outcome(guest_exit, reason);
             }
             other
         }

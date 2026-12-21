@@ -53,6 +53,14 @@ return code above 255 (or negative) is reduced to its low byte, except
 that a non-zero code whose low byte is zero (256, 512, …) becomes `255`
 rather than reading as success.
 
+A program that calls `ColdReboot` ends the run with status **`0`**, as a
+reset would end everything on a real machine (the call never returns): every
+task stops, output is flushed and files are closed as for any exit, and one
+line on stderr (`volamos: ColdReboot called, stopping as a reset would`) says
+why. [`--report-json`](#-report-json-file) records it as `outcome.reason`
+`cold_reboot`. The capture vectors a program may have set for a reset
+(`ColdCapture`, `CoolCapture`, `WarmCapture`) are not run.
+
 volamos produces its own exit code only when the guest never ran to
 its own `rts`:
 
@@ -2273,6 +2281,7 @@ something that was not asked for are `null`, never missing.
 | `reason` | Meaning | `exit_code` |
 | --- | --- | --- |
 | `normal` | The guest returned | its own |
+| `cold_reboot` | The guest called `ColdReboot`, which ended the run (see [Exit codes](#exit-codes)); with `--sanitize` violations it is `sanitizer`, as for any run | `0` |
 | `sanitizer` | [`--sanitize`](#-sanitize) reported violations | `99` |
 | `limit` | [`--timeout` or `--max-instructions`](#-timeout-seconds-max-instructions-n) stopped it | `97` |
 | `runtime_error` | volamos could not carry the run through | `98` |
