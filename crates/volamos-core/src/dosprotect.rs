@@ -92,12 +92,13 @@ pub(crate) fn set_protection(dos: &DosState, name: &str, mask: u32) -> Result<()
     // read_or_host_date, not unwrap_or_default: creating a sidecar
     // here must not stamp the file with the AmigaOS epoch and lose its
     // real date (issue #287 -- see that function's doc).
-    let mut sidecar_meta = dosmeta::read_or_host_date(&host_path);
+    let sidecars = vfs.sidecars_enabled(&host_path);
+    let mut sidecar_meta = dosmeta::read_or_host_date(&host_path, sidecars);
     sidecar_meta.prot = mask;
     // Best-effort: a sidecar write failure shouldn't fail the whole
     // call when the real host permission change (the primary,
     // always-real effect) already succeeded above.
-    let _ = dosmeta::write_sidecar(&host_path, &sidecar_meta);
+    let _ = dosmeta::write_sidecar_if(sidecars, &host_path, &sidecar_meta);
     Ok(())
 }
 

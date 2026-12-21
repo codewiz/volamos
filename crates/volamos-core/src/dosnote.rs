@@ -60,13 +60,14 @@ fn set_comment_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 
         // read_or_host_date, not unwrap_or_default -- see its doc:
         // creating a sidecar must not reset the file's date (issue #287).
-        let mut sidecar_meta = dosmeta::read_or_host_date(&host_path);
+        let sidecars = vfs.sidecars_enabled(&host_path);
+        let mut sidecar_meta = dosmeta::read_or_host_date(&host_path, sidecars);
         sidecar_meta.comment = if comment.is_empty() {
             None
         } else {
             Some(comment)
         };
-        dosmeta::write_sidecar(&host_path, &sidecar_meta).map_err(|e| map_io_error(&e))
+        dosmeta::write_sidecar_if(sidecars, &host_path, &sidecar_meta).map_err(|e| map_io_error(&e))
     })();
 
     match result {

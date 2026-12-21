@@ -334,6 +334,14 @@ impl DosState {
         )
     }
 
+    /// Whether `host_path` keeps `.uaem` metadata sidecars
+    /// ([`crate::vfs::Vfs::sidecars_enabled`]); yes without a [`crate::vfs::Vfs`].
+    pub(crate) fn sidecars_on(&self, host_path: &Path) -> bool {
+        self.vfs
+            .as_ref()
+            .is_none_or(|vfs| vfs.sidecars_enabled(host_path))
+    }
+
     /// Fails with [`ERROR_OBJECT_IN_USE`] if the file at `host_path` is open
     /// with an exclusive lock.
     pub(crate) fn check_not_in_use(&self, host_path: &Path) -> Result<(), i32> {
@@ -463,7 +471,9 @@ impl DosState {
                 })
                 .map_err(|e| map_io_error(&e))?;
         }
-        let _ = std::fs::remove_file(dosmeta::sidecar_path(&host_path));
+        if self.sidecars_on(&host_path) {
+            let _ = std::fs::remove_file(dosmeta::sidecar_path(&host_path));
+        }
         Ok(())
     }
 
@@ -539,9 +549,18 @@ impl DosState {
         vfs.check_writable(&new_path)
             .map_err(|e| map_vfs_error(&e))?;
         std::fs::rename(&old_path, &new_path).map_err(|e| map_io_error(&e))?;
+        // The sidecar goes with the file where both places keep them. Moved
+        // to one that does not, it is removed (the metadata is dropped, as
+        // there is nowhere to keep it, and a later file of the old name must
+        // not inherit it); from one that does not, it is not this
+        // volume's to touch.
         let old_sidecar = dosmeta::sidecar_path(&old_path);
-        if old_sidecar.exists() {
-            let _ = std::fs::rename(old_sidecar, dosmeta::sidecar_path(&new_path));
+        if vfs.sidecars_enabled(&old_path) && old_sidecar.exists() {
+            if vfs.sidecars_enabled(&new_path) {
+                let _ = std::fs::rename(old_sidecar, dosmeta::sidecar_path(&new_path));
+            } else {
+                let _ = std::fs::remove_file(old_sidecar);
+            }
         }
         Ok(())
     }
@@ -761,7 +780,15 @@ impl DosState {
         let meta = std::fs::metadata(&host_path).map_err(|e| map_io_error(&e))?;
         let is_dir = meta.is_dir();
         let size = if is_dir { 0 } else { fib_size(meta.len()) };
-        fill_fib(mem, fib_addr, &display_name, is_dir, size, &host_path);
+        fill_fib(
+            mem,
+            fib_addr,
+            &display_name,
+            is_dir,
+            size,
+            &host_path,
+            self.sidecars_on(&host_path),
+        );
         Ok(())
     }
 
@@ -1182,7 +1209,15 @@ impl DosState {
         let meta = std::fs::metadata(&host_path).map_err(|e| map_io_error(&e))?;
         let is_dir = meta.is_dir();
         let size = if is_dir { 0 } else { fib_size(meta.len()) };
-        fill_fib(mem, fib_addr, &display_name, is_dir, size, &host_path);
+        fill_fib(
+            mem,
+            fib_addr,
+            &display_name,
+            is_dir,
+            size,
+            &host_path,
+            self.sidecars_on(&host_path),
+        );
 
         if is_dir {
             let entries = merged_dir_entries(self, addr, &host_path)?;
@@ -1231,7 +1266,15 @@ impl DosState {
         let meta = std::fs::metadata(&entry_path).map_err(|e| map_io_error(&e))?;
         let is_dir = meta.is_dir();
         let size = if is_dir { 0 } else { fib_size(meta.len()) };
-        fill_fib(mem, fib_addr, &name, is_dir, size, &entry_path);
+        fill_fib(
+            mem,
+            fib_addr,
+            &name,
+            is_dir,
+            size,
+            &entry_path,
+            self.sidecars_on(&entry_path),
+        );
         Ok(())
     }
 }
@@ -1409,6 +1452,7 @@ pub(crate) fn fill_fib(
     is_dir: bool,
     size: u32,
     host_path: &Path,
+    sidecars: bool,
 ) {
     let entry_type = if is_dir {
         ENTRY_TYPE_DIR
@@ -1424,7 +1468,7 @@ pub(crate) fn fill_fib(
     // fixed epoch, `make`, `List SINCE` and a libc `stat()` all saw
     // every file as equally ancient, including one the guest had just
     // written.
-    let meta = dosmeta::read_or_host_date(host_path);
+    let meta = dosmeta::read_or_host_date(host_path, sidecars);
 
     mem.write_u32(
         fib_addr.wrapping_add(FIB_DISKKEY_OFFSET),
@@ -2350,6 +2394,114 @@ mod tests {
         let mut dos = DosState::new(Some(vfs_over(tmp.path())));
         dos.delete_file("SYS:f.txt").unwrap();
         assert!(!tmp.path().join("f.txt").exists());
+    }
+
+    fn vfs_without_sidecars(root: &Path, names: &[&str]) -> Vfs {
+        Vfs::new(VfsConfig {
+            volumes: vec![("SYS".to_string(), root.to_path_buf())],
+            cwd: "SYS:".to_string(),
+            no_sidecars: names.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        })
+        .expect("build vfs")
+    }
+
+    /// Where sidecars are off (`--no-sidecars`, issue #684) an existing `.uaem` is
+    /// not read, a change of protection or comment succeeds and writes none, and
+    /// `Delete` and `Rename` leave the one that is there alone. Under `*`, or a
+    /// volume's name, and not elsewhere.
+    #[test]
+    fn no_sidecars_ignores_and_leaves_alone_the_uaem_files() {
+        for names in [&["SYS"][..], &["*"][..]] {
+            let tmp = TempDir::new("no-sidecars");
+            let path = tmp.path().join("f.txt");
+            fs::write(&path, b"hi").unwrap();
+            let meta = crate::dosmeta::Meta {
+                prot: 0x11,
+                date: (0, 0, 0),
+                comment: Some(b"note".to_vec()),
+            };
+            crate::dosmeta::write_sidecar(&path, &meta).unwrap();
+            let sidecar = crate::dosmeta::sidecar_path(&path);
+
+            let mut heap = GuestHeap::new(0x1000, 0x4000);
+            let mut mem = FlatMemory::new(0x4000);
+            let mut dos = DosState::new(Some(vfs_without_sidecars(tmp.path(), names)));
+            let bptr = dos
+                .lock(&mut heap, &mut mem, "SYS:f.txt", SHARED_LOCK)
+                .unwrap();
+            dos.examine(&mut mem, addr_from_bptr(bptr), 0x2000).unwrap();
+            assert_eq!(
+                mem.read_u32(0x2000 + FIB_PROTECTION_OFFSET),
+                0,
+                "{names:?}: the sidecar's protection is not read"
+            );
+
+            crate::dosprotect::set_protection(&dos, "SYS:f.txt", 0x2).expect("accepted");
+            assert_eq!(
+                crate::dosmeta::read_sidecar(&path),
+                Some(meta.clone()),
+                "{names:?}: and nothing is written"
+            );
+
+            dos.rename("SYS:f.txt", "SYS:g.txt").unwrap();
+            assert!(sidecar.exists(), "{names:?}: rename leaves it where it was");
+            dos.delete_file("SYS:g.txt").unwrap();
+            assert!(sidecar.exists(), "{names:?}: delete leaves it too");
+        }
+    }
+
+    /// A file renamed from a volume that keeps sidecars to one that does not
+    /// takes its sidecar off the old name; the other way round leaves none.
+    #[test]
+    fn rename_between_a_sidecar_volume_and_one_without_drops_the_old_sidecar() {
+        let on = TempDir::new("rename-on");
+        let off = TempDir::new("rename-off");
+        let path = on.path().join("f.txt");
+        fs::write(&path, b"hi").unwrap();
+        let meta = crate::dosmeta::Meta {
+            prot: 0x11,
+            date: (0, 0, 0),
+            comment: None,
+        };
+        crate::dosmeta::write_sidecar(&path, &meta).unwrap();
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![
+                ("SYS".to_string(), on.path().to_path_buf()),
+                ("WORK".to_string(), off.path().to_path_buf()),
+            ],
+            cwd: "SYS:".to_string(),
+            no_sidecars: vec!["WORK".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut dos = DosState::new(Some(vfs));
+        dos.rename("SYS:f.txt", "WORK:g.txt").unwrap();
+        assert!(
+            !crate::dosmeta::sidecar_path(&path).exists(),
+            "not left behind"
+        );
+        assert!(!crate::dosmeta::sidecar_path(&off.path().join("g.txt")).exists());
+    }
+
+    #[test]
+    fn no_sidecars_names_one_volume_and_leaves_another_alone() {
+        let tmp = TempDir::new("no-sidecars-other");
+        let other = TempDir::new("no-sidecars-other-vol");
+        let path = other.path().join("f.txt");
+        fs::write(&path, b"hi").unwrap();
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![
+                ("SYS".to_string(), tmp.path().to_path_buf()),
+                ("WORK".to_string(), other.path().to_path_buf()),
+            ],
+            cwd: "SYS:".to_string(),
+            no_sidecars: vec!["SYS".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!vfs.sidecars_enabled(&tmp.path().join("x")));
+        assert!(vfs.sidecars_enabled(&path), "WORK keeps its sidecars");
     }
 
     #[test]

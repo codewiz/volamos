@@ -362,10 +362,19 @@ pub struct VfsConfig {
     /// the guest may read but not change -- see the module docs'
     /// "Read-only volumes". Each must resolve when the [`Vfs`] is built.
     pub read_only: Vec<String>,
+    /// Volume and assign names (case-insensitive) whose host directories
+    /// keep no `.uaem` metadata sidecars, or [`ALL_NAMES`] for every one
+    /// (see [`Vfs::sidecars_enabled`]). Each must resolve when the [`Vfs`] is
+    /// built.
+    pub no_sidecars: Vec<String>,
     /// Files the runtime provides at Amiga paths (issue #629), such as the
     /// audio mode file `DEVS:AudioModes/VOLAMOS`: see [`VirtualFiles`].
     pub virtual_files: VirtualFiles,
 }
+
+/// The [`VfsConfig::no_sidecars`] name that stands for every volume and
+/// assign (not a possible volume name).
+pub const ALL_NAMES: &str = "*";
 
 /// Files the runtime itself provides, that appear at Amiga paths whether
 /// or not the host has anything there (issue #629).
@@ -571,6 +580,10 @@ pub struct Vfs {
     /// first use, so it is looked for again until it does (see
     /// [`Self::canonical_root`]).
     read_only_roots: Vec<(PathBuf, std::sync::OnceLock<PathBuf>)>,
+    /// The host directories [`VfsConfig::no_sidecars`] names, resolved the
+    /// same way; `no_sidecars_everywhere` when it holds [`ALL_NAMES`].
+    no_sidecar_roots: Vec<(PathBuf, std::sync::OnceLock<PathBuf>)>,
+    no_sidecars_everywhere: bool,
     /// The host roots of [`VfsConfig::volumes`], in the same order, with
     /// their canonical forms cached the same way, for
     /// [`Self::amiga_path_for_host_dir`].
@@ -596,6 +609,8 @@ impl Vfs {
         let mut vfs = Vfs {
             config,
             read_only_roots: Vec::new(),
+            no_sidecar_roots: Vec::new(),
+            no_sidecars_everywhere: false,
             volume_roots,
             device_volumes: Vec::new(),
             cwd_on_device: false,
@@ -611,6 +626,18 @@ impl Vfs {
         // The generated files are the runtime's, not the guest's to change.
         roots.extend(vfs.config.virtual_files.root.clone());
         vfs.read_only_roots = roots
+            .into_iter()
+            .map(|root| (root, std::sync::OnceLock::new()))
+            .collect();
+        let mut roots = Vec::new();
+        for name in &vfs.config.no_sidecars {
+            if name.trim_end_matches(':') == ALL_NAMES {
+                vfs.no_sidecars_everywhere = true;
+            } else {
+                roots.extend(vfs.assign_targets(name.trim_end_matches(':'), 0)?);
+            }
+        }
+        vfs.no_sidecar_roots = roots
             .into_iter()
             .map(|root| (root, std::sync::OnceLock::new()))
             .collect();
@@ -649,6 +676,27 @@ impl Vfs {
             });
         }
         Ok(())
+    }
+
+    /// Whether `host_path` keeps `.uaem` metadata sidecars: `false` when it
+    /// lies inside a volume or assign [`VfsConfig::no_sidecars`] names, or
+    /// they are off everywhere. Then an existing sidecar is not read, a
+    /// change of protection, comment or date is accepted and not stored, and
+    /// none is created, moved or removed.
+    pub fn sidecars_enabled(&self, host_path: &Path) -> bool {
+        if self.no_sidecars_everywhere {
+            return false;
+        }
+        if self.no_sidecar_roots.is_empty() {
+            return true;
+        }
+        // Where the entry itself is, not what a link points at: the sidecar
+        // is a sibling of the entry.
+        let entry = canonical_entry(host_path);
+        !self
+            .no_sidecar_roots
+            .iter()
+            .any(|root| entry.starts_with(self.canonical_root(root).as_ref()))
     }
 
     /// Whether `host_path` lies inside a read-only volume or assign.

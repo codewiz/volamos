@@ -79,6 +79,10 @@ pub(crate) struct Overrides {
     /// `READ_ONLY`/`--read-only`: volume and assign names the guest may
     /// not change (issue #455). Repeatable; every source's names apply.
     pub(crate) read_only: Vec<String>,
+    /// `NO_SIDECARS`/`--no-sidecars`: volume and assign names (or `*`) that
+    /// keep no `.uaem` metadata sidecars (issue #684). Repeatable; every
+    /// source's names apply.
+    pub(crate) no_sidecars: Vec<String>,
     /// `PATH`/`--path`: directories (Amiga paths) a bare command name is
     /// looked for in between the current directory and `C:`. Repeatable; a
     /// value may join several with `+`. A higher-priority source's
@@ -235,6 +239,10 @@ pub(crate) fn parse(source: &str) -> Result<Overrides, String> {
                 let name = read_only_name(value).map_err(with_line)?;
                 overrides.read_only.push(name);
             }
+            "NO_SIDECARS" => {
+                let name = no_sidecars_name(value).map_err(with_line)?;
+                overrides.no_sidecars.push(name);
+            }
             "PATH" => {
                 overrides.path.push(path_dir(value).map_err(with_line)?);
             }
@@ -372,6 +380,11 @@ pub(crate) fn merge(higher: Overrides, lower: Overrides) -> Overrides {
             .read_only
             .into_iter()
             .chain(higher.read_only)
+            .collect(),
+        no_sidecars: lower
+            .no_sidecars
+            .into_iter()
+            .chain(higher.no_sidecars)
             .collect(),
         path: higher.path.into_iter().chain(lower.path).collect(),
         timeout: higher.timeout.or(lower.timeout),
@@ -836,6 +849,17 @@ pub(crate) fn read_only_name(value: &str) -> Result<String, String> {
         ));
     }
     Ok(name.to_string())
+}
+
+/// A `NO_SIDECARS`/`--no-sidecars` value: a volume or assign name (as for
+/// `READ_ONLY`), or `*` for every one.
+pub(crate) fn no_sidecars_name(value: &str) -> Result<String, String> {
+    let name = value.trim().trim_end_matches(':');
+    if name == volamos_core::vfs::ALL_NAMES {
+        return Ok(name.to_string());
+    }
+    read_only_name(value)
+        .map_err(|_| format!("NO_SIDECARS expects a volume or assign NAME or *, got {value:?}"))
 }
 
 #[cfg(test)]

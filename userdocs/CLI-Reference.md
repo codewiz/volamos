@@ -2,7 +2,7 @@
 
 ```
 volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target...]]...
-        [--read-only NAME]... [--path DIR]... [--var NAME=VALUE]... [--term-escapes auto|on|off] [--term-charset auto|on|off]
+        [--read-only NAME]... [--no-sidecars NAME]... [--path DIR]... [--var NAME=VALUE]... [--term-escapes auto|on|off] [--term-charset auto|on|off]
         [--key HOSTKEY=AMIGAKEY]...
         [--cwd AMIGAPATH] [--auto-assign HOSTDIR] [--defaults|--no-defaults]
         [--volumes-dir HOSTDIR] [--stack SIZE] [--ram SIZE] [--chip SIZE] [--fast SIZE]
@@ -158,6 +158,24 @@ volamos -V WORK:/home/me/project --read-only WORK some-tool
 A name that isn't a volume or assign is an error (exit `98`), and one
 with a path in it (`WORK:sub`) a usage error (exit `2`). The `.volamos`
 key is `READ_ONLY`.
+
+## `--no-sidecars NAME`
+
+Keeps no `.uaem` metadata sidecar files for the volume or assign `NAME`, or
+for every volume and assign with `*`. By default `SetProtection`,
+`SetComment` and `SetFileDate` write a `<name>.uaem` file beside the host
+file, which a host directory (a project, a git tree) can do without. Repeatable.
+See [Metadata sidecars](Volumes-and-Assigns.md#metadata-sidecars-no-sidecars)
+for what changes.
+
+```sh
+volamos -a SRC:/home/me/project/src --no-sidecars SRC some-tool
+volamos --no-sidecars '*' some-tool
+```
+
+`NAME` follows the same rules as for `--read-only`: a name that isn't a
+volume or assign is an error (exit `98`), one with a path in it a usage error
+(exit `2`). The `.volamos` key is `NO_SIDECARS`.
 
 ## `--path DIR`
 

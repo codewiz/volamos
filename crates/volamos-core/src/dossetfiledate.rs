@@ -67,9 +67,10 @@ pub(crate) fn set_file_date(
     vfs.check_writable(&host_path)
         .map_err(|e| crate::dosfile::map_vfs_error(&e))?;
 
-    let mut sidecar_meta = dosmeta::read_or_host_date(&host_path);
+    let sidecars = vfs.sidecars_enabled(&host_path);
+    let mut sidecar_meta = dosmeta::read_or_host_date(&host_path, sidecars);
     sidecar_meta.date = (days, minute, tick);
-    dosmeta::write_sidecar(&host_path, &sidecar_meta).map_err(|e| map_io_error(&e))?;
+    dosmeta::write_sidecar_if(sidecars, &host_path, &sidecar_meta).map_err(|e| map_io_error(&e))?;
 
     // Move the host file's own modification time too, not just the
     // sidecar. Since issue #287 that mtime is what `fib_Date` reports

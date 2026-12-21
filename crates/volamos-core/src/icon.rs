@@ -220,7 +220,11 @@ fn default_type_for(ctx: &HandlerContext<'_, impl Cpu>, name: &str) -> Option<u8
         });
         return Some(if is_root { WBDISK } else { WBDRAWER });
     }
-    let protection = crate::dosmeta::read_sidecar(&host).map_or(0, |meta| meta.prot);
+    let protection = if vfs.sidecars_enabled(&host) {
+        crate::dosmeta::read_sidecar(&host).map_or(0, |meta| meta.prot)
+    } else {
+        0
+    };
     Some(if protection & crate::dosprotect::FIBF_EXECUTE == 0 {
         WBTOOL
     } else {

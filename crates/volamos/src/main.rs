@@ -396,6 +396,10 @@ struct Options {
     /// `--read-only`/`READ_ONLY`: volume and assign names the guest may
     /// not change (issue #455); see `volamos_core::vfs`'s module docs.
     read_only: Vec<String>,
+    /// `--no-sidecars`/`NO_SIDECARS`: volume and assign names (or `*`) that
+    /// keep no `.uaem` metadata sidecars (issue #684); see
+    /// `volamos_core::vfs::Vfs::sidecars_enabled`.
+    no_sidecars: Vec<String>,
     /// `--path`/`PATH`: the command search path, Amiga directories; see
     /// `volamos_core::dispatch::Runtime::set_command_dirs`.
     path: Vec<String>,
@@ -641,6 +645,11 @@ fn parse_read_only_arg(s: &str) -> Result<String, String> {
     config::read_only_name(s).map_err(|e| e.replace("READ_ONLY", "--read-only"))
 }
 
+/// Parses a `--no-sidecars NAME` argument.
+fn parse_no_sidecars_arg(s: &str) -> Result<String, String> {
+    config::no_sidecars_name(s).map_err(|e| e.replace("NO_SIDECARS", "--no-sidecars"))
+}
+
 /// Parses a `--var NAME=VALUE` argument.
 fn parse_var_arg(s: &str) -> Result<(String, String), String> {
     let (name, value) = split_var("--var", s)?;
@@ -844,6 +853,24 @@ struct Cli {
                       program reaches them."
     )]
     read_only: Vec<String>,
+
+    /// Keep no .uaem metadata sidecar files on a volume or assign, or * for all (repeatable)
+    #[arg(
+        long = "no-sidecars",
+        value_name = "NAME",
+        value_parser = parse_no_sidecars_arg,
+        help_heading = "Filesystem",
+        long_help = "Keep no `<name>.uaem` metadata sidecar files (the protection bits, \
+                      comment and date a host file cannot hold) for the volume or assign NAME \
+                      (from -V, -a, a config file or the defaults, such as SYS), or for every \
+                      volume and assign with `*` (repeatable). An existing sidecar there is not \
+                      read; SetProtection, SetComment and SetFileDate succeed and store \
+                      nothing, so a program can still call them; none is created, and Rename \
+                      and Delete leave an existing one alone. The setting follows the host \
+                      directories NAME stands for, so an assign to a subdirectory covers just \
+                      that tree."
+    )]
+    no_sidecars: Vec<String>,
 
     /// Add a directory to the command search path (repeatable)
     #[arg(
@@ -1956,6 +1983,7 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
         assigns: cli.assign,
         vars: cli.var,
         read_only: cli.read_only,
+        no_sidecars: cli.no_sidecars,
         path: cli.path,
         timeout: cli.timeout,
         max_instructions: cli.max_instructions,
@@ -2980,6 +3008,7 @@ fn resolve(
         assigns: overrides.assigns,
         vars: overrides.vars,
         read_only: overrides.read_only,
+        no_sidecars: overrides.no_sidecars,
         path: overrides.path,
         timeout: overrides.timeout,
         max_instructions: overrides.max_instructions,
@@ -3120,6 +3149,7 @@ fn vfs_config_from_opts(opts: &Options) -> Option<VfsConfig> {
         cwd: default_cwd(opts),
         lazy_volumes: opts.lazy_volumes.clone(),
         read_only: opts.read_only.clone(),
+        no_sidecars: opts.no_sidecars.clone(),
         virtual_files: opts.virtual_files.clone(),
     };
     // A directory no volume covers gets one of its own, so the program
@@ -7279,6 +7309,7 @@ mod tests {
             "-a",
             "--assign",
             "--read-only",
+            "--no-sidecars",
             "--path",
             "--timeout",
             "--max-instructions",

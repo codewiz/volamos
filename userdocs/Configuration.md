@@ -43,6 +43,7 @@ Each key mirrors a [CLI Reference](CLI-Reference.md) flag directly:
 | `DISK` | `-D`/`--disk` | `IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,mountall]`, repeatable; a relative `IMAGE` is taken from the config file's directory |
 | `ASSIGN` | `-a`/`--assign` | `NAME:target[+target...]`, repeatable |
 | `READ_ONLY` | `--read-only` | a volume or assign `NAME`, repeatable; see [Read-only volumes](Volumes-and-Assigns.md#read-only-volumes-read-only) |
+| `NO_SIDECARS` | `--no-sidecars` | a volume or assign `NAME`, or `*` for all, repeatable; see [Metadata sidecars](Volumes-and-Assigns.md#metadata-sidecars-no-sidecars) |
 | `PATH` | `--path` | an Amiga directory for the command search path, repeatable; see [`--path`](CLI-Reference.md#-path-dir) |
 | `VAR` | `--var` | `NAME=VALUE` (so `VAR=NAME=VALUE`), repeatable |
 | `CWD` | `--cwd` | |
@@ -65,7 +66,7 @@ Each key mirrors a [CLI Reference](CLI-Reference.md) flag directly:
 | `DEFAULTS` | `--defaults`/`--no-defaults` | `true`/`false`; see [Volumes and Assigns](Volumes-and-Assigns.md#standard-defaults) |
 | `VOLUMES_DIR` | `--volumes-dir` | where the default `SYS:` volume lives |
 
-`VOLUME`/`ASSIGN`/`READ_ONLY`/`VAR`/`KEY` are **repeatable** — one line per
+`VOLUME`/`ASSIGN`/`READ_ONLY`/`NO_SIDECARS`/`VAR`/`KEY` are **repeatable** — one line per
 entry, same as giving `-V`/`-a`/`--read-only`/`--var`/`--key` more than
 once. Every source's `READ_ONLY` names apply together: a config file can
 make a volume read-only, and nothing else can make it writable again. Every other key is **singular**: if

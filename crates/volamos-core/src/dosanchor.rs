@@ -287,6 +287,7 @@ fn write_match_result(
     size: u32,
     display_path: &str,
     host_path: &Path,
+    sidecars: bool,
     device: Option<(&DosState, u32, Option<&str>)>,
 ) -> Result<(), i32> {
     if let Some((dos, dir_lock_addr, entry)) = device {
@@ -299,7 +300,15 @@ fn write_match_result(
             mem.write_u8(achain_addr + AN_INFO_OFFSET + i, b);
         }
     } else {
-        fill_fib(mem, ap_addr + AP_INFO_OFFSET, name, is_dir, size, host_path);
+        fill_fib(
+            mem,
+            ap_addr + AP_INFO_OFFSET,
+            name,
+            is_dir,
+            size,
+            host_path,
+            sidecars,
+        );
         fill_fib(
             mem,
             achain_addr + AN_INFO_OFFSET,
@@ -307,6 +316,7 @@ fn write_match_result(
             is_dir,
             size,
             host_path,
+            sidecars,
         );
     }
 
@@ -493,6 +503,7 @@ fn match_first(
             size,
             &pat_str,
             &entry.host_path,
+            dos.sidecars_on(&entry.host_path),
             device.then_some((&*dos, addr, None)),
         ) {
             // The scan state isn't stored yet, so MatchEnd could never
@@ -589,6 +600,7 @@ fn match_first(
         size0,
         &display_path0,
         &host_path0,
+        dos.sidecars_on(&host_path0),
         device0.then_some((&*dos, addr, Some(name0.as_str()))),
     ) {
         // See the non-wildcard path above: nothing stored yet, so release
@@ -731,6 +743,7 @@ fn match_next_inner(
             size,
             &display_path,
             &host_path,
+            dos.sidecars_on(&host_path),
             device.then_some((&*dos, dir_lock_addr, Some(name.as_str()))),
         )?;
         // Same directory as the previous iteration -- per the RKRM,
@@ -776,6 +789,7 @@ fn match_next_inner(
         0,
         &display_path,
         &finished.dir_host_path,
+        dos.sidecars_on(&finished.dir_host_path),
         finished_device.then_some((&*dos, finished.dir_lock_addr, None)),
     );
     dos.unlock(heap, finished.dir_lock_addr);

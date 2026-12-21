@@ -356,6 +356,34 @@ whose root contains a read-only one can't be used to write inside it,
 and nor can a symbolic link into it. A name that doesn't resolve is an
 error at startup.
 
+## Metadata sidecars: `--no-sidecars`
+
+A host file has no place for the protection bits, comment and date AmigaDOS
+keeps, so `SetProtection`, `SetComment` and `SetFileDate` (`Protect`,
+`Filenote`, `Touch`, `Copy CLONE`) write them to a one-line
+`<name>.uaem` file beside the object, the convention FS-UAE, Amiberry and
+Copperline share. `Examine`, `ExNext`, `ExAll` and `MatchFirst` read it back,
+`Delete` removes it and `Rename` moves it. The program never sees the `.uaem`
+files in a directory listing.
+
+They end up in the host directory, which a project or a git tree may not want.
+`--no-sidecars NAME` turns them off for the volume or assign `NAME` (given
+with or without its colon), or for everything with `--no-sidecars '*'`;
+repeat it for several names, or use one `NO_SIDECARS=NAME` line each in a
+`.volamos` file. Where they are off:
+
+- an existing `.uaem` is not read: protection reads `0`, the date is the host
+  file's modification time and there is no comment;
+- `SetProtection`, `SetComment` and `SetFileDate` succeed and store nothing, so
+  a tool that sets them keeps working, but what it set is gone: a later `List`
+  does not show it (the date still moves the host file's modification time);
+- none is created, and `Rename` and `Delete` leave an existing one where it is.
+
+Like [`--read-only`](#read-only-volumes-read-only), it belongs to the host
+directories `NAME` stands for, so `-a SRC:/home/me/project/src --no-sidecars
+SRC` covers that tree and nothing else, and a `.volamos` file in a project
+directory gives that project its own setting.
+
 ## Case sensitivity
 
 Real AmigaOS filesystems are case-insensitive; most host filesystems

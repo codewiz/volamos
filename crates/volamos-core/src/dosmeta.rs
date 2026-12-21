@@ -34,6 +34,13 @@
 //! - An optional space-then-comment, to end of line (absent = no
 //!   comment). `\n`-terminated.
 //!
+//! # Where they are off
+//!
+//! [`crate::vfs::Vfs::sidecars_enabled`] says whether a path keeps them
+//! (`--no-sidecars`, issue #684). Where it does not, [`read_or_host_date`]
+//! ignores a sidecar that is there, [`write_sidecar_if`] writes nothing and
+//! succeeds, and `Delete`, `Rename` and the listings leave the files alone.
+//!
 //! # Scope
 //!
 //! [`read_sidecar`]/[`write_sidecar`] are the only two entry points;
@@ -98,11 +105,29 @@ pub(crate) struct Meta {
 /// The host mtime is a *better* default than the epoch for readers too
 /// -- it is what `fill_fib` and `ExAll` report -- so there is no caller
 /// that wants the plain `Default`.
-pub(crate) fn read_or_host_date(host_path: &std::path::Path) -> Meta {
-    read_sidecar(host_path).unwrap_or_else(|| Meta {
-        date: crate::dosdate::datestamp_for_host_path(host_path),
-        ..Default::default()
-    })
+///
+/// `enabled` is [`crate::vfs::Vfs::sidecars_enabled`] for `host_path`: when it is
+/// `false` any sidecar there is ignored and the answer is the host defaults.
+pub(crate) fn read_or_host_date(host_path: &std::path::Path, enabled: bool) -> Meta {
+    enabled
+        .then(|| read_sidecar(host_path))
+        .flatten()
+        .unwrap_or_else(|| Meta {
+            date: crate::dosdate::datestamp_for_host_path(host_path),
+            ..Default::default()
+        })
+}
+
+/// [`write_sidecar`] when `enabled` ([`crate::vfs::Vfs::sidecars_enabled`]),
+/// and otherwise nothing, successfully: a program that changes protection,
+/// comment or date where sidecars are off is told it worked and nothing is
+/// kept.
+pub(crate) fn write_sidecar_if(enabled: bool, target: &Path, meta: &Meta) -> std::io::Result<()> {
+    if enabled {
+        write_sidecar(target, meta)
+    } else {
+        Ok(())
+    }
 }
 
 impl Default for Meta {
@@ -301,7 +326,7 @@ mod tests {
         let tmp = TempDir::new("read-or-host-date");
         let target = tmp.path().join("f.txt");
         std::fs::write(&target, b"x").unwrap();
-        let meta = read_or_host_date(&target);
+        let meta = read_or_host_date(&target, true);
         assert_ne!(meta.date, (0, 0, 0), "not the epoch");
         assert_eq!(
             meta.prot,
@@ -320,12 +345,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(read_or_host_date(&target).date, (99, 1, 2));
+        assert_eq!(read_or_host_date(&target, true).date, (99, 1, 2));
+        // Sidecars off: the sidecar is there but is not read.
+        assert_ne!(read_or_host_date(&target, false).date, (99, 1, 2));
     }
 
     #[test]
     fn read_or_host_date_on_a_missing_path_is_all_defaults() {
-        let meta = read_or_host_date(std::path::Path::new("/nonexistent/volamos/287"));
+        let meta = read_or_host_date(std::path::Path::new("/nonexistent/volamos/287"), true);
         assert_eq!(meta.date, (0, 0, 0));
         assert_eq!(meta.prot, 0);
     }

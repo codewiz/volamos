@@ -186,6 +186,9 @@ enum Listing {
     /// host (and its `.uaem` sidecar) when it is reached.
     Host {
         entries: Vec<(String, std::path::PathBuf)>,
+        /// For each entry, whether its `.uaem` sidecar is kept
+        /// ([`crate::vfs::Vfs::sidecars_enabled`]).
+        sidecars: Vec<bool>,
     },
     /// A directory on a volume held in a disk image, with every entry's
     /// data from the filesystem.
@@ -195,7 +198,7 @@ enum Listing {
 impl Listing {
     fn len(&self) -> usize {
         match self {
-            Listing::Host { entries } => entries.len(),
+            Listing::Host { entries, .. } => entries.len(),
             Listing::Device(entries) => entries.len(),
         }
     }
@@ -203,21 +206,21 @@ impl Listing {
     /// The entry's name as the guest is given it.
     fn name_bytes(&self, index: usize) -> Vec<u8> {
         match self {
-            Listing::Host { entries } => entries[index].0.as_bytes().to_vec(),
+            Listing::Host { entries, .. } => entries[index].0.as_bytes().to_vec(),
             Listing::Device(entries) => crate::dosdev::latin1_bytes(&entries[index].name),
         }
     }
 
     fn info(&self, index: usize) -> Result<EntryInfo, i32> {
         match self {
-            Listing::Host { entries } => {
+            Listing::Host { entries, sidecars } => {
                 let entry_path = entries[index].1.clone();
                 let meta = std::fs::metadata(&entry_path).map_err(|e| map_io_error(&e))?;
                 // ED_DATE comes from this, so the host mtime has to be the
                 // fallback or an ExAll scan reports 01-Jan-78 for every
                 // entry while ExNext on the same directory shows real dates
                 // (issue #287; the inconsistency was found in review).
-                let sidecar = dosmeta::read_or_host_date(&entry_path);
+                let sidecar = dosmeta::read_or_host_date(&entry_path, sidecars[index]);
                 let is_dir = meta.is_dir();
                 Ok(EntryInfo {
                     is_dir,
@@ -310,9 +313,9 @@ impl Scan {
                 if !host_path.is_dir() {
                     return Err(ERROR_OBJECT_WRONG_TYPE);
                 }
-                Listing::Host {
-                    entries: merged_dir_entries(dos, lock_addr, &host_path)?,
-                }
+                let entries = merged_dir_entries(dos, lock_addr, &host_path)?;
+                let sidecars = entries.iter().map(|(_, p)| dos.sidecars_on(p)).collect();
+                Listing::Host { entries, sidecars }
             }
         };
 
