@@ -53,6 +53,11 @@ format 2 frame), so two machines print the same text; any other format is printe
 addresses and so differ between machines. The tab between a test's name and its
 result is a real tab.
 
+Flag bits the CPU manuals call undefined after a test are masked out of the SR in a frame, since
+two correct implementations need not agree on them: N, Z and V after a divide by zero (C is
+always cleared, so it is shown), N and Z after a signed divide overflows, Z, V and C after `chk`,
+and N and V after `chk2`. `undef_sr` in the test table says which.
+
 `attnflags` is what exec says about the CPU. It is printed, not trusted: the tests are what
 identify the CPU.
 
@@ -68,6 +73,13 @@ To get the volamos side for a CPU:
 ```
 volamos --cpu 68040 cpuprobe > volamos-68040.txt
 ```
+
+To produce results the same way on the emulators, `emulators/run_copperline.sh` and
+`emulators/run_amiberry.sh` boot a host directory whose Startup-Sequence runs the probe and copy the
+file to `results/`. The files already there, and what they showed, are in
+[`results/README.md`](results/README.md): they are emulators, not hardware.
+
+You can also name an output file instead of redirecting: `cpuprobe RAM:result.txt`.
 
 ## Building
 

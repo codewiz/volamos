@@ -1,0 +1,64 @@
+cpuprobe 1
+exec 40.12
+attnflags 0000
+frames 68000
+move.w ccr,d0	trap vector=4 sr=0000 pc=code+0
+move.w sr,d0	ok d0=00000000 d1=00000000
+movec sfc,d0	trap vector=4 sr=0000 pc=code+0
+movec vbr,d0	trap vector=4 sr=0000 pc=code+0
+movec cacr,d0	trap vector=4 sr=0000 pc=code+0
+movec pcr,d0	trap vector=4 sr=0000 pc=code+0
+bkpt #0	trap vector=4 sr=0000 pc=code+0
+extb.l d0	trap vector=4 sr=0000 pc=code+6
+bfextu d0{0:32},d1	trap vector=4 sr=0008 pc=code+2
+mulu.l d0,d1	trap vector=4 sr=0000 pc=code+4
+divu.l d0,d1	trap vector=4 sr=0000 pc=code+4
+cmp2.b (a0),d0	trap vector=4 sr=0000 pc=code+0
+pack d0,d1,#0	trap vector=4 sr=0000 pc=code+2
+movep.w d0,0(a0)	ok d0=00001234 d1=12003400
+illegal	trap vector=4 sr=0000 pc=code+0
+divu.w d1,d0 (d1=0)	trap vector=5 sr=0000 pc=code+6
+chk.w d0,d1 (d1=-1)	trap vector=6 sr=0008 pc=code+6
+trapv (v set)	trap vector=7 sr=0002 pc=code+6
+trap #0	trap vector=32 sr=0000 pc=code+2
+move.w (a1),d0 (odd)	trap vector=3 status=11 access=scratch+1 ir=3011 sr=0000 pc=code+2
+move.l (a1),d0 (odd)	trap vector=3 status=11 access=scratch+1 ir=2011 sr=0000 pc=code+2
+fnop	trap vector=11 sr=0000 pc=code+0
+fmovecr #0,fp0	trap vector=11 sr=0000 pc=code+0
+fsin fp0	trap vector=11 sr=0000 pc=code+0
+jmp (a1) (odd)	trap vector=3 status=12 access=scratch+1 ir=4ed1 sr=0000 pc=code+2
+trapeq (z set)	trap vector=4 sr=0004 pc=code+4
+trapeq.w #$1234 (z set)	trap vector=4 sr=0004 pc=code+4
+trapf	trap vector=4 sr=0000 pc=code+0
+rtd #4	trap vector=4 sr=0000 pc=code+6
+chk2.l (a0),d0 (0 < 1)	trap vector=4 sr=0000 pc=code+0
+divs.l d0,d1 (overflow), trapv	trap vector=4 sr=0000 pc=code+8
+divu.l d0,d1 (d0=0)	trap vector=4 sr=0000 pc=code+2
+divs.l d0,d2:d1 (64/32)	trap vector=4 sr=0000 pc=code+6
+mulu.l d0,d2:d1 (64 bit)	trap vector=4 sr=0000 pc=code+4
+cas.w d0,d1,(a1) (odd)	trap vector=4 sr=0000 pc=code+6
+cas2.l d0:d1,d2:d3,(a0):(a2)	trap vector=4 sr=0000 pc=code+8
+moves.l (a0),d0	trap vector=4 sr=0000 pc=code+0
+pflusha	trap vector=11 sr=0000 pc=code+0
+cpusha dc	trap vector=11 sr=0000 pc=code+0
+move16 (a0)+,(a1)+	trap vector=11 sr=0000 pc=code+4
+fadd.x 1+2	trap vector=11 sr=0004 pc=code+2
+fdiv.x 1/0	trap vector=11 sr=0004 pc=code+2
+fsqrt.x -1	trap vector=11 sr=0004 pc=code+2
+fcmp.x 1:2	trap vector=11 sr=0004 pc=code+2
+fcmp.x nan:1	trap vector=11 sr=0004 pc=code+2
+ftst.x -0	trap vector=11 sr=0004 pc=code+2
+fint.x 2.5	trap vector=11 sr=0004 pc=code+2
+fintrz.x -2.5	trap vector=11 sr=0004 pc=code+2
+fmovecr #$00 (pi)	trap vector=11 sr=0004 pc=code+2
+fmovecr #$0c (e)	trap vector=11 sr=0004 pc=code+2
+fmovecr #$0f (0)	trap vector=11 sr=0004 pc=code+2
+fmovecr #$32 (1)	trap vector=11 sr=0004 pc=code+2
+fmovecr #$33 (10)	trap vector=11 sr=0004 pc=code+2
+fsin.x 1	trap vector=11 sr=0004 pc=code+2
+fetoxm1.x 1	trap vector=11 sr=0004 pc=code+2
+flognp1.x 1	trap vector=11 sr=0004 pc=code+2
+fscale.x 1 by 2	trap vector=11 sr=0004 pc=code+2
+frem.x 2.5 rem 2	trap vector=11 sr=0004 pc=code+2
+fmod.x 2.5 mod 2	trap vector=11 sr=0004 pc=code+2
+fgetexp.x 2.5	trap vector=11 sr=0004 pc=code+2

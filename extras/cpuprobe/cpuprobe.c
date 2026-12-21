@@ -10,9 +10,10 @@
  * running CPU lacks is still run: the trap is the answer.
  *
  * Built for the plain 68000 so it runs anywhere. No test writes a vector, a control register or
- * memory it does not own. Run it from a Shell and redirect the output:
+ * memory it does not own. Run it from a Shell and redirect the output, or name a file:
  *
  *     cpuprobe >RAM:result.txt
+ *     cpuprobe RAM:result.txt
  *
  * Boot normally if you want what a program sees, with the CPU library and SetPatch; boot without
  * them to see the chip itself. The header says which. */
@@ -23,6 +24,9 @@
 #include <string.h>
 
 #define PROBE_VERSION 1
+
+/* Where the result goes: stdout, or the file named on the command line. */
+static FILE *out;
 
 extern struct ExecBase *SysBase;
 
@@ -116,6 +120,7 @@ struct test {
     const unsigned char *init;   /* copied to the start of the scratch buffer first */
     unsigned init_len;
     unsigned show;               /* scratch bytes to print after an ok result */
+    unsigned short undef_sr;     /* SR bits the manuals call undefined after this test: not printed */
 };
 
 static const unsigned char bounds_1_2[] = {0, 0, 0, 1, 0, 0, 0, 2};
@@ -137,8 +142,8 @@ static const struct test tests[] = {
     {"pack d0,d1,#0", t_pack},
     {"movep.w d0,0(a0)", t_movep_w},
     {"illegal", t_illegal},
-    {"divu.w d1,d0 (d1=0)", t_divu_w_zero},
-    {"chk.w d0,d1 (d1=-1)", t_chk_w},
+    {"divu.w d1,d0 (d1=0)", t_divu_w_zero, PLAIN, 0, 0, 0, 0x000E},
+    {"chk.w d0,d1 (d1=-1)", t_chk_w, PLAIN, 0, 0, 0, 0x0007},
     {"trapv (v set)", t_trapv},
     {"trap #0", t_trap0},
     {"move.w (a1),d0 (odd)", t_odd_word_read},
@@ -151,9 +156,9 @@ static const struct test tests[] = {
     {"trapeq.w #$1234 (z set)", t_trapeq_w, PLAIN, 0, 0, 0},
     {"trapf", t_trapf, PLAIN, 0, 0, 0},
     {"rtd #4", t_rtd, PLAIN, 0, 0, 0},
-    {"chk2.l (a0),d0 (0 < 1)", t_chk2_l, PLAIN, bounds_1_2, sizeof bounds_1_2, 0},
-    {"divs.l d0,d1 (overflow), trapv", t_divs_l_overflow, PLAIN, 0, 0, 0},
-    {"divu.l d0,d1 (d0=0)", t_divu_l_zero, PLAIN, 0, 0, 0},
+    {"chk2.l (a0),d0 (0 < 1)", t_chk2_l, PLAIN, bounds_1_2, sizeof bounds_1_2, 0, 0x000A},
+    {"divs.l d0,d1 (overflow), trapv", t_divs_l_overflow, PLAIN, 0, 0, 0, 0x000C},
+    {"divu.l d0,d1 (d0=0)", t_divu_l_zero, PLAIN, 0, 0, 0, 0x000E},
     {"divs.l d0,d2:d1 (64/32)", t_divs_l_64, PLAIN, 0, 0, 0},
     {"mulu.l d0,d2:d1 (64 bit)", t_mulu_l_64, PLAIN, 0, 0, 0},
     {"cas.w d0,d1,(a1) (odd)", t_cas_w_odd, PLAIN, 0, 0, 4},
@@ -202,11 +207,11 @@ static void print_addr(unsigned long a, const struct test *t)
     unsigned long code = (unsigned long)t->fn, data = (unsigned long)probe_scratch;
 
     if (a >= code && a < code + 256)
-        printf("code%+ld", (long)(a - code));
+        fprintf(out, "code%+ld", (long)(a - code));
     else if (a >= data && a < data + SCRATCH_SIZE)
-        printf("scratch%+ld", (long)(a - data));
+        fprintf(out, "scratch%+ld", (long)(a - data));
     else
-        printf("%08lx", a);
+        fprintf(out, "%08lx", a);
 }
 
 static unsigned long frame_long(const struct record *r, unsigned word)
@@ -219,50 +224,56 @@ static unsigned long frame_long(const struct record *r, unsigned word)
  * (the 68000 access address, a 68010 format 8 fault address, a format 2 instruction address); any
  * other format is printed as raw words, whose addresses are absolute and so differ between
  * machines. */
-static void print_frame(const struct record *r, const struct test *t)
+static void print_frame(const struct record *r, const struct test *t, unsigned undef_sr)
 {
     unsigned i, words = (unsigned)r->frame_size / 2;
 
-    printf("trap vector=%ld", r->vector);
+    fprintf(out, "trap vector=%ld", r->vector);
     if (!probe_is_010 && (r->vector == 2 || r->vector == 3)) {
         /* Only the function code, instruction/not and read/write bits of the status word are
          * defined; the rest is whatever the bus left. */
-        printf(" status=%02x access=", r->frame[0] & 0x1F);
+        fprintf(out, " status=%02x access=", r->frame[0] & 0x1F);
         print_addr(frame_long(r, 1), t);
-        printf(" ir=%04x sr=%04x pc=", r->frame[3], r->frame[4]);
+        fprintf(out, " ir=%04x sr=%04x pc=", r->frame[3], r->frame[4]);
         print_addr(frame_long(r, 5), t);
         return;
     }
-    printf(" sr=%04x pc=", r->frame[0]);
+    fprintf(out, " sr=%04x pc=", r->frame[0] & ~undef_sr);
     print_addr(frame_long(r, 1), t);
     if (!probe_is_010)
         return;
-    printf(" format=%x voffset=%03x", r->frame[3] >> 12, r->frame[3] & 0xFFF);
+    fprintf(out, " format=%x voffset=%03x", r->frame[3] >> 12, r->frame[3] & 0xFFF);
     if (r->bad_format)
-        printf(" UNKNOWN-FORMAT");
+        fprintf(out, " UNKNOWN-FORMAT");
     if ((r->frame[3] >> 12) == 2 && words >= 6) {
         /* The address of the instruction that trapped, or of the fault for an 040/060 address
          * error. */
-        printf(" addr=");
+        fprintf(out, " addr=");
         print_addr(frame_long(r, 4), t);
         return;
     }
     if (((r->frame[3] >> 12) == 0xA || (r->frame[3] >> 12) == 0xB) && words >= 10) {
         /* 68020/030 short and long bus-fault frames: the special status word at offset $A and
          * the fault address at $10. */
-        printf(" ssw=%04x fault=", r->frame[5]);
+        fprintf(out, " ssw=%04x fault=", r->frame[5]);
         print_addr(frame_long(r, 8), t);
+        /* A long (format B) frame also holds the stage B address at offset $24, where an
+         * instruction-fetch fault puts the address. */
+        if ((r->frame[3] >> 12) == 0xB && words >= 20) {
+            fprintf(out, " stageb=");
+            print_addr(frame_long(r, 18), t);
+        }
         return;
     }
     if ((r->frame[3] >> 12) == 8 && words >= 7) {
-        printf(" ssw=%04x fault=", r->frame[4]);
+        fprintf(out, " ssw=%04x fault=", r->frame[4]);
         print_addr(frame_long(r, 5), t);
         return;
     }
     if (words > 4) {
-        printf(" extra=");
+        fprintf(out, " extra=");
         for (i = 4; i < words && i < 24; i++)
-            printf("%04x%s", r->frame[i], i + 1 < words ? "." : "");
+            fprintf(out, "%04x%s", r->frame[i], i + 1 < words ? "." : "");
     }
 }
 
@@ -290,44 +301,52 @@ static void print_scratch(const struct record *r, unsigned bytes)
 {
     unsigned i;
 
-    printf(" x=");
+    fprintf(out, " x=");
     for (i = 0; i < bytes && i < sizeof r->scratch; i++)
-        printf("%02x%s", r->scratch[i], (i & 3) == 3 && i + 1 < bytes ? "." : "");
+        fprintf(out, "%02x%s", r->scratch[i], (i & 3) == 3 && i + 1 < bytes ? "." : "");
 }
 
 static void print_one(unsigned n)
 {
     const struct record *r = &records[n];
 
-    printf("%s\t", tests[n].name); /* a tab, so a result file splits cleanly */
+    fprintf(out, "%s\t", tests[n].name); /* a tab, so a result file splits cleanly */
     if (r->vector < 0 && tests[n].kind == FP) {
-        printf("ok fpsr=%08lx fpiar=", (unsigned long)r->d0);
+        fprintf(out, "ok fpsr=%08lx fpiar=", (unsigned long)r->d0);
         print_addr((unsigned long)r->d1, &tests[n]);
         print_scratch(r, 12);
     } else if (r->vector < 0) {
-        printf("ok d0=%08lx d1=%08lx", (unsigned long)r->d0, (unsigned long)r->d1);
+        fprintf(out, "ok d0=%08lx d1=%08lx", (unsigned long)r->d0, (unsigned long)r->d1);
         if (tests[n].show)
             print_scratch(r, tests[n].show);
     } else {
-        print_frame(r, &tests[n]);
+        print_frame(r, &tests[n], tests[n].undef_sr);
     }
-    printf("\n");
+    fprintf(out, "\n");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     struct Task *me = FindTask(NULL);
     APTR old_trap = me->tc_TrapCode;
     unsigned i, attn = SysBase->AttnFlags;
 
+    out = stdout;
+    if (argc > 1) {
+        out = fopen(argv[1], "w");
+        if (!out) {
+            fprintf(stderr, "cpuprobe: cannot write %s\n", argv[1]);
+            return 10;
+        }
+    }
     probe_scratch = (unsigned char *)(((unsigned long)probe_scratch_raw + 15) & ~15UL);
-    printf("cpuprobe %d\n", PROBE_VERSION);
-    printf("exec %d.%d\n", SysBase->LibNode.lib_Version, SysBase->LibNode.lib_Revision);
-    printf("attnflags %04x\n", attn);
+    fprintf(out, "cpuprobe %d\n", PROBE_VERSION);
+    fprintf(out, "exec %d.%d\n", SysBase->LibNode.lib_Version, SysBase->LibNode.lib_Revision);
+    fprintf(out, "attnflags %04x\n", attn);
     /* AttnFlags bit 0 is the 68010, which has a format word in its frames; every later CPU
      * sets it as well. Used only to tell the two frame layouts apart. */
     probe_is_010 = (attn & AFF_68010) != 0;
-    printf("frames %s\n", probe_is_010 ? "format-word" : "68000");
+    fprintf(out, "frames %s\n", probe_is_010 ? "format-word" : "68000");
 
     /* Run everything first and print afterwards, so no stdio and no other code runs while the
      * trap code is ours. */
@@ -337,5 +356,7 @@ int main(void)
     me->tc_TrapCode = old_trap;
     for (i = 0; i < COUNT; i++)
         print_one(i);
+    if (out != stdout)
+        fclose(out);
     return 0;
 }
