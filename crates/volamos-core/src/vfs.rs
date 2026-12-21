@@ -477,7 +477,73 @@ fn write_virtual_files_in(
     })
 }
 
+/// The name of the volume made for the host's current directory when no
+/// configured volume covers it (issue #518): fixed, so what a guest prints
+/// through `NameFromLock` and error messages does not vary with the checkout
+/// path.
+pub const HOST_CWD_VOLUME: &str = "WORK";
+
 impl VfsConfig {
+    /// Starts the guest in the host directory `dir` (issue #518), which is what
+    /// a program started from a shell expects of the relative names it is
+    /// given: [`Self::cwd`] becomes where `dir` is in a configured volume
+    /// (the deepest one that contains it, as `WORK:src/foo`), or, when none
+    /// does, a volume [`HOST_CWD_VOLUME`] is made at `dir` and the guest starts
+    /// at its root. Returns whether it did: `false` (nothing changed) when
+    /// `dir` is not a directory that can be read, or when it is covered by no
+    /// volume and the name `WORK` is already one of the user's volumes or
+    /// assigns (or a directory under `--auto-assign`'s root): their
+    /// `WORK:` is theirs, and the old default current directory stays.
+    ///
+    /// `internal` names volumes that are the runtime's own (`--libs-dir`,
+    /// `--cpu-library`): the guest is never started in one of them.
+    pub fn start_in_host_dir(&mut self, dir: &Path, internal: &[&str]) -> bool {
+        let Some(canon) = std::fs::canonicalize(dir).ok().filter(|d| d.is_dir()) else {
+            return false;
+        };
+        let mut best: Option<(&str, PathBuf, usize)> = None;
+        for (name, root) in &self.volumes {
+            if name == crate::dispatch::LIBS_DIR_OVERRIDE_VOLUME
+                || internal.iter().any(|i| i.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if let Ok(rel) = canon.strip_prefix(&root) {
+                let depth = root.components().count();
+                if best.as_ref().is_none_or(|(_, _, d)| depth > *d) {
+                    best = Some((name, rel.to_path_buf(), depth));
+                }
+            }
+        }
+        if let Some((name, rel, _)) = best {
+            // A name an Amiga path cannot say (a `:` in a directory name, or
+            // bytes that are not text) leaves the old default.
+            let Some(rel) = rel.to_str().filter(|r| !r.contains(':')) else {
+                return false;
+            };
+            let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
+            self.cwd = format!("{name}:{rel}");
+            return true;
+        }
+        let taken = self
+            .volumes
+            .iter()
+            .map(|(n, _)| n)
+            .chain(self.assigns.iter().map(|(n, _)| n))
+            .any(|n| n.eq_ignore_ascii_case(HOST_CWD_VOLUME))
+            || self
+                .auto_assign_root
+                .as_ref()
+                .is_some_and(|root| root.join(HOST_CWD_VOLUME).exists());
+        if taken {
+            return false;
+        }
+        self.volumes.push((HOST_CWD_VOLUME.to_string(), canon));
+        self.cwd = format!("{HOST_CWD_VOLUME}:");
+        true
+    }
+
     /// Makes sure `dir` (a host directory) is reachable through some
     /// volume: if no configured volume's root contains it, adds one
     /// rooted at `dir` itself and returns its name. `None` when `dir`
@@ -2660,6 +2726,89 @@ mod tests {
             .resolve("SYS:foo:bar", ResolveMode::MustExist)
             .unwrap_err();
         assert!(matches!(err, VfsError::InvalidPath { .. }));
+    }
+
+    // --- start_in_host_dir (issue #518) ---
+
+    fn config_with(volumes: &[(&str, &Path)], assigns: &[(&str, &str)]) -> VfsConfig {
+        VfsConfig {
+            volumes: volumes
+                .iter()
+                .map(|(n, p)| (n.to_string(), p.to_path_buf()))
+                .collect(),
+            assigns: assigns
+                .iter()
+                .map(|(n, t)| (n.to_string(), vec![t.to_string()]))
+                .collect(),
+            cwd: "SYS:".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn start_in_host_dir_uses_the_deepest_volume_that_covers_it() {
+        let tmp = TempDir::new("hostcwd-covered");
+        let project = tmp.mkdir("proj");
+        let src = project.join("src");
+        std::fs::create_dir_all(src.join("foo")).unwrap();
+        let mut config = config_with(&[("SYS", tmp.path()), ("WORK", &project)], &[]);
+        assert!(config.start_in_host_dir(&src.join("foo"), &[]));
+        assert_eq!(config.cwd, "WORK:src/foo", "the deeper of the two roots");
+        assert_eq!(config.volumes.len(), 2, "no volume made");
+        assert!(config.start_in_host_dir(&project, &[]));
+        assert_eq!(config.cwd, "WORK:", "a volume's own root");
+    }
+
+    #[test]
+    fn start_in_host_dir_makes_work_for_a_directory_nothing_covers() {
+        let tmp = TempDir::new("hostcwd-uncovered");
+        let elsewhere = TempDir::new("hostcwd-uncovered-here");
+        let mut config = config_with(&[("SYS", tmp.path())], &[]);
+        assert!(config.start_in_host_dir(elsewhere.path(), &[]));
+        assert_eq!(config.cwd, "WORK:");
+        let work = config.volumes.last().unwrap();
+        assert_eq!(work.0, HOST_CWD_VOLUME);
+        assert_eq!(work.1, std::fs::canonicalize(elsewhere.path()).unwrap());
+    }
+
+    #[test]
+    fn start_in_host_dir_leaves_a_users_own_work_alone() {
+        let tmp = TempDir::new("hostcwd-taken");
+        let elsewhere = TempDir::new("hostcwd-taken-here");
+        // WORK: mapped to something else, as a volume or as an assign.
+        for (volumes, assigns) in [
+            (vec![("SYS", tmp.path()), ("work", tmp.path())], vec![]),
+            (vec![("SYS", tmp.path())], vec![("WORK", "SYS:")]),
+        ] {
+            let mut config = config_with(&volumes, &assigns);
+            let before = config.volumes.len();
+            assert!(!config.start_in_host_dir(elsewhere.path(), &[]));
+            assert_eq!(config.cwd, "SYS:", "the old default stays");
+            assert_eq!(config.volumes.len(), before);
+        }
+        // Not a directory.
+        let mut config = config_with(&[("SYS", tmp.path())], &[]);
+        assert!(!config.start_in_host_dir(&tmp.path().join("nope"), &[]));
+        assert_eq!(config.cwd, "SYS:");
+    }
+
+    #[test]
+    fn start_in_host_dir_never_starts_in_an_internal_volume() {
+        let tmp = TempDir::new("hostcwd-internal");
+        let lib = tmp.mkdir("cpulib");
+        let mut config = config_with(&[("SYS", tmp.path()), ("CPULIB", &lib)], &[]);
+        assert!(config.start_in_host_dir(&lib, &["CPULIB"]));
+        assert_eq!(config.cwd, "SYS:cpulib", "the user's volume, not CPULIB:");
+    }
+
+    #[test]
+    fn start_in_host_dir_leaves_a_directory_an_amiga_path_cannot_name() {
+        let tmp = TempDir::new("hostcwd-colon");
+        let odd = tmp.path().join("a:b");
+        std::fs::create_dir(&odd).unwrap();
+        let mut config = config_with(&[("SYS", tmp.path())], &[]);
+        assert!(!config.start_in_host_dir(&odd, &[]));
+        assert_eq!(config.cwd, "SYS:", "the old default stays");
     }
 
     // --- amiga_path_for_host_dir (issue #17, PROGDIR:) ---

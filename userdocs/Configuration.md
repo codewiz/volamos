@@ -101,7 +101,9 @@ CPU=68020
 
 `volamos ~/amiga/sasc/c/sc hello.c` picks these up regardless of your
 shell's own current directory (the relative paths resolve against
-`~/amiga/sasc/c`, the file's directory). A bare program name with no
+`~/amiga/sasc/c`, the file's directory), and `hello.c` is found where you
+are: the guest starts in your shell's current directory, not in the toolchain's
+first volume (see [`--cwd`](CLI-Reference.md#-cwd-amigapath)). A bare program name with no
 directory part (`volamos sc`) has no separate program-directory file —
 its directory *is* the current directory, which the higher-precedence
 `./.volamos` already covers. If two sources name the same physical

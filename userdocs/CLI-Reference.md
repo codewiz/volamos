@@ -383,14 +383,25 @@ The `.volamos` key is `KEY`, one line per mapping.
 
 ## `--cwd AMIGAPATH`
 
-Sets the guest's initial current directory. Default: the first `-V`
-volume's root if any `-V` was given, else the first `-a` assign's
-root, else `root:` (relying on `--auto-assign` to resolve it — see
-below).
+Sets the guest's initial current directory. Default: **the host's current
+directory**, so a relative name given to a program means what it does in a
+shell. If a volume covers it the guest starts there (`WORK:src/foo`, the deepest
+volume that does); if none does, a volume `WORK:` is made for the directory
+and the guest starts at its root. A `WORK:` of your own (a `-V` or `-a` of that
+name) is left alone, and then the old default applies, as it does with
+[`--no-defaults`](#-defaults-no-defaults): the first `-V` volume's root if any
+`-V` was given, else the first `-a` assign's root, else `root:` (relying on
+`--auto-assign` to resolve it — see below).
 
 ```sh
+cd ~/project && volamos ~/amiga/sasc/c/sc LINK example.c   # example.c is found
 volamos -V SRC:/home/me/project --cwd SRC:subdir fixtures/hello
 ```
+
+This means a program started with no flags can see (and, unless you add
+[`--read-only`](#-read-only-name), change) the files in the directory you are
+in. A guest's `..` stops at the root of its volume, so a build that goes up out
+of the directory it was started in needs a `-V` for a wider one.
 
 ## `--auto-assign HOSTDIR`
 

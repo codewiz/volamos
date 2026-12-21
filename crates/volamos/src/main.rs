@@ -26,7 +26,8 @@
 //! `-V`/`--volume`, `-a`/`--assign`, `--cwd`, and `--auto-assign` set up
 //! a [`volamos_core::vfs::Vfs`] for `dos.library`'s path-based calls
 //! (`Open`, `Lock`, `Examine`, ...) -- see [`Cli`] for the exact
-//! grammar and the `--cwd` defaulting rule. Since issue #43, a built-in
+//! grammar and the `--cwd` defaulting rule (the host's current
+//! directory, issue #518). Since issue #43, a built-in
 //! standard-volume defaults layer (`SYS:`/`RAM:` and the standard
 //! `C:`/`S:`/`LIBS:`/`DEVS:`/`ENVARC:`/`T:`/`ENV:` assigns onto them,
 //! all backed by host directories created lazily on first actual use)
@@ -560,6 +561,9 @@ struct Options {
     /// `Options` was built via [`parse_args`] rather than real config
     /// loading.
     lazy_volumes: Vec<volamos_core::vfs::LazyVolume>,
+    /// Whether, with no `--cwd`/`CWD`, the guest starts in the host's current
+    /// directory (issue #518): on unless `--no-defaults`/`DEFAULTS=false`.
+    host_cwd: bool,
     /// Host directories to remove once this run (and any nested runs
     /// sharing its `VfsConfig`) is over -- the defaults layer's
     /// ephemeral `RAM:` root. `main` reads this directly after `run`
@@ -1007,9 +1011,13 @@ struct Cli {
         long = "cwd",
         value_name = "AMIGAPATH",
         help_heading = "Filesystem",
-        long_help = "Initial guest current directory. Default: the first -V volume's root if \
-                      any -V was given, else the first -a assign's root, else \"root:\" \
-                      (relying on --auto-assign to resolve it)."
+        long_help = "Initial guest current directory. Default: the host's current directory, so a \
+                      relative name means what it does in a shell: inside a volume that \
+                      covers it if there is one (WORK:src/foo), else in a volume WORK: made \
+                      for it (not made if you already have a WORK:, which keeps the old \
+                      default). With --no-defaults: the first -V volume's root if any -V was \
+                      given, else the first -a assign's root, else \"root:\" (relying on \
+                      --auto-assign to resolve it)."
     )]
     cwd: Option<String>,
 
@@ -3044,6 +3052,7 @@ fn resolve(
         // both are always empty there, matching its "just the flags"
         // scope.
         lazy_volumes: overrides.lazy_volumes,
+        host_cwd: overrides.standard_volumes.unwrap_or(true),
         ephemeral_dirs: overrides.ephemeral_dirs,
     })
 }
@@ -3152,6 +3161,23 @@ fn vfs_config_from_opts(opts: &Options) -> Option<VfsConfig> {
         no_sidecars: opts.no_sidecars.clone(),
         virtual_files: opts.virtual_files.clone(),
     };
+    // With no `--cwd`, the guest starts where the user is (issue #518): a
+    // relative name given to a program means what it does in a shell. The
+    // directory is reached through a volume that already covers it, else one
+    // of its own (`WORK:`), unless the user has that name.
+    let mut started_in_host_dir = false;
+    if opts.cwd.is_none()
+        && opts.host_cwd
+        && let Ok(here) = std::env::current_dir()
+    {
+        started_in_host_dir = config.start_in_host_dir(
+            &here,
+            &[
+                volamos_core::dispatch::LIBS_DIR_OVERRIDE_VOLUME,
+                CPU_LIBRARY_VOLUME,
+            ],
+        );
+    }
     // A directory no volume covers gets one of its own, so the program
     // has a `PROGDIR:` and home directory, and `--workbench` can lock
     // the directories it passes (see `VfsConfig::cover_host_dir`).
@@ -3168,6 +3194,7 @@ fn vfs_config_from_opts(opts: &Options) -> Option<VfsConfig> {
     // With nothing else configured the default cwd (`root:`) would not
     // resolve; start in the first volume made here instead.
     if let Some(name) = first_added
+        && !started_in_host_dir
         && opts.cwd.is_none()
         && opts.volumes.is_empty()
         && opts.assigns.is_empty()
@@ -5984,21 +6011,22 @@ mod tests {
         let opts = parse_args(args(&[
             "-V",
             &format!("SYS:{}", sys.display()),
+            "--cwd",
+            "SYS:",
             program.to_str().unwrap(),
         ]))
         .unwrap();
         let config = vfs_config_from_opts(&opts).unwrap();
         let names: Vec<&str> = config.volumes.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["SYS", "progs"], "added last");
-        assert_eq!(
-            config.cwd, "SYS:",
-            "the first configured volume stays the cwd"
-        );
+        assert_eq!(config.cwd, "SYS:", "an explicit --cwd is kept");
         // A program inside a configured volume adds nothing.
         let inside = sys.join("hello");
         let opts = parse_args(args(&[
             "-V",
             &format!("SYS:{}", sys.display()),
+            "--cwd",
+            "SYS:",
             inside.to_str().unwrap(),
         ]))
         .unwrap();
