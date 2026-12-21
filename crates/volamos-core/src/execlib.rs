@@ -4797,11 +4797,23 @@ mod loaded_library_e2e {
         // fast + local + 24-bit DMA (0x705).
         let chip = 0x703;
         let fast = 0x705;
-        assert_eq!(type_of_mem(0), chip, "bottom of chip RAM");
+        // Below the chip header's mh_Lower ($420 here) is in no header: on
+        // Kickstart 3.1 (A4000, Copperline) TypeOfMem(0), (4), ($100), ($1000)
+        // were all 0 and ($2000) was 703, with mh_Lower at $1020 there.
+        assert_eq!(type_of_mem(0), 0, "below the chip header");
+        assert_eq!(type_of_mem(0x41F), 0, "the last byte below mh_Lower");
+        assert_eq!(type_of_mem(0x420), chip, "the first byte of the header");
         assert_eq!(type_of_mem(EXEC_LIBRARY_BASE), chip, "reserved region");
         assert_eq!(type_of_mem(DATA), chip, "64 KiB is below 2 MiB");
         assert_eq!(type_of_mem(0x1F_FFFF), chip, "last chip byte");
-        assert_eq!(type_of_mem(0x20_0000), fast, "first fast byte");
+        // The prologue at the start of a fast region is in no header either
+        // (real: expansion memory mh_Lower is its base + $20).
+        assert_eq!(type_of_mem(0x20_0000), 0, "the region's own prologue");
+        assert_eq!(
+            type_of_mem(0x20_0000 + crate::guestmem::MEMHEADER_PROLOGUE),
+            fast,
+            "first byte of the fast header"
+        );
         assert_eq!(type_of_mem(0x2F_FFFF), fast, "last byte of 3 MiB RAM");
         assert_eq!(type_of_mem(0x30_0000), 0, "first byte past RAM");
         assert_eq!(type_of_mem(0xFFFF_FFF0), 0);

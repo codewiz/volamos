@@ -380,6 +380,17 @@ struct MemHeaderSlot {
 /// just past the exception vectors and exec's own bookkeeping.
 const CHIP_HEADER_LOWER: u32 = 0x420;
 
+/// `mh_Lower` of the `MemHeader` that manages `region`: where `TypeOfMem`
+/// starts to recognise the memory as its own (chip: `$420`, whatever has been
+/// allocated since; the others: past the header's prologue).
+fn header_lower(region: &crate::memmap::MemoryRegion) -> u32 {
+    if region.kind == crate::memmap::RegionKind::Chip {
+        region.base.max(CHIP_HEADER_LOWER)
+    } else {
+        region.base + MEMHEADER_PROLOGUE
+    }
+}
+
 /// `sizeof(struct MemHeader)` (`<exec/memory.h>`): a 14-byte `Node`,
 /// `mh_Attributes` (`UWORD`), `mh_First`, `mh_Lower`, `mh_Upper` and
 /// `mh_Free` (4 bytes each). Confirmed `32` on Kickstart 3.1.
@@ -530,11 +541,7 @@ impl GuestHeap {
             // `mmu.library` builds its page tables from these bounds, and
             // with tasks in user mode (issue #422) a page outside every
             // header is one the program cannot fetch from.
-            let lower = if r.kind == crate::memmap::RegionKind::Chip {
-                r.base.max(CHIP_HEADER_LOWER)
-            } else {
-                r.base + MEMHEADER_PROLOGUE
-            };
+            let lower = header_lower(&r);
             let upper = r.end().min(u64::from(u32::MAX)) as u32;
             // A chip region the program image already fills has nothing
             // left to manage: keep the range empty, never inverted.
@@ -621,11 +628,14 @@ impl GuestHeap {
 
     /// `mh_Attributes` of the region containing `addr` (what `TypeOfMem`
     /// reports), or `None` if there is no layout or `addr` is outside
-    /// every region.
+    /// every region's `MemHeader` bounds: real `TypeOfMem` tests
+    /// `mh_Lower <= addr < mh_Upper`, so the low memory below the chip
+    /// header's `$420`, and a region's own prologue, are in none.
     pub fn attributes_at(&self, addr: u32) -> Option<u32> {
         let layout = self.layout.as_ref()?;
         let i = layout.region_index_at(addr)?;
-        Some(layout.regions()[i].attributes())
+        let region = &layout.regions()[i];
+        (addr >= header_lower(region)).then(|| region.attributes())
     }
 
     /// Total bytes of RAM (free or not) in regions whose attributes
@@ -1010,7 +1020,11 @@ impl GuestHeap {
         align: u32,
     ) -> Result<(u32, u32, u32), GuestHeapError> {
         assert!(align == 4 || align == 8, "unsupported alignment {align}");
-        let aligned_size = align_up(size);
+        // A zero-size block is the smallest one: it would otherwise be given
+        // no room at all, and its address would be the next block's, so the
+        // two would share a record (the exec handlers refuse a size of 0
+        // before they get here; this is for the host's own callers).
+        let aligned_size = align_up(size.max(1));
 
         // Clamp `requested` to what was actually reserved. A caller that
         // passes a `requested` larger than `size` would otherwise leave
@@ -2623,6 +2637,22 @@ mod tests {
         assert!(!guest_range_mapped(&mem, 0x10, 0x1000));
         assert!(!guest_range_mapped(&mem, 0x10, u64::from(u32::MAX)));
         assert!(!guest_range_mapped(&mem, 0, 1 << 32), "wider than u32");
+    }
+
+    /// A zero-size block is a block (the smallest), not the next one's address.
+    #[test]
+    fn a_zero_size_alloc_does_not_alias_the_next_block() {
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = crate::memory::FlatMemory::new(0x2000);
+        let a = heap.alloc(&mut mem, 0).unwrap();
+        let b = heap.alloc(&mut mem, 16).unwrap();
+        assert_ne!(a, b, "two live blocks never share an address");
+        assert!(heap.size_of_live_alloc(a).is_some_and(|n| n > 0));
+        assert_eq!(
+            heap.size_of_live_alloc(b),
+            Some(16),
+            "the second keeps its own record"
+        );
     }
 
     #[test]

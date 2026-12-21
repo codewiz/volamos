@@ -684,7 +684,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   (`MEMF_ANY`) prefers fast RAM and falls back to chip, and
   `MEMF_CHIP|MEMF_FAST` (no such memory) or `MEMF_FAST` on a machine
   with no fast RAM returns `NULL`. `TypeOfMem` reports the owning
-  region's real `mh_Attributes` word and `0` outside RAM:
+  region's real `mh_Attributes` word, and `0` outside RAM and below the
+  region's `mh_Lower` (the chip header starts at `$420`, the others past a small
+  prologue, as the real one answers `0` for the low memory the system owns):
 
   | Region | Priority | `TypeOfMem` |
   |---|---|---|

@@ -1027,6 +1027,20 @@ fn alloc_pooled_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
         return Ok(());
     }
 
+    // The pool header `CreatePool` made, the one block this reads its flags
+    // from: anything else is a stale or made-up handle, whose first
+    // longword would be taken for the `MEMF_*` flags of every block.
+    if ctx.heap.size_of_live_alloc(pool).is_none() {
+        return Err(DispatchError::HandlerFailed {
+            library: "exec.library".to_string(),
+            lvo: -708,
+            handler_name: "AllocPooled".to_string(),
+            message: format!(
+                "AllocPooled({pool:#010x}): not a pool CreatePool returned (never made, \
+                 or already deleted)"
+            ),
+        });
+    }
     let requirements = ctx.mem.read_u32(pool);
     let rounded = round_up_8(byte_size);
     match ctx.heap.alloc_aligned_for(
@@ -2611,6 +2625,37 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains("size mismatch"),
+            "unexpected message: {message}"
+        );
+    }
+
+    /// `AllocPooled` of a handle `CreatePool` never made, or one `DeletePool`
+    /// freed, is a loud failure, not an allocation with whatever flags the
+    /// first longword there happens to hold.
+    #[test]
+    fn alloc_pooled_of_a_stale_pool_is_a_loud_error() {
+        let mut words = movea_exec_base_to_a6().to_vec();
+        for reg in 0..3 {
+            words.push(move_imm_to_d(reg));
+            words.push(0);
+            words.push(0);
+        }
+        words.extend_from_slice(&jsr_disp16_a6(-696)); // CreatePool -> D0
+        words.push(move_d0_to_a(0)); // A0 = pool handle
+        words.push(move_d0_to_a(2)); // A2 = the same, kept
+        words.extend_from_slice(&jsr_disp16_a6(-702)); // DeletePool(a6)
+        words.push(0x204A); // movea.l a2,a0
+        words.push(move_imm_to_d(0));
+        words.push(0);
+        words.push(16);
+        words.extend_from_slice(&jsr_disp16_a6(-708)); // AllocPooled(a6, 16)
+        words.push(RTS);
+
+        let mut rt = runtime_with_program(&words);
+        let err = rt.run(&mut Vec::new(), None).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("not a pool CreatePool returned"),
             "unexpected message: {message}"
         );
     }

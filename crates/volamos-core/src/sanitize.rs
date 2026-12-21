@@ -2003,17 +2003,16 @@ impl ShadowMap {
     /// pointer tracking" doc for why leaving stale poison behind is
     /// worse than having no claim on the region at all.
     ///
-    /// `top.saturating_sub(base).saturating_add(1)` rather than plain
-    /// arithmetic: `top` is allowed to be `u32::MAX` (an empty map's
-    /// nominal upper bound), and computing an exact byte count for
-    /// `[base, u32::MAX]` would need one more value than `u32` can hold.
-    /// Saturating instead of overflow-panicking loses at most the single
-    /// byte at `u32::MAX` in that extreme, never-hit-in-practice corner
-    /// (this crate's guest address spaces are megabytes, not 4
-    /// gigabytes); [`Self::clamp_range`] (via [`Self::mark_valid`])
-    /// clamps to the map's real length regardless.
+    /// The region is `[base, top)`: `top` is `tc_SPUpper` (and `StackSwap`'s
+    /// `stk_Upper`), one past the last
+    /// stack byte, and the tracker never poisons that byte (the SP reaching
+    /// it poisons up to but not including it), so it is not cleared: it
+    /// belongs to whatever follows the stack, and clearing it would erase a
+    /// redzone byte of the next heap block. `top` may be `u32::MAX` (an empty
+    /// map's nominal upper bound); [`Self::clamp_range`] (via
+    /// [`Self::mark_valid`]) clamps to the map's real length regardless.
     fn clear_stack_region(&mut self, base: u32, top: u32) {
-        let len = top.saturating_sub(base).saturating_add(1);
+        let len = top.saturating_sub(base);
         self.mark_valid(base, len);
     }
 
@@ -3324,6 +3323,27 @@ mod tests {
         // region below it is poisoned).
         assert_eq!(shadow.state(0x3000), ShadowState::Unaddressable);
         assert_eq!(shadow.state(0x37ff), ShadowState::Unaddressable);
+    }
+
+    #[test]
+    fn clearing_a_stack_region_leaves_the_byte_at_its_top_alone() {
+        // `top` is tc_SPUpper, one past the stack: what is there belongs to
+        // whatever follows (a heap block's redzone, say), and clearing the
+        // stack must not erase its poison.
+        let mut shadow = ShadowMap::new(0x4000);
+        shadow.begin_stack_tracking(0x1000, 0x2000, 0x1800);
+        shadow.mark_unaddressable(0x2000, 8, PoisonReason::Redzone);
+        shadow.reset_stack_tracking(0x3000, 0x3800, 0x3800);
+        assert_eq!(
+            shadow.state(0x1fff),
+            ShadowState::Valid,
+            "the stack's last byte"
+        );
+        assert_eq!(
+            shadow.state(0x2000),
+            ShadowState::Unaddressable,
+            "the byte past it keeps its redzone"
+        );
     }
 
     #[test]

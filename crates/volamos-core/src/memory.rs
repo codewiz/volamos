@@ -1322,8 +1322,14 @@ impl FlatMemory {
     #[cold]
     #[inline(never)]
     fn peek_cold<const N: usize>(&self, addr: u32) -> u32 {
-        self.extra_slice(addr, N)
-            .map_or(0, |s| s.iter().fold(0, |v, &b| (v << 8) | u32::from(b)))
+        // Byte by byte, each address wrapped as the bus wraps it (the top of a
+        // 24-bit bus is followed by address 0); 0 unless every byte is mapped.
+        (0..N as u32)
+            .try_fold(0u32, |v, i| {
+                self.byte_at_offset(addr, i)
+                    .map(|b| (v << 8) | u32::from(b))
+            })
+            .unwrap_or(0)
     }
 
     /// Installs a [`StorePort`]; from now on guest CPU stores it claims
@@ -1972,6 +1978,9 @@ mod address_mask_tests {
         assert_eq!(mem.read_u8(0xFF_FFFF), 0xFE);
         assert_eq!(mem.read_u8(0), 0xBA);
         assert_eq!(mem.read_u8(1), 0xBE);
+        // The sanitizer's unchecked peeks wrap the same way.
+        assert_eq!(mem.peek_u32(0xFF_FFFE), 0xCAFE_BABE);
+        assert_eq!(mem.peek_u16(0xFF_FFFF), 0xFEBA);
         assert!(
             mem.is_mapped(0xFF_FFFE, 4),
             "the span wraps onto mapped RAM"
