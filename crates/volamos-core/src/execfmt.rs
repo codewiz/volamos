@@ -386,10 +386,8 @@ pub(crate) fn render_format(
 }
 
 /// `RawDoFmt` (`A0` = format string, `A1` = data stream, `A2` =
-/// `PutChProc` (may be legally `0` on `NULL`-tolerant `PutChProc`
-/// callers -- but this runtime has no "default stuffChar" of its own to
-/// fall back to, so a `NULL` `PutChProc` is reported as a
-/// [`DispatchError`] rather than silently doing nothing), `A3` =
+/// `PutChProc` (`0` from V45.1: the default `stuffChar`, which stores the
+/// characters at `PutChData`), `A3` =
 /// `PutChData`). `D0` = one past the last data-stream byte consumed
 /// (matching real V36+ `RawDoFmt`).
 fn raw_do_fmt_handler<C: Cpu + 'static>(
@@ -400,20 +398,36 @@ fn raw_do_fmt_handler<C: Cpu + 'static>(
     let put_ch_proc = ctx.cpu.address_register(AddressRegister(2));
     let put_ch_data = ctx.cpu.address_register(AddressRegister(3));
 
-    if put_ch_proc == 0 {
-        return Err(DispatchError::HandlerFailed {
-            library: "exec.library".to_string(),
-            lvo: -522,
-            handler_name: "RawDoFmt".to_string(),
-            message: "PutChProc is NULL; this runtime doesn't implement exec's \
-                       V45.1+ default stuffChar fallback"
-                .to_string(),
-        });
-    }
-
     let fmt = read_c_string(ctx.mem, fmt_addr);
     let (rendered, final_data_ptr) = render_format(ctx.mem, &fmt, data_ptr);
 
+    if put_ch_proc == 0 {
+        if put_ch_data == 0 {
+            // A buffer at address 0 is a caller that never set PutChData:
+            // the bytes would land on the exception vectors.
+            return Err(DispatchError::HandlerFailed {
+                library: "exec.library".to_string(),
+                lvo: -522,
+                handler_name: "RawDoFmt".to_string(),
+                message: "PutChProc and PutChData are both NULL: nowhere to put the text"
+                    .to_string(),
+            });
+        }
+        // "Starting with V45.1, this pointer may be NULL. In that case, the
+        // default "stuffChar" procedure shown below is used": `move.b
+        // d0,(a3)+; rts` (NDK 3.2 `exec.doc`), so the text, and the NUL the
+        // procedure is always called with at the end, go to the buffer
+        // `PutChData` points at -- `sprintf` without writing the procedure.
+        // `A3` comes back unchanged, as it does for a real procedure. (A
+        // Kickstart 3.1 `exec`, V40, has no such fallback and would call
+        // address 0; this runtime answers the V45.1 way whatever version it
+        // presents, for the programs written for 3.2 and AROS.)
+        for (i, &byte) in rendered.iter().chain(std::iter::once(&0)).enumerate() {
+            ctx.mem.write_u8(put_ch_data.wrapping_add(i as u32), byte);
+        }
+        ctx.cpu.set_data_register(DataRegister(0), final_data_ptr);
+        return Ok(());
+    }
     // "the procedure is called with a NULL Char at the end of the
     // format string" -- always, even though the NUL itself is never
     // part of `rendered`; put_ch_loop_step accounts for that extra call.
@@ -758,6 +772,55 @@ mod tests {
         let mut out = Vec::new();
         rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(read_c_string(rt.memory(), out_addr), b"Fish have 2 eyes.");
+    }
+
+    /// `RawDoFmt` with a NULL `PutChProc` (V45.1+) stores the text, and its
+    /// NUL, at `PutChData`, as the default `stuffChar` does, and `A3` is not
+    /// moved.
+    #[test]
+    fn null_put_ch_proc_stuffs_the_text_at_put_ch_data() {
+        let fmt_str = b"%s have %ld eyes.";
+        let name_str = b"Fish";
+        let mut words = movea_exec_base_to_a6().to_vec();
+        let fmt_addr = 0x1_0000u32;
+        let name_addr = 0x1_0040u32;
+        let data_addr = 0x1_0080u32;
+        let out_addr = 0x1_0100u32;
+        for (reg, addr) in [(0u16, fmt_addr), (1, data_addr), (3, out_addr)] {
+            words.extend_from_slice(&[move_imm_to_a(reg), (addr >> 16) as u16, addr as u16]);
+        }
+        words.extend_from_slice(&[move_imm_to_a(2), 0, 0]); // A2 = NULL PutChProc
+        words.extend_from_slice(&jsr_disp16_a6(-522)); // RawDoFmt
+        words.push(RTS);
+
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, TRAP_TABLE_END, &words);
+        write_c_string(&mut mem, fmt_addr, fmt_str);
+        write_c_string(&mut mem, name_addr, name_str);
+        mem.write_u32(data_addr, name_addr);
+        mem.write_u32(data_addr + 4, 2);
+        for i in 0..32 {
+            mem.write_u8(out_addr + i, 0xEE); // so a missing NUL shows
+        }
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry: TRAP_TABLE_END,
+                load_end: TRAP_TABLE_END + 0x100,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        let d0 = rt.run(&mut Vec::new(), None).expect("run should succeed");
+        assert_eq!(read_c_string(rt.memory(), out_addr), b"Fish have 2 eyes.");
+        assert_eq!(
+            rt.memory().read_u8(out_addr + 18),
+            0xEE,
+            "nothing past the NUL"
+        );
+        assert_eq!(d0 as u32, data_addr + 8, "D0: one past the data consumed");
+        assert_eq!(rt.cpu().address_register(AddressRegister(3)), out_addr);
     }
 
     /// `RawDoFmt` gives `A3` back as it got it, although `stuffChar`

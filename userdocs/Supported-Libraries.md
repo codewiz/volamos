@@ -605,7 +605,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   device. A `DoIO` the device does not complete at once blocks the task
   until the device replies it (from another task, a software interrupt,
   anywhere), as on real exec.
-- `Alert`, `RawDoFmt` (a field width or precision is capped at 4096).
+- `Alert`, `RawDoFmt` (a field width or precision is capped at 4096; a `NULL`
+  `PutChProc`, V45.1's default `stuffChar`, stores the text and its `NUL` at
+  `PutChData`).
 - `SetFunction` (`A1` = library, `A0.W` = the function's offset, `D0` = the
   new function, as in the NDK) — patches a single library jump-table
   entry with a real `JMP` to guest code and returns a function pointer standing in for
