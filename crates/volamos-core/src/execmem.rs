@@ -327,10 +327,21 @@ pub(crate) fn poison_freed_block<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: 
 fn alloc_mem_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let byte_size = ctx.cpu.data_register(DataRegister(0));
     let requirements = ctx.cpu.data_register(DataRegister(1));
+    let addr = alloc_mem_block(ctx, byte_size, requirements);
+    ctx.cpu.set_data_register(DataRegister(0), addr);
+    Ok(())
+}
 
+/// What `AllocMem` does, for the other handlers that allocate for the guest
+/// the same way (`AllocRemember`): the block's address, or `0` when
+/// `byte_size` is `0` or no region has room.
+pub(crate) fn alloc_mem_block<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    byte_size: u32,
+    requirements: u32,
+) -> u32 {
     if byte_size == 0 {
-        ctx.cpu.set_data_register(DataRegister(0), 0);
-        return Ok(());
+        return 0;
     }
 
     let rounded = round_up_8(byte_size);
@@ -359,17 +370,14 @@ fn alloc_mem_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
             // before -- see `poison_allocation_edges`' and
             // `apply_dirty_fill`'s doc comments.
             poison_allocation_edges(ctx, addr, !cleared);
-            ctx.cpu.set_data_register(DataRegister(0), addr);
+            addr
         }
-        Err(_) => {
-            // Real AllocMem returns NULL on failure rather than
-            // signalling an error to the caller -- this is expected,
-            // guest-visible behavior a well-behaved program checks for,
-            // not a runtime bug, so it's not a DispatchError.
-            ctx.cpu.set_data_register(DataRegister(0), 0);
-        }
+        // Real AllocMem returns NULL on failure rather than
+        // signalling an error to the caller -- this is expected,
+        // guest-visible behavior a well-behaved program checks for,
+        // not a runtime bug, so it's not a DispatchError.
+        Err(_) => 0,
     }
-    Ok(())
 }
 
 /// `AllocAbs` (LVO -204): `D0` = byte size, `A1` = the address the memory
@@ -418,7 +426,17 @@ fn alloc_abs_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 fn free_mem_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let addr = ctx.cpu.address_register(AddressRegister(1));
     let byte_size = ctx.cpu.data_register(DataRegister(0));
+    free_mem_block(ctx, addr, byte_size)
+}
 
+/// What `FreeMem` does, for the other handlers that free what `AllocMem`
+/// gave the guest (`FreeRemember`), with the same loud failure for a size
+/// that does not match or a block that is not live.
+pub(crate) fn free_mem_block<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    addr: u32,
+    byte_size: u32,
+) -> Result<(), DispatchError> {
     if addr == 0 {
         // Documented-legal no-op -- see the module docs.
         return Ok(());

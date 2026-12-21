@@ -770,6 +770,12 @@ default screen. The Workbench starts open, as on a booted system (a boot from
 ROM alone starts with it closed), and nothing is drawn: closing it changes
 only what these calls answer.
 
+`AllocRemember` and `FreeRemember` work as the NDK autodoc describes: each
+`AllocRemember` is an `AllocMem` plus a 12-byte `struct Remember` node linked
+at the head of the list the key points to (a failed allocation returns `NULL`
+and leaves the list alone), and `FreeRemember` frees the nodes, and with
+`ReallyForget` the blocks too, and leaves the key `NULL`.
+
 ## graphics.library
 
 Headless, like `intuition.library` above: the calls a text-mode program makes,
