@@ -80,6 +80,8 @@ file to `results/`. The files already there, and what they showed, are in
 [`results/README.md`](results/README.md): they are emulators, not hardware.
 
 You can also name an output file instead of redirecting: `cpuprobe RAM:result.txt`.
+A complete file ends with a `# done` line, which the emulator scripts wait for (files in
+`results/` made before it was added lack it).
 
 ### Serial output, for a machine that may crash
 

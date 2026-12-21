@@ -33,12 +33,12 @@ pid=$!
 i=0
 while [ $i -lt 90 ]; do
   sleep 1; i=$((i + 1))
-  if [ -s "$d/result.txt" ] && [ "$(tail -c 1 "$d/result.txt" | od -An -c | tr -d ' ')" = '\n' ]; then sleep 1; break; fi
+  if grep -q '^# done$' "$d/result.txt" 2>/dev/null; then sleep 1; break; fi
 done
 kill $pid 2>/dev/null || true; sleep 1; kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
-if [ -s "$d/result.txt" ]; then
+if grep -q '^# done$' "$d/result.txt" 2>/dev/null; then
   cp "$d/result.txt" "$here/results/copperline-$tag.txt"; echo "copperline-$tag: ok"
 else
-  echo "copperline-$tag: no result (see $d/log.txt)"; exit 1
+  echo "copperline-$tag: no complete result (see $d/log.txt; any partial output is $d/result.txt)"; exit 1
 fi
 rm -rf "$d"

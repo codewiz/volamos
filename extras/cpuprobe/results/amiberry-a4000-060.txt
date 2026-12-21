@@ -23,9 +23,9 @@ trapv (v set)	trap vector=7 sr=0002 pc=code+6 format=2 voffset=01c addr=code+4
 trap #0	trap vector=32 sr=0000 pc=code+2 format=0 voffset=080
 move.w (a1),d0 (odd)	ok d0=00000000 d1=00000000
 move.l (a1),d0 (odd)	ok d0=00000000 d1=00000000
-fnop	trap vector=11 sr=0000 pc=code+4 format=4 voffset=02c extra=0000.0000.00c1.a606
-fmovecr #0,fp0	trap vector=11 sr=0000 pc=code+4 format=4 voffset=02c extra=0000.0000.00c1.a60c
-fsin fp0	trap vector=11 sr=0000 pc=code+4 format=4 voffset=02c extra=0000.0000.00c1.a612
+fnop	trap vector=11 sr=0000 pc=code+4 format=4 voffset=02c ea=00000000 fpc=code+0
+fmovecr #0,fp0	trap vector=11 sr=0000 pc=code+4 format=4 voffset=02c ea=00000000 fpc=code+0
+fsin fp0	trap vector=11 sr=0000 pc=code+4 format=4 voffset=02c ea=00000000 fpc=code+0
 jmp (a1) (odd)	trap vector=3 sr=0000 pc=code+2 format=2 voffset=00c addr=scratch+0
 trapeq (z set)	trap vector=7 sr=0004 pc=code+6 format=2 voffset=01c addr=code+4
 trapeq.w #$1234 (z set)	trap vector=7 sr=0004 pc=code+8 format=2 voffset=01c addr=code+4
@@ -42,23 +42,24 @@ moves.l (a0),d0	trap vector=8 sr=0000 pc=code+0 format=0 voffset=020
 pflusha	trap vector=11 sr=0000 pc=code+0 format=0 voffset=02c
 cpusha dc	trap vector=8 sr=0000 pc=code+0 format=0 voffset=020
 move16 (a0)+,(a1)+	ok d0=00000000 d1=00000000 x=00010203.04050607.08090a0b.0c0d0e0f.00010203.04050607.08090a0b.0c0d0e0f
-fadd.x 1+2	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a6ae
-fdiv.x 1/0	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a6e2
-fsqrt.x -1	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a716
-fcmp.x 1:2	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a742
-fcmp.x nan:1	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a776
-ftst.x -0	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a7aa
-fint.x 2.5	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a7d6
-fintrz.x -2.5	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a802
-fmovecr #$00 (pi)	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a82e
-fmovecr #$0c (e)	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a852
-fmovecr #$0f (0)	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a876
-fmovecr #$32 (1)	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a89a
-fmovecr #$33 (10)	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a8be
-fsin.x 1	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a8e2
-fetoxm1.x 1	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a90e
-flognp1.x 1	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a93a
-fscale.x 1 by 2	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a966
-frem.x 2.5 rem 2	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a99a
-fmod.x 2.5 mod 2	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.a9ce
-fgetexp.x 2.5	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c extra=0000.0000.00c1.aa02
+fadd.x 1+2	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fdiv.x 1/0	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fsqrt.x -1	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fcmp.x 1:2	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fcmp.x nan:1	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+ftst.x -0	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fint.x 2.5	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fintrz.x -2.5	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fmovecr #$00 (pi)	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fmovecr #$0c (e)	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fmovecr #$0f (0)	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fmovecr #$32 (1)	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fmovecr #$33 (10)	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fsin.x 1	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fetoxm1.x 1	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+flognp1.x 1	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fscale.x 1 by 2	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+frem.x 2.5 rem 2	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fmod.x 2.5 mod 2	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+fgetexp.x 2.5	trap vector=11 sr=0004 pc=code+6 format=4 voffset=02c ea=00000000 fpc=code+2
+# done
