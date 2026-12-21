@@ -95,6 +95,41 @@ fn read_byte<C: Cpu>(
     )
 }
 
+/// What reading a line came to.
+pub(crate) enum Line {
+    /// The line, with its `\n` unless the stream ended first (empty at
+    /// once at end of file, or on a read error).
+    Got(Vec<u8>),
+    /// The read blocked on an empty `PIPE:` and the task was switched away
+    /// from: the handler must return at once. (Bytes of the line read before
+    /// that are lost, so a handler that can be re-entered reads nothing it
+    /// cannot read again.)
+    Switched,
+}
+
+/// One line from `addr`, as `FGets` would read it (`call` names the caller in
+/// a deadlock error).
+pub(crate) fn read_line<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    addr: u32,
+    call: &str,
+) -> Result<Line, DispatchError> {
+    let mut line = Vec::new();
+    loop {
+        match read_byte(ctx, addr, call)? {
+            Byte::Got(Some(byte)) => {
+                line.push(byte);
+                if byte == b'\n' {
+                    break;
+                }
+            }
+            Byte::Got(None) | Byte::Failed(_) => break,
+            Byte::Switched => return Ok(Line::Switched),
+        }
+    }
+    Ok(Line::Got(line))
+}
+
 /// Core of `FGetC`: consults [`crate::dosfile::DosState::ungetc_buf`]
 /// first, otherwise reads one real byte. Records the result in
 /// `last_getc` either way, for a subsequent `UnGetC(fh, -1)`. `None`

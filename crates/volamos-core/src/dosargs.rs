@@ -22,8 +22,11 @@
 //!   `FreeArgs` bookkeeping (see below), and parsing still always reads
 //!   from the shared command-line cursor. No real `C:` command corpus
 //!   command supplies its own `RDArgs`, so this doesn't block T-corpus
-//!   coverage; `RDA_ExtHelp`/interactive `?`-help and `RDAF_*` flags are
-//!   likewise not implemented.
+//!   coverage; `RDA_ExtHelp` (the second `?`'s extended help) and `RDAF_*`
+//!   flags are likewise not implemented. A command line of a single `?`
+//!   is answered as on Kickstart 3.1 (issue #203): the template and `": "` go
+//!   to `Output()` and a new line is read from `Input()` (see
+//!   `answer_question_marks`).
 //! - **`/T` (toggle) is approximated as `/S`-with-memory**: each time the
 //!   keyword appears, the boolean flips (starting `false`). The NDK
 //!   autodoc describes exactly this; an older RKRM passage describes `/T`
@@ -781,6 +784,86 @@ fn read_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     Ok(())
 }
 
+/// Whether the next line of the command-line cursor is a single `?`, with only
+/// blanks around it.
+fn is_question_mark_line(buf: &[u8], pos: usize) -> bool {
+    let rest = buf.get(pos..).unwrap_or(&[]);
+    let line = rest.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let mut items = line
+        .split(|b| matches!(b, b' ' | b'\t' | b'\r'))
+        .filter(|item| !item.is_empty());
+    items.next() == Some(b"?") && items.next().is_none()
+}
+
+/// `ReadArgs`' help prompt (NDK/RKRM `RDArgs`, and measured on Kickstart 3.1):
+/// when the command line is a single `?`, the template and `": "` are written
+/// to the caller's `Output()` (no newline) and a new command line is read from
+/// its `Input()` in place of it; if that is a `?` again the prompt is repeated.
+/// An empty answer, or end of input, is then an empty command line, which
+/// fails a template with a required argument as any empty line does. (The
+/// `RDA_ExtHelp` second-level help is not implemented: a `RDArgs` of the
+/// caller's own is not read, see the module docs.) Returns `false` when the
+/// read blocked on a `PIPE:` and the task was switched away from, so the
+/// handler returns and the call runs again.
+fn answer_question_marks<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    template: &[u8],
+) -> Result<bool, DispatchError> {
+    while is_question_mark_line(&ctx.dos.input_buf, ctx.dos.input_pos) {
+        let (out, input) = if ctx.tasks.is_main(ctx.current_task) {
+            (
+                ctx.dos.output_addr(ctx.heap, ctx.mem),
+                ctx.dos.input_addr(ctx.heap, ctx.mem),
+            )
+        } else {
+            (
+                Ok(crate::guestmem::addr_from_bptr(ctx.mem.read_u32(
+                    ctx.current_task + crate::exectask::PR_COS_OFFSET,
+                ))),
+                Ok(crate::guestmem::addr_from_bptr(ctx.mem.read_u32(
+                    ctx.current_task + crate::exectask::PR_CIS_OFFSET,
+                ))),
+            )
+        };
+        let (Ok(out), Ok(input)) = (out, input) else {
+            return Ok(true); // no handles to prompt on: the line stays as it is
+        };
+        if out == 0 || input == 0 {
+            return Ok(true);
+        }
+        let mut prompt = template.to_vec();
+        prompt.extend_from_slice(b": ");
+        match crate::dosbuf::write_bytes(ctx, out, &prompt, "ReadArgs")? {
+            crate::dosbuf::Written::Done(_) => {}
+            crate::dosbuf::Written::Switched => return Ok(false),
+        }
+        let _ = ctx.out.flush();
+        // The `?` is read: the answer comes from what follows it in the
+        // command-line buffer (`Input()`'s own, see the module docs) and then
+        // from the real input.
+        let question_at = ctx.dos.input_pos;
+        let after = ctx.dos.input_buf[question_at..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(ctx.dos.input_buf.len(), |i| question_at + i + 1);
+        ctx.dos.input_pos = after;
+        match crate::dosbuf::read_line(ctx, input, "ReadArgs")? {
+            crate::dosbuf::Line::Got(mut line) => {
+                if !line.ends_with(b"\n") {
+                    line.push(b'\n');
+                }
+                ctx.dos.input_buf = line;
+                ctx.dos.input_pos = 0;
+            }
+            crate::dosbuf::Line::Switched => {
+                ctx.dos.input_pos = question_at; // asked again when the call runs again
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// `ReadArgs` (`D1` = template `CString*`, `D2` = result array `LONG*`,
 /// `D3` = optional `struct RDArgs*`). `D0` = anchor `struct RDArgs*` or
 /// `0` (+ `IoErr()` set).
@@ -789,6 +872,13 @@ fn read_args_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     let array_addr = ctx.cpu.data_register(DataRegister(2));
     let rdargs_ptr = ctx.cpu.data_register(DataRegister(3));
     let template_bytes = read_c_string(ctx.mem, template_ptr);
+
+    // A command line of a single `?` asks for the template (see
+    // `answer_question_marks`); only the command line has that, not an
+    // `RDArgs` of the caller's own.
+    if rdargs_ptr == 0 && !answer_question_marks(ctx, &template_bytes)? {
+        return Ok(()); // the read blocked and the task was switched away
+    }
 
     match read_args(
         ctx.heap,
@@ -896,6 +986,18 @@ pub fn register_dosargs_handlers<C: Cpu + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_of_one_question_mark_is_the_help_request() {
+        assert!(is_question_mark_line(b"?\n", 0));
+        assert!(is_question_mark_line(b"  ?  \n", 0));
+        assert!(is_question_mark_line(b"?", 0));
+        assert!(is_question_mark_line(b"?\r\n", 0), "a CRLF line");
+        assert!(is_question_mark_line(b"x\n?\n", 2), "from the cursor");
+        for not in [&b"??\n"[..], b"? x\n", b"x ?\n", b"\n", b"", b"\"?\"\n"] {
+            assert!(!is_question_mark_line(not, 0), "{not:?}");
+        }
+    }
     use crate::memory::FlatMemory;
 
     /// Builds a fresh `(heap, mem, dos)` triple with `cmdline` in

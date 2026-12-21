@@ -199,6 +199,10 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `ReadArgs(NULL)`
   reads the command line from the process's `Input()` buffer, the way
   `RunCommand` actually populates it.
+  A command line of a single `?` prints the template and `: ` to `Output()`
+  and reads a new command line from `Input()` (asking again for another
+  `?`; an empty answer or end of input fails a required argument with error
+  116), as Kickstart 3.1 does. `RDA_ExtHelp` is not implemented.
 - Environment variables: `GetVar`/`SetVar`/`DeleteVar`/`FindVar`, backed by
   a real, directory-mapped `ENV:` volume. Each local (`LV_VAR`) variable
   has a guest `struct LocalVar` in its process's `pr_LocalVars`, sorted by
