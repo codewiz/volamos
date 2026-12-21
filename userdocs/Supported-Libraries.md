@@ -425,7 +425,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   A directory is no library: a name that is a directory under `LIBS:` (or by
   a path) opens to `NULL`, and a library file that will not load (not a
   library, or a structural fault) opens to an unimplemented stand-in that
-  accepts any version, each time it is opened.
+  accepts any version, each time it is opened. A library whose vector table
+  has fewer than three entries (it has no room for the Open, Close and
+  Expunge vectors the runtime calls) does not load, and is treated the same.
   A library that is loaded is one copy however it is spelled, as on a real
   Kickstart 3.1: `x.library` and `LIBS:x.library` (or `SYS:Libs/x.library`)
   open the same base, with `lib_OpenCnt` 2. Names are compared with their case,

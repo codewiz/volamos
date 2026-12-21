@@ -103,6 +103,10 @@ pub(crate) const RESIDENT_SIZE: u32 = 26;
 /// `MakeLibrary` builds is a 6-byte `JMP abs.l` instruction.
 const LIB_VECTSIZE: u32 = 6;
 
+/// The vectors every library has that the runtime calls itself: Open
+/// (`base - 6`), Close (`- 12`) and Expunge (`- 18`).
+const STANDARD_VECTORS: usize = 3;
+
 /// The `JMP` opcode word for absolute-long addressing mode (M68000
 /// Programmer's Reference Manual: `JMP` with effective-address mode/
 /// register `111/001`, encoded as `0100 1110 1111 1001`). Followed by a
@@ -853,7 +857,19 @@ pub fn begin_open<C: Cpu>(
 
     let autoinit = read_autoinit(ctx.mem, resident.init_ptr);
     let vectors = match read_vectors(ctx.mem, autoinit.vectors) {
-        Ok(v) => v,
+        Ok(v) if v.len() >= STANDARD_VECTORS => v,
+        Ok(v) => {
+            // Open, Close and Expunge are called at `base - 6`, `- 12` and
+            // `- 18`: with fewer vectors those addresses are not the library's
+            // (they are whatever the heap holds in front of it), and the guest
+            // would run that.
+            let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist_bptr);
+            return Ok(LoadAttempt::StructuralFailure(format!(
+                "a library's vector table has {} entries; it needs at least the \
+                 Open, Close and Expunge vectors",
+                v.len()
+            )));
+        }
         Err(e) => {
             let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist_bptr);
             return Ok(LoadAttempt::StructuralFailure(e));
@@ -2787,6 +2803,8 @@ mod loaded_library_e2e {
 
     const TESTLIB: &[u8] = include_bytes!("../../../fixtures/testlib");
     const TESTLIB_INITFAIL: &[u8] = include_bytes!("../../../fixtures/testlib_initfail");
+    /// `testlib` with a vector table of two entries: not a loadable library.
+    const TESTLIB_FEWVECS: &[u8] = include_bytes!("../../../fixtures/testlib_fewvecs");
     const TESTLIB_PEROPEN: &[u8] = include_bytes!("../../../fixtures/testlib_peropen");
     /// The same library, whose last close frees its own base before it
     /// returns the segList, as libnix4.library's does.
@@ -3255,6 +3273,36 @@ mod loaded_library_e2e {
         );
         rt.set_vfs(vfs);
         assert_eq!(rt.run(&mut Vec::new(), None).unwrap(), 0, "NULL");
+    }
+
+    /// A library whose vector table is too short to hold the Open, Close and
+    /// Expunge the runtime calls at `base - 6`, `- 12` and `- 18` is not
+    /// loaded: those addresses would be the heap's, not the library's (issue
+    /// #655). It is refused as a structural failure (a stand-in is made).
+    #[test]
+    fn a_library_with_too_few_vectors_is_not_loaded() {
+        let mut words = Vec::new();
+        movea_imm(&mut words, 1, 0); // A1 = name, patched
+        movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+        words.push(moveq(0, 0));
+        jsr(&mut words, 6, -552);
+        words.push(RTS);
+        let (result, rt) = run_against_library(
+            "fewvecs",
+            "test.library",
+            TESTLIB_FEWVECS,
+            b"test.library\0",
+            words,
+        );
+        assert_ne!(
+            result.expect("run should succeed"),
+            0,
+            "a stand-in base, as for any library that will not load"
+        );
+        assert!(
+            !liblist_has(rt.memory(), b"test.library"),
+            "the library is not on LibList"
+        );
     }
 
     /// One loaded copy per library, whatever way it is spelled (issue #553).

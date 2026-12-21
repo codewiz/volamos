@@ -597,6 +597,9 @@ pub struct OverlayRootState {
     /// `BPTR` of the `FileHandle` recorded as `oh_FileHandle`, closed when
     /// the root is unloaded (the AmigaDOS Manual's section 1.4.8).
     file_handle_bptr: u32,
+    /// How many hunks the root has (the first `root_hunks` entries of
+    /// [`Self::payload_addrs`]): a node cannot be loaded over them.
+    root_hunks: usize,
     /// Every hunk's payload address across the whole tree, by *global*
     /// hunk index -- `None` for a not-yet-loaded overlay node's hunks.
     /// Used to resolve `RELOC32` targets in later-loaded nodes that
@@ -757,6 +760,7 @@ fn build_overlay_root_seglist(
         segments_array_addr: segments_addr,
         ovtab_addr,
         file_handle_bptr,
+        root_hunks: seglist.alloc_addrs.len(),
         payload_addrs,
     };
     Ok((seglist, state))
@@ -1116,6 +1120,7 @@ impl DosState {
             .get(&table_bptr)
             .ok_or(ERROR_OBJECT_NOT_FOUND)?;
         let source = state.source.clone();
+        let root_hunks = state.root_hunks;
 
         let fh_addr = addr_from_bptr(fh_bptr);
         // A zero-delta OFFSET_CURRENT Seek reports (without moving) the
@@ -1132,6 +1137,12 @@ impl DosState {
         };
         let node = loader::parse_overlay_node(bytes, position as usize)
             .map_err(|_| ERROR_FILE_NOT_OBJECT)?;
+        // A node's hunks follow the root's: one numbered over a root hunk
+        // would replace that hunk's segment and address under the program's
+        // feet (a node loaded again over its own earlier load is fine).
+        if node.first_hunk < root_hunks {
+            return Err(ERROR_FILE_NOT_OBJECT);
+        }
 
         // Pass 1: allocate every new hunk (mirroring build_seglist's own
         // passes, just targeting global segment-table slots instead of a
@@ -3384,6 +3395,44 @@ mod tests {
             mem.read_u32(node_payload),
             hunk0_payload,
             "reloc against ancestor hunk 0 should resolve to its payload address"
+        );
+    }
+
+    /// A node numbered over a root hunk would replace that hunk's segment and
+    /// address; it is refused (issue #655), and the root's slot is untouched.
+    #[test]
+    fn an_overlay_node_numbered_over_a_root_hunk_is_refused() {
+        let tmp = TempDir::new("overlay-over-root");
+        let (mut bytes, node_offset) = overlay_root_and_one_node_file();
+        // The node's HUNK_HEADER: [$3F3, names, table_size, first, last, ...]:
+        // number its one hunk 0, the root's.
+        bytes[node_offset + 12..node_offset + 16].copy_from_slice(&0u32.to_be_bytes());
+        bytes[node_offset + 16..node_offset + 20].copy_from_slice(&0u32.to_be_bytes());
+        fs::write(tmp.path().join("prog"), &bytes).unwrap();
+
+        let mut heap = GuestHeap::new(0x1000, 0x8000);
+        let mut mem = FlatMemory::new(0x8000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let root_bptr = dos.load_seg(&mut heap, &mut mem, "SYS:prog").unwrap();
+        let hunk0_payload = dos.seglists[&root_bptr][0] + SEG_HEADER_SIZE;
+        let fh_bptr = mem.read_u32(hunk0_payload + 8);
+        let segments_bptr = mem.read_u32(hunk0_payload + 0x10);
+        let slot0 = mem.read_u32(addr_from_bptr(segments_bptr));
+
+        dos.seek(
+            addr_from_bptr(fh_bptr),
+            node_offset as i32,
+            OFFSET_BEGINNING,
+        )
+        .unwrap();
+        let err = dos
+            .load_overlay_node(&mut heap, &mut mem, segments_bptr, fh_bptr)
+            .unwrap_err();
+        assert_eq!(err, ERROR_FILE_NOT_OBJECT);
+        assert_eq!(
+            mem.read_u32(addr_from_bptr(segments_bptr)),
+            slot0,
+            "the root's own segment is still there"
         );
     }
 
