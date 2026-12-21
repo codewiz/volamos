@@ -1652,8 +1652,11 @@ pub(crate) fn find_case_insensitive(dir: &Path, name: &str) -> Result<Option<Str
     let mut ci_matches: Vec<String> = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let entry_name = entry.file_name();
-        let entry_name = entry_name.to_string_lossy().to_string();
+        // A name that is not text cannot be what a guest's (text) name
+        // means; see `doslock::sorted_dir_entries`.
+        let Some(entry_name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
         if entry_name == name {
             return Ok(Some(entry_name));
         }

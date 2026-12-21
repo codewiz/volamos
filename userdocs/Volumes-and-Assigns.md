@@ -118,6 +118,9 @@ host file `café` (the host's names are UTF-8). On a
 so a file found by listing can be opened, locked or matched by the same bytes,
 and a pattern like `\xE9#?` matches it. A name the host layer shows the guest
 (a directory listing of a host volume) is still given as UTF-8, as it was.
+A host file whose name is not valid UTF-8 (Latin-1 bytes on a Linux host) is left
+out of a listing, not shown with a replacement character the guest could not
+open, and cannot be looked up by a name the guest sends.
 
 A host can spell an accented letter as two characters, the letter and a
 combining mark: macOS commonly lists `ñ` as `n` followed by U+0303. On its way

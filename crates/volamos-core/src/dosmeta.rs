@@ -248,6 +248,10 @@ fn parse_timestamp(s: &[u8]) -> Option<(i32, i32, i32)> {
     Some((days, minute, tick))
 }
 
+/// How much of a sidecar is read: a line is `31` bytes and a comment, which an
+/// `fib_Comment` caps at 79; this leaves room for a long one made elsewhere.
+const MAX_SIDECAR_BYTES: u64 = 4096;
+
 /// Reads `target`'s `.uaem` sidecar, if any. `None` (not an error) if
 /// no sidecar exists, or it can't be parsed (corrupt/foreign file --
 /// fails closed rather than propagating a host I/O error into an
@@ -257,7 +261,16 @@ pub(crate) fn read_sidecar(target: &Path) -> Option<Meta> {
     if is_symlink(&sidecar) {
         return None;
     }
-    let raw = std::fs::read(sidecar).ok()?;
+    // Only the first line is used, and a hostile host tree may hold anything
+    // under this name: a regular file, and no more than a line's worth of it.
+    let mut raw = Vec::new();
+    // Looked at before it is opened: opening a FIFO for reading waits for a
+    // writer, and a device may never end.
+    if !std::fs::metadata(&sidecar).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(&sidecar).ok()?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_SIDECAR_BYTES), &mut raw).ok()?;
     let line_end = raw.iter().position(|&b| b == b'\n').unwrap_or(raw.len());
     let mut line = &raw[..line_end];
     if line.last() == Some(&b'\r') {
@@ -448,6 +461,33 @@ mod tests {
         let meta = read_sidecar(&target).expect("should parse");
         assert_eq!(meta.prot, 0x11);
         assert_eq!(meta.comment.as_deref(), Some(&b"root level file"[..]));
+    }
+
+    /// Only the first line is read, and no more than a few KiB of the file: a
+    /// huge sidecar neither fills the host's memory nor hides a good line.
+    #[test]
+    fn read_sidecar_reads_a_bounded_prefix_of_a_huge_file() {
+        let tmp = TempDir::new("read-huge");
+        let target = tmp.path().join("big.txt");
+        let mut content = b"---arwe- 2024-07-18 10:00:00.20 first line\n".to_vec();
+        content.resize(content.len() + 8 * 1024 * 1024, b'x');
+        fs::write(sidecar_path(&target), content).unwrap();
+        let meta = read_sidecar(&target).expect("the first line parses");
+        assert_eq!(meta.comment.as_deref(), Some(&b"first line"[..]));
+    }
+
+    /// A sidecar that is a FIFO would block the host for ever on a read.
+    #[test]
+    #[cfg(unix)]
+    fn read_sidecar_ignores_a_fifo() {
+        let tmp = TempDir::new("read-fifo");
+        let target = tmp.path().join("f.txt");
+        let status = std::process::Command::new("mkfifo")
+            .arg(sidecar_path(&target))
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        assert!(read_sidecar(&target).is_none(), "and it returns");
     }
 
     #[test]

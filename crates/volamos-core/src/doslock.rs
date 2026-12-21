@@ -968,16 +968,14 @@ impl DosState {
     /// accepted by the handler but never reaches here at all -- see
     /// [`read_link_handler`]'s doc for why ignoring it is safe.
     ///
-    /// The returned bytes are exactly what [`std::fs::read_link`]
-    /// reports for the host symlink -- i.e. whatever string
-    /// [`Self::make_link_soft`] originally embedded in it (a *host*
-    /// path, not necessarily a well-formed Amiga path), not a
-    /// re-derived Amiga path string. Real `ReadLink` is documented as
-    /// handing back "the modified path string" for the caller (DOS
-    /// itself, normally) to retry with; this runtime hands back
-    /// whatever the underlying host symlink actually contains, which is
-    /// the most faithful thing to report given `make_link_soft` is the
-    /// only thing in this runtime that ever creates one.
+    /// The returned bytes are the host symlink's target
+    /// ([`std::fs::read_link`]) put back as an Amiga path when it lies in one
+    /// of the volumes (`make_link_soft` stores the host path the guest's
+    /// `SYS:orig.txt` resolved to, so `MakeLink` then `ReadLink` round-trips),
+    /// and otherwise as the host stored it (a link made outside volamos, or
+    /// pointing outside every volume). Real `ReadLink` is documented as handing
+    /// back "the modified path string" for the caller (DOS itself, normally)
+    /// to retry with, which is a name the guest can open.
     ///
     /// Fails with [`ERROR_INVALID_LOCK`] for an unknown `lock`,
     /// [`ERROR_OBJECT_WRONG_TYPE`] if the resolved host object exists
@@ -1010,6 +1008,27 @@ impl DosState {
             return Err(ERROR_OBJECT_WRONG_TYPE);
         }
         let target = std::fs::read_link(&target_path).map_err(|e| map_io_error(&e))?;
+        // Where the link points, as the guest names places: `SYS:orig.txt`, not
+        // the host path `make_link_soft` stored (which the guest could not
+        // open, and which names the host's layout). A target outside every
+        // volume, or one the host made with a relative text, stays as it is.
+        // The directory is mapped and the name put back on it, so a target that
+        // is itself a link, or does not exist (yet), is named as it is.
+        if target.is_absolute()
+            && let (Some(parent), Some(leaf)) =
+                (target.parent(), target.file_name().and_then(|n| n.to_str()))
+            && let Some(dir) = self
+                .vfs
+                .as_ref()
+                .and_then(|vfs| vfs.amiga_path_for_host_dir(parent))
+        {
+            let sep = if dir.ends_with(':') || dir.ends_with('/') {
+                ""
+            } else {
+                "/"
+            };
+            return Ok(format!("{dir}{sep}{leaf}").into_bytes());
+        }
         Ok(target.to_string_lossy().into_owned().into_bytes())
     }
 
@@ -1320,7 +1339,13 @@ pub(crate) fn sorted_dir_entries(host_path: &Path) -> Result<Vec<String>, i32> {
     let mut names = Vec::new();
     for dirent in std::fs::read_dir(host_path).map_err(|e| map_io_error(&e))? {
         let dirent = dirent.map_err(|e| map_io_error(&e))?;
-        let name = dirent.file_name().to_string_lossy().into_owned();
+        // A name that is not text (Latin-1 bytes on a Linux host, say) has no
+        // spelling the guest could give back to `Lock` or `Open`: it would only
+        // come out as U+FFFD, a name no file has, and two such files as the
+        // same one. It is left out of the listing, not made up.
+        let Some(name) = dirent.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
         if !dosmeta::is_sidecar_name(&name) {
             names.push(name);
         }
@@ -1375,7 +1400,7 @@ pub(crate) fn merged_dir_entries(
 /// arbitrary, wrong, and typically much *smaller* value that could
 /// mislead `Copy`/`List`/any size-checking guest logic far more than
 /// real AmigaOS's own honest "too big to represent" failure mode.
-fn fib_size(host_len: u64) -> u32 {
+pub(crate) fn fib_size(host_len: u64) -> u32 {
     host_len.min(u32::MAX as u64) as u32
 }
 
@@ -2384,6 +2409,25 @@ mod tests {
         assert!(
             dos.create_dir(&mut heap, &mut mem, "SYS:nope/newdir")
                 .is_err()
+        );
+    }
+
+    /// A host name that is not text is not listed (and cannot be looked up): the
+    /// listing's names are all ones the guest can open. Only a host that allows
+    /// such names (Linux) can make one; elsewhere this checks the ordinary file.
+    #[test]
+    #[cfg(unix)]
+    fn a_host_name_that_is_not_text_is_left_out_of_a_listing() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = TempDir::new("non-utf8");
+        fs::write(tmp.path().join("ok.txt"), b"x").unwrap();
+        let odd = tmp.path().join(std::ffi::OsStr::from_bytes(b"caf\xE9.txt"));
+        let made = fs::write(&odd, b"x").is_ok();
+        assert_eq!(sorted_dir_entries(tmp.path()).unwrap(), ["ok.txt"]);
+        assert_eq!(
+            crate::vfs::find_case_insensitive(tmp.path(), "caf\u{FFFD}.txt").unwrap(),
+            None,
+            "the replacement character names nothing (made: {made})"
         );
     }
 
@@ -3718,9 +3762,33 @@ mod tests {
         let target = dos
             .read_link(dir_addr, "link.txt")
             .expect("read_link should succeed on a real symlink");
+        assert_eq!(target, b"SYS:orig.txt", "the Amiga name, not the host path");
+
+        // A target that does not exist (yet) is named the same way, and so is
+        // one in a subdirectory, or one that is itself a link.
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        dos.make_link_soft("SYS:gone.lnk", "SYS:missing.txt")
+            .unwrap();
+        dos.make_link_soft("SYS:deep.lnk", "SYS:sub/x.txt").unwrap();
+        dos.make_link_soft("SYS:chain.lnk", "SYS:link.txt").unwrap();
+        for (link, want) in [
+            ("gone.lnk", "SYS:missing.txt"),
+            ("deep.lnk", "SYS:sub/x.txt"),
+            ("chain.lnk", "SYS:link.txt"),
+        ] {
+            assert_eq!(
+                dos.read_link(dir_addr, link).unwrap(),
+                want.as_bytes(),
+                "{link}"
+            );
+        }
+
+        // A link made outside volamos, to somewhere in no volume: as stored.
+        let outside = TempDir::new("readlink-outside");
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("far")).unwrap();
         assert_eq!(
-            target,
-            tmp.path().join("orig.txt").into_os_string().into_vec()
+            dos.read_link(dir_addr, "far").unwrap(),
+            outside.path().to_path_buf().into_os_string().into_vec()
         );
     }
 
@@ -4729,8 +4797,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn end_to_end_read_link_via_trap_dispatch() {
-        use std::os::unix::ffi::OsStringExt;
-
         let tmp = TempDir::new("e2e-readlink");
         fs::write(tmp.path().join("orig.txt"), b"hello").unwrap();
         // The symlink itself is created directly through the host fs
@@ -4769,10 +4835,7 @@ mod tests {
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, DOSTRUE as i32);
         let target = crate::guestmem::read_c_string(rt.memory(), buf_addr);
-        assert_eq!(
-            target,
-            tmp.path().join("orig.txt").into_os_string().into_vec()
-        );
+        assert_eq!(target, b"SYS:orig.txt", "the Amiga name, not the host path");
     }
 
     #[test]

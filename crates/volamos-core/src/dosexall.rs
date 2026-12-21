@@ -224,7 +224,11 @@ impl Listing {
                 let is_dir = meta.is_dir();
                 Ok(EntryInfo {
                     is_dir,
-                    size: if is_dir { 0 } else { meta.len() as u32 },
+                    size: if is_dir {
+                        0
+                    } else {
+                        crate::doslock::fib_size(meta.len())
+                    },
                     protection: sidecar.prot,
                     date: (
                         sidecar.date.0 as u32,

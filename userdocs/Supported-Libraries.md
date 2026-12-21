@@ -178,7 +178,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   calls of its own.
 - Filesystem links and record locking: `MakeLink`/`ReadLink` (real host
   symlinks/hard links — see the Changelog's 0.11 entry for the scope
-  this covers), `LockRecord`/`LockRecords`/`UnLockRecord`/
+  this covers; `ReadLink` gives a target inside a volume as the Amiga name,
+  `SYS:orig.txt`, and one outside every volume as the host stored it), `LockRecord`/`LockRecords`/`UnLockRecord`/
   `UnLockRecords` (always-succeeds stubs — this runtime models no real
   concurrency).
 - File comments and `Open` on directories: `SetComment` refuses a comment
