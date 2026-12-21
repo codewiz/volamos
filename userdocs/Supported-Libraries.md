@@ -154,8 +154,13 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   are not parsed.
 - Locks and directory traversal: `Lock`/`UnLock`/`DupLock`/
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/
-  `ExAllEnd`/`CurrentDir`/`ParentDir`/`ParentOfFH`/`SameLock`/
+  `ExAllEnd`/`CurrentDir`/`ParentDir`/`ParentOfFH`/`SameLock`/`SameDevice`/
   `ChangeMode`/`NameFromLock`/`GetCurrentDirName`.
+  `SameDevice` is true for two locks `SameLock` finds on one object or one
+  volume (the leading name of their paths), and false otherwise, including for
+  one directory reached under two different assign names; the autodoc allows
+  that ("as far as Dos can determine"). It has not been compared with a real
+  Kickstart.
   On a host directory, `fib_DiskKey` is the host's inode number folded to
   32 bits, different for each file and directory as the header block is
   on FFS, so the `st_ino` a libc `stat()` returns tells files apart.

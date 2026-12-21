@@ -586,6 +586,23 @@ impl DosState {
         }
     }
 
+    /// `SameDevice(lock1, lock2)`: whether the two locks are on partitions of
+    /// the same physical device "as far as Dos can determine" (NDK 3.2
+    /// `dos.doc`; the V36 entry always answered 0). Dos asks the locks'
+    /// handlers, which is the same question as "the same volume" here, so it
+    /// is true exactly when [`Self::same_lock`] is not [`LOCK_DIFFERENT`]:
+    /// two locks on one object (an identical address included, valid or not)
+    /// or on one volume as named by the leading part of their Amiga paths.
+    /// Two volumes on separate handlers are false, which is a permitted
+    /// "cannot tell", and so are two locks on one host directory reached under
+    /// different assign names (`C:x` against `SYS:y`). A `NULL` lock is not
+    /// resolved to the current directory's volume: it is `LOCK_DIFFERENT` from
+    /// any real lock, as for `SameLock`. Not measured on a real Kickstart: the
+    /// autodoc is the only source for the answers.
+    pub fn same_device(&self, addr1: u32, addr2: u32) -> bool {
+        self.same_lock(addr1, addr2) != LOCK_DIFFERENT
+    }
+
     /// `UnLock(lock)`: frees the guest struct, the registry entry, and
     /// any `ExNext` iterator state for it. `addr == 0` (i.e. `UnLock(0)`)
     /// is a legal no-op, matching real `UnLock(BPTR NULL)`. Unknown
@@ -1512,6 +1529,21 @@ fn same_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     Ok(())
 }
 
+/// `SameDevice` (`D1`/`D2` = `BPTR`s). `D0` = `DOSTRUE`/`DOSFALSE`; `IoErr` is
+/// untouched (the autodoc lists none). Semantics from NDK 3.2 `dos.doc`, see
+/// [`DosState::same_device`]. Found needed by the AROS nightly's `Copy ...
+/// ALL`, which asks it before copying a directory tree.
+fn same_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let bptr1 = ctx.cpu.data_register(DataRegister(1));
+    let bptr2 = ctx.cpu.data_register(DataRegister(2));
+    let same = ctx
+        .dos
+        .same_device(addr_from_bptr(bptr1), addr_from_bptr(bptr2));
+    ctx.cpu
+        .set_data_register(DataRegister(0), if same { DOSTRUE } else { DOSFALSE });
+    Ok(())
+}
+
 /// `DeleteFile` (`D1` = name `CString*`). `D0` = `DOSTRUE`/`DOSFALSE`
 /// (+ `IoErr()` set on failure).
 fn delete_file_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
@@ -1899,6 +1931,7 @@ pub fn register_lock_handlers<C: Cpu + 'static>(table: &mut LibraryTable<C>, mem
     reg!("Lock", lock_handler::<C>);
     reg!("CreateDir", create_dir_handler::<C>);
     reg!("SameLock", same_lock_handler::<C>);
+    reg!("SameDevice", same_device_handler::<C>);
     reg!("DeleteFile", delete_file_handler::<C>);
     reg!("Rename", rename_handler::<C>);
     reg!("UnLock", unlock_handler::<C>);
@@ -2502,6 +2535,27 @@ mod tests {
             dos.same_lock(addr_from_bptr(b1), addr_from_bptr(b2)),
             LOCK_SAME_VOLUME
         );
+    }
+
+    #[test]
+    fn same_device_is_true_on_one_volume_and_false_for_unknown_locks() {
+        let tmp = TempDir::new("samedevice");
+        fs::write(tmp.path().join("a.txt"), b"a").unwrap();
+        fs::write(tmp.path().join("b.txt"), b"b").unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let b1 = dos
+            .lock(&mut heap, &mut mem, "SYS:a.txt", SHARED_LOCK)
+            .unwrap();
+        let b2 = dos
+            .lock(&mut heap, &mut mem, "SYS:b.txt", SHARED_LOCK)
+            .unwrap();
+        let (a1, a2) = (addr_from_bptr(b1), addr_from_bptr(b2));
+        assert!(dos.same_device(a1, a2), "two objects on one volume");
+        assert!(dos.same_device(a1, a1), "one lock");
+        assert!(!dos.same_device(a1, 0x1111), "an address that is no lock");
+        assert!(!dos.same_device(0, a1), "NULL against a real lock");
     }
 
     #[test]
