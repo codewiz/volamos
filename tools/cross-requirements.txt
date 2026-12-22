@@ -1,0 +1,6 @@
+# What .github/workflows/binaries.yml cross-compiles the Linux and macOS
+# release binaries with: Zig as the linker, and the cargo command that
+# drives it. These shape every published binary, so renovate.json keeps
+# their updates out of the auto-merged group.
+cargo-zigbuild==0.25.1
+ziglang==0.17.1

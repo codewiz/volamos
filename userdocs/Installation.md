@@ -56,6 +56,10 @@ extract it, and put `volamos` on your `PATH`. No Rust toolchain or
 build step required. Intel Mac (`x86_64-apple-darwin`) isn't published
 — build from source instead if you need it.
 
+The Apple Silicon archive can appear on a new release some time after
+the others: it is attached once it has been tested on a macOS machine,
+and those are sometimes slow to become available.
+
 ### Container image
 
 A multi-arch (`linux/amd64`, `linux/arm64`) image is published to

@@ -85,6 +85,13 @@ on `main` that accumulates `feat:`/`fix:` changes; merging that PR
 bumps the crate versions, updates `userdocs/Changelog.md`, tags the
 release, and publishes the binaries, Docker image, and docs.
 
+`.github/workflows/binaries.yml` cross-compiles all four binaries in one
+Linux job and runs each on its own platform with `tools/smoke_test.py`.
+The tested files are what gets published, and the Docker image holds the
+same Linux ones. The macOS binary is attached separately, once a macOS
+runner has been free to test it, so it can appear on the release some time
+after the others.
+
 The Homebrew formula (`Formula/volamos.rb`, this repository is its own
 tap) pins the release tarball's checksum, which cannot exist until the
 tag does, so release-please cannot write it. Instead the `homebrew` job

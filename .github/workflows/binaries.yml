@@ -1,0 +1,228 @@
+# Builds every published binary in one job, then runs each on the platform
+# it is for (tools/smoke_test.py). release-please.yml calls this and
+# publishes what comes out, so the files tested are the files released.
+#
+# Everything is cross-compiled on Linux. For macOS that is what keeps the
+# build off GitHub's macOS runners, which can take hours to get: volamos is
+# all Rust and links only libSystem and libiconv, so no Apple SDK is needed,
+# and Zig's linker adds the ad-hoc signature Apple Silicon insists on. (The
+# `host-audio` feature needs CoreAudio and could not be built this way; it
+# is not in the published binaries.)
+#
+# The macOS binary is not tested here for a release: a caller waits for the
+# whole of a called workflow, and nothing else should wait for that runner.
+# release-please.yml tests it in a job of its own.
+name: Release binaries
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The tag to build, also the version in the archives' names.
+        required: true
+        type: string
+  # A trial run when the release's machinery changes.
+  pull_request:
+    paths:
+      - ".github/workflows/binaries.yml"
+      - ".github/workflows/release-please.yml"
+      - ".github/actions/rust-setup/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "rust-toolchain.toml"
+      # Dependencies decide what the binaries link, and so whether they
+      # can be cross-compiled at all.
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/*/Cargo.toml"
+      - "tools/compare_docker.py"
+      - "tools/compare_vamos.py"
+      - "tools/cross-requirements.txt"
+      - "tools/smoke_test.py"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build all platforms
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/rust-setup
+        with:
+          cache-key: release-binaries
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-pc-windows-gnu
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.15'
+
+      - name: Install the cross linkers
+        run: |
+          pip install -r tools/cross-requirements.txt
+          sudo apt-get update && sudo apt-get install -y mingw-w64
+
+      - name: Read the version
+        id: version
+        run: |
+          version=$(cargo read-manifest --manifest-path crates/volamos/Cargo.toml | jq -r .version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # rustc warns here that `xcrun` cannot find MacOSX.sdk. That is expected:
+      # Zig brings the system libraries' symbols, and records an SDK version
+      # of its own.
+      - name: Build Linux and macOS
+        env:
+          # Checked by tools/smoke_test.py; not left to Zig's own default.
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: >
+          cargo zigbuild --release --locked -p volamos
+          --target x86_64-unknown-linux-musl
+          --target aarch64-unknown-linux-musl
+          --target aarch64-apple-darwin
+
+      - name: Build Windows
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: cargo build --release --locked -p volamos --target x86_64-pc-windows-gnu
+
+      - name: Package
+        env:
+          TAG: ${{ inputs.ref || 'trial' }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
+            name="volamos-${TAG}-${target}"
+            mkdir "$name"
+            cp "target/$target/release/volamos" "$name/"
+            tar czf "dist/${name}.tar.gz" "$name"
+          done
+          name="volamos-${TAG}-x86_64-pc-windows-gnu"
+          mkdir "$name"
+          cp target/x86_64-pc-windows-gnu/release/volamos.exe "$name/"
+          zip -r "dist/${name}.zip" "$name"
+          ls -l dist
+
+      # One artifact per platform, so the release can publish the others
+      # while the macOS one waits for its test.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-binary-x86_64-unknown-linux-musl
+          path: dist/*-x86_64-unknown-linux-musl.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-binary-aarch64-unknown-linux-musl
+          path: dist/*-aarch64-unknown-linux-musl.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-binary-x86_64-pc-windows-gnu
+          path: dist/*-x86_64-pc-windows-gnu.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-binary-aarch64-apple-darwin
+          path: dist/*-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+
+  linux:
+    name: Test (${{ matrix.target }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            arch: amd64
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-binary-${{ matrix.target }}
+
+      - name: Test the binary
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          mkdir -p "dist/$ARCH"
+          tar xzf volamos-*.tar.gz -C "dist/$ARCH" --strip-components=1
+          python3 tools/smoke_test.py --volamos "dist/$ARCH/volamos" --version "$VERSION"
+
+      # The image the release publishes, from the same binary.
+      - name: Test the container image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker build --target release -t volamos:validate .
+          python3 tools/compare_docker.py --image volamos:validate --volamos "dist/$ARCH/volamos"
+
+  # Reports, but does not hold a release up: Windows is published as
+  # untested (userdocs/Installation.md), and this is the first thing to run
+  # it. Drop continue-on-error once it has a record of passing.
+  windows:
+    name: Test (x86_64-pc-windows-gnu)
+    needs: build
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-binary-x86_64-pc-windows-gnu
+
+      - name: Test the binary
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python -m zipfile -e volamos-*.zip .
+          python tools/smoke_test.py --volamos volamos-*/volamos.exe --version "$VERSION"
+
+  # In a release, release-please.yml's `macos-test` job does this instead.
+  macos:
+    name: Test (aarch64-apple-darwin)
+    needs: build
+    if: ${{ inputs.ref == '' }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-binary-aarch64-apple-darwin
+
+      - name: Test the binary
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tar xzf volamos-*.tar.gz --strip-components=1
+          python3 tools/smoke_test.py --volamos ./volamos --version "$VERSION"

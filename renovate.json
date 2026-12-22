@@ -35,7 +35,14 @@
       "platformAutomerge": true
     },
     {
-      "description": "The Dockerfile's rust:alpine base image feeds every release binary -- pin its digest for supply-chain integrity, but keep bumps manually reviewed rather than auto-merged.",
+      "description": "The cross linkers (tools/cross-requirements.txt) shape every published binary -- after the docs rule above so it overrides it, and manually reviewed rather than auto-merged.",
+      "matchManagers": ["pip_requirements"],
+      "matchFileNames": ["tools/cross-requirements.txt"],
+      "groupName": "cross linkers",
+      "automerge": false
+    },
+    {
+      "description": "The Dockerfile's base images: distroless is what the published image runs on, rust:alpine builds a plain `docker build` (release binaries come from binaries.yml) -- pin their digests for supply-chain integrity, but keep bumps manually reviewed rather than auto-merged.",
       "matchManagers": ["dockerfile"],
       "groupName": "Docker base image",
       "automerge": false
