@@ -1297,31 +1297,43 @@ rather than silently modeling nothing.
 | `a3640` | 1304 ns | 368 ns | 32.6 / 9.2 | A4000 motherboard RAM through a 25 MHz A3640 |
 | `zorro3` | 2132 ns | 524 ns | 53.3 / 13.1 | Zorro III RAM on the same machine |
 | `chip` | 3416 ns | 856 ns | 85.4 / 21.4 | Chip RAM through the same card |
+| `b1260` | 15.8 clocks | 12.75 clocks | same | RAM on a 50 MHz 68060 Blizzard 1260 in an A1200 |
+| `bfg9060` | 13.15 clocks | 9.1 clocks | same | RAM on a 50 MHz 68060 BFG9060 in an A4000 |
 | `READ` | `READ` | `READ` | | Both costs the same, in clocks (or ns with a suffix) |
 | `READ,WRITE` | `READ` | `WRITE` | | e.g. `32.6,9.2` clocks, or `1304ns,368ns` |
 
-Two more presets are for the `chip=` class
+Three more presets are for the `chip=` class
 ([below](#costing-a-class-of-ram)) and cost **one access**, not a line:
 
 | `SPEC` | Read | Write | What it measures |
 | --- | ---: | ---: | --- |
 | `a4000-030-chip` | 1134 ns | 568 ns | Chip RAM, one longword access, from a 25 MHz 68030 board in an A4000 (measured) |
+| `b1260-chip` | 855 ns | 680 ns | Chip RAM, one longword access, from a 50 MHz 68060 Blizzard 1260 in an A1200 (measured) |
 | `a3640-chip-est` | 1422 ns | 856 ns | Chip RAM through a 68040/68060 card's bridge: the write is measured, **the read is an estimate** |
 
 [Memory timing figures](Memory-Timing.md) says where every figure comes from,
 how the estimate is made, and how to measure your own machine and send it in.
 
-A preset is a time, and volamos turns it into CPU clocks at
-[`--clock-mhz`](#-clock-mhz-n): motherboard, Zorro III and chip RAM are
-bus-bound, so a line costs the same time whatever the CPU's clock is,
-and the same preset is twice the clocks at 50 MHz as at 25 MHz. The
-numeric form is your own figure in clocks, and is used as given. Every
-preset is a deterministic capture from a real A4000 with a 25 MHz
-A3640, measured by Copperline's `timing-test/accelprobe.asm`; they
-describe *that* machine, and the numeric form is there for any other.
+A preset given in nanoseconds is a time, and volamos turns it into CPU
+clocks at [`--clock-mhz`](#-clock-mhz-n): motherboard, Zorro III and chip
+RAM are bus-bound, so a line costs the same time whatever the CPU's clock
+is, and the same preset is twice the clocks at 50 MHz as at 25 MHz. RAM on
+the CPU card itself runs in step with the CPU, so `b1260` and `bfg9060` are
+in clocks and cost the same number of them at any `--clock-mhz`. Your own
+figures work the same way: a bare number is clocks, used as given, and one
+with an `ns` suffix is a time, converted at `--clock-mhz`. Every preset
+describes the real machine it was measured on, and the numeric form is there
+for any other.
+
+For a 68060, prefer `b1260`: its write figure is what writing a cached line
+back costs, which is what volamos charges for, where the `bfg9060` one is the
+cost of a single store. Both describe the card's own RAM only, so give chip
+RAM its own cost beside them ([below](#costing-a-class-of-ram)), as the second
+example does.
 
 ```sh
 volamos --cpu 68040 --clock-mhz 25 --mem-wait a3640 ./bench
+volamos --cpu 68060 --clock-mhz 50 --mem-wait b1260,chip=b1260-chip ./bench
 ```
 
 ### Costing a class of RAM
@@ -1352,7 +1364,7 @@ volamos --cpu 68040 --clock-mhz 25 --mem-wait a3640,z3=zorro3,chip=1130ns ./benc
   accesses and a store is never free, whatever the part's write policy.
   The line-fill presets are refused for them, because filling a 16-byte
   line is not what one access costs; use `a4000-030-chip` (measured on a
-  68030 board), `a3640-chip-est` (the read is an estimate for a 68040 or
+  68030 board), `b1260-chip` (measured on a 68060 card), `a3640-chip-est` (the read is an estimate for a 68040 or
   68060 card, see [Memory timing figures](Memory-Timing.md)), or a figure
   of your own: `memprobe` in `tools/` measures it on a real machine.
 - **Without `CLASS=COST` nothing changes**: chip RAM is cached like the
