@@ -179,9 +179,9 @@ jobs:
           docker build --target release -t volamos:validate .
           python3 tools/compare_docker.py --image volamos:validate --volamos "dist/$ARCH/volamos"
 
-  # Reports, but does not hold a release up: Windows is published as
-  # untested (userdocs/Installation.md), and this is the first thing to run
-  # it. Drop continue-on-error once it has a record of passing.
+  # Reports, but does not hold a release up: Windows is not an officially
+  # supported platform (userdocs/Installation.md). Drop continue-on-error
+  # once this has a record of passing.
   windows:
     name: Test (x86_64-pc-windows-gnu)
     needs: build

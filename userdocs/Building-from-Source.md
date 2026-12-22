@@ -74,11 +74,11 @@ volamos is pure Rust with no platform-specific dependencies beyond a
 `SIGINT`/`SIGTERM` -> guest-signal handler that's already conditionally
 compiled out on non-Unix targets (`#[cfg(unix)]`, with a documented
 no-op fallback elsewhere). macOS and Linux are the two officially
-supported and CI-tested platforms; Windows isn't CI-tested, but the
-build itself is confirmed real — `cargo build --release` cross-compiled
-cleanly to `x86_64-pc-windows-gnu` and produced a genuine Windows PE32+
-executable. Running it under Windows/Wine hasn't been verified, so
-treat a Windows build as untested at runtime even though it compiles.
+supported platforms, and CI runs the full test suite on both. For
+Windows, each release cross-compiles `x86_64-pc-windows-gnu` and runs a
+short smoke test of it on Windows (a few small programs,
+files and directories, and the JIT); the full test suite isn't run
+there.
 
 ### Building on Windows directly
 

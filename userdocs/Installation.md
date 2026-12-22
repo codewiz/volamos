@@ -3,14 +3,11 @@
 ## Requirements
 
 - **macOS or Linux.** These are the two officially supported and
-  CI-tested host platforms — see [the index page](index.md). A Windows
-  build is possible too — `cargo build --release` cross-compiles
-  cleanly to a real Windows executable (see
-  [Building from Source](Building-from-Source.md#cross-platform-notes))
-  — but running it under Windows/Wine hasn't been verified, so treat
-  it as untested at runtime even though the build itself works. A
-  prebuilt Windows zip is published on each release (see below) purely
-  as a cross-compiled convenience binary, with the same caveat.
+  CI-tested host platforms — see [the index page](index.md). Windows
+  is less proven: the prebuilt zip on each release (see below) gets only a
+  short smoke test on Windows (a few small programs, files and
+  directories, and the JIT), not the full test suite. To build it yourself, see
+  [Building from Source](Building-from-Source.md#cross-platform-notes).
 - **No Amiga hardware, ROM image, or Workbench disk of any kind.**
   volamos doesn't emulate a whole machine — it loads and runs a single
   AmigaOS hunk executable directly. The guest program itself is
