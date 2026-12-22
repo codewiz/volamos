@@ -1,10 +1,10 @@
 # Shared "install Rust toolchain + cache cargo" steps -- every ci.yml
 # job used to hand-roll its own copy of this (dtolnay/rust-toolchain +
-# actions/cache), differing only in targets/components/cache key.
+# actions/cache), differing only in targets/cache key.
 # Requires actions/checkout to have already run in the calling job (a
 # local composite action can't be resolved before the repo is checked
-# out), and reads the toolchain version from rust-toolchain.toml in the
-# repo root.
+# out), and reads the toolchain version and components from
+# rust-toolchain.toml in the repo root.
 
 name: Rust setup
 description: Install a Rust toolchain and cache cargo registry/target dirs.
@@ -17,14 +17,16 @@ inputs:
     description: Comma-separated extra compile targets to install (e.g. aarch64-apple-darwin).
     required: false
     default: ''
-  components:
-    description: Comma-separated rustup components to install (e.g. "clippy, rustfmt").
-    required: false
-    default: ''
 
 runs:
   using: composite
   steps:
+    # The components come from there too, and all of them are installed here.
+    # Any left out would be installed by the first `cargo` command instead
+    # (rustup makes the toolchain match the file), and that has failed a
+    # release build: "failed to install component: 'rustfmt-preview...',
+    # detected conflict: 'bin/cargo-fmt'".
+    #
     # The version lives in rust-toolchain.toml (the single source for CI and
     # local builds). The action's `stable` ref only picks the action's own
     # revision; `toolchain` below is what actually gets installed.
@@ -35,13 +37,16 @@ runs:
         channel=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)
         test -n "$channel" || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
         echo "channel=$channel" >> "$GITHUB_OUTPUT"
+        components=$(sed -n 's/^components[[:space:]]*=[[:space:]]*\[\(.*\)\].*/\1/p' rust-toolchain.toml | tr -d '"')
+        test -n "$components" || { echo "::error::no components in rust-toolchain.toml"; exit 1; }
+        echo "components=$components" >> "$GITHUB_OUTPUT"
 
     - name: Install Rust (no extra targets)
       if: inputs.targets == ''
       uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       with:
         toolchain: ${{ steps.pin.outputs.channel }}
-        components: ${{ inputs.components }}
+        components: ${{ steps.pin.outputs.components }}
 
     - name: Install Rust (with target)
       if: inputs.targets != ''
@@ -49,7 +54,7 @@ runs:
       with:
         toolchain: ${{ steps.pin.outputs.channel }}
         targets: ${{ inputs.targets }}
-        components: ${{ inputs.components }}
+        components: ${{ steps.pin.outputs.components }}
 
     - name: Cache cargo
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6

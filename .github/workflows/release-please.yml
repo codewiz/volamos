@@ -72,7 +72,6 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           cache-key: ${{ runner.os }}
-          components: clippy, rustfmt
 
       # The release PR bumps the crate versions via generic TOML updaters
       # (see release-please-config.json); if one of their paths stops

@@ -76,6 +76,7 @@ jobs:
       - name: Read the version
         id: version
         run: |
+          set -euo pipefail
           version=$(cargo read-manifest --manifest-path crates/volamos/Cargo.toml | jq -r .version)
           echo "version=$version" >> "$GITHUB_OUTPUT"
 

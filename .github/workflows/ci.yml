@@ -28,7 +28,6 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           cache-key: ${{ runner.os }}
-          components: clippy, rustfmt
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -61,7 +60,6 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           cache-key: host-audio-${{ runner.os }}
-          components: clippy
 
       - name: Clippy
         run: cargo clippy --all-targets --features host-audio -- -D warnings
