@@ -3,6 +3,38 @@
 This page tracks major milestones during development, following the
 version scheme in `Cargo.toml`.
 
+## [0.28.0](https://github.com/sidick/volamos/compare/v0.27.0...v0.28.0) (2026-12-22)
+
+
+### Features
+
+* **cli:** --no-sidecars keeps no .uaem metadata sidecars ([#685](https://github.com/sidick/volamos/issues/685)) ([0198a90](https://github.com/sidick/volamos/commit/0198a90aa674b7dd150628670f176e5c6d5f9ce8))
+* **cli:** the guest starts in the host's current directory ([#688](https://github.com/sidick/volamos/issues/688)) ([045cc17](https://github.com/sidick/volamos/commit/045cc17d6fdd3c84e1b4fe97d8c0b14a19b14674))
+* **dos:** implement SameDevice ([#682](https://github.com/sidick/volamos/issues/682)) ([e758e9f](https://github.com/sidick/volamos/commit/e758e9f44a1cbc0cc120853a3f26be933bf37266))
+* **dos:** ReadArgs answers a command line of ? with the template ([#689](https://github.com/sidick/volamos/issues/689)) ([0639037](https://github.com/sidick/volamos/commit/0639037d3dd6c3f305320e9a662254141edd6b32))
+* **exec:** ColdReboot ends the run with status 0 and a note ([#694](https://github.com/sidick/volamos/issues/694)) ([41269ff](https://github.com/sidick/volamos/commit/41269ff8812f4b2557e2809f826e93315f6701b1))
+* **extras:** cpuprobe -s sends each result to the serial port as it is made ([#674](https://github.com/sidick/volamos/issues/674)) ([a67f594](https://github.com/sidick/volamos/commit/a67f5940c5c39d44d700681d54ad47b95d7f7791))
+* **extras:** cpuprobe output file, undefined-flag masks, emulator runs and their results ([#668](https://github.com/sidick/volamos/issues/668)) ([#672](https://github.com/sidick/volamos/issues/672)) ([b4f7f01](https://github.com/sidick/volamos/commit/b4f7f01ad039096f1aa6acd61f69d3dde9ded8cb))
+* **extras:** cpuprobe tests for the 68020+ instructions, exception frames and the FPU ([#668](https://github.com/sidick/volamos/issues/668)) ([#671](https://github.com/sidick/volamos/issues/671)) ([fa029a0](https://github.com/sidick/volamos/commit/fa029a0ad1eabcc603fcdd1295bbd08ecfe518f0))
+* **extras:** cpuprobe, a program that records how a 680x0 behaves, to compare real hardware with volamos ([#668](https://github.com/sidick/volamos/issues/668)) ([#669](https://github.com/sidick/volamos/issues/669)) ([8a33b9f](https://github.com/sidick/volamos/commit/8a33b9f58bbfe9f2b0b3012ae62bc94e57e0007e))
+* **intuition:** implement AllocRemember and FreeRemember ([#677](https://github.com/sidick/volamos/issues/677)) ([df1c7e8](https://github.com/sidick/volamos/commit/df1c7e84bb5fe82d5e2534a885b05dc66305eb97))
+
+
+### Bug Fixes
+
+* **dos:** MatchFirst/MatchNext follow Kickstart 3.1's chain ([#76](https://github.com/sidick/volamos/issues/76)) ([#695](https://github.com/sidick/volamos/issues/695)) ([c30602a](https://github.com/sidick/volamos/commit/c30602a69d43ba835f4e241a2cf7fdaf4651ea81))
+* **dos:** ReadLink gives Amiga names, ExAll clamps sizes, a sidecar read is bounded, non-text host names are left out of listings ([#692](https://github.com/sidick/volamos/issues/692)) ([f0b71fc](https://github.com/sidick/volamos/commit/f0b71fc79fea0344f88fb8431966aa1796d97c11))
+* **dos:** the console handler answers ACTION_DISK_INFO as a console ([#696](https://github.com/sidick/volamos/issues/696)) ([e22bd52](https://github.com/sidick/volamos/commit/e22bd527e402a50f3abcf8f339f379f0e2d0c301))
+* **exec:** a library loaded from disk is one copy however OpenLibrary spells it ([#686](https://github.com/sidick/volamos/issues/686)) ([c74627c](https://github.com/sidick/volamos/commit/c74627cd06ebf289d86765647c414a7056e17a55))
+* **exec:** a second task opening a library mid-load waits for the load and gets its base ([#687](https://github.com/sidick/volamos/issues/687)) ([cbba98a](https://github.com/sidick/volamos/commit/cbba98aa106d33d307cd26e01287d97ea9363794))
+* **exec:** cli_CommandName has room for startup code to NUL-terminate it ([#676](https://github.com/sidick/volamos/issues/676)) ([b06f19c](https://github.com/sidick/volamos/commit/b06f19c99152104ff983435f9e52d696a6369ec1))
+* **exec:** free calls drop a pending timer request, RemTask(other) ends what waited on it, and four smaller dispatch fixes ([#691](https://github.com/sidick/volamos/issues/691)) ([e6754d4](https://github.com/sidick/volamos/commit/e6754d43d5667f086251c34004fb5f2d9684f45f))
+* **exec:** RawDoFmt with a NULL PutChProc uses the default stuffChar ([#681](https://github.com/sidick/volamos/issues/681)) ([92f8ea7](https://github.com/sidick/volamos/commit/92f8ea7330ba1c2df9a358b2e4d89a5ec8b2520c))
+* **exec:** TypeOfMem honours mh_Lower, AllocPooled checks its pool, and four smaller core fixes ([#690](https://github.com/sidick/volamos/issues/690)) ([54c1028](https://github.com/sidick/volamos/commit/54c10283bb52a1c9991e01ba60c582c3f0c56545))
+* **extras:** cpuprobe emulator scripts wait for a complete result ([#675](https://github.com/sidick/volamos/issues/675)) ([8f8494a](https://github.com/sidick/volamos/commit/8f8494ab0e632c1748a334cee8e346968d5db121))
+* **loader:** a library with fewer than three vectors does not load, and an overlay node cannot be numbered over a root hunk ([#693](https://github.com/sidick/volamos/issues/693)) ([9bba65f](https://github.com/sidick/volamos/commit/9bba65f24a592fdab54cdc4e435f9ef6f4d559aa))
+* **loader:** load the program as LoadSeg does, as a seglist ([#683](https://github.com/sidick/volamos/issues/683)) ([c69fd8e](https://github.com/sidick/volamos/commit/c69fd8e6e319badea6cf2949135abd20666f84b8))
+
 ## [0.27.0](https://github.com/sidick/volamos/compare/v0.26.0...v0.27.0) (2026-12-20)
 
 
