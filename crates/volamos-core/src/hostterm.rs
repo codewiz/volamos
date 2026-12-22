@@ -48,8 +48,8 @@
 //! (`SetMode(fh, 2)`, the V47 medium mode, is treated as cooked.) A guest
 //! that talks to the console by hand gets the same through
 //! `ACTION_SCREEN_MODE` and `ACTION_WAIT_CHAR` packets
-//! (`crate::dospkt`): every handle shares one packet port, so a packet
-//! cannot name its console and acts on the host's.
+//! (`crate::dospkt`): there is one console, the host's, so a packet acts
+//! on that one whichever handle's port it was sent to.
 //!
 //! # Leaving the terminal as it was
 //!

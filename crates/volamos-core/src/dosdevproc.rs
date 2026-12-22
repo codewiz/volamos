@@ -13,8 +13,9 @@
 //! runtime has no handler processes, but it has one filesystem packet
 //! port ([`crate::dosfile::DosState::fs_port_addr`]) whose `PutMsg` is
 //! answered host-side by [`crate::dospkt::handle_fs_packet`] (issue
-//! #186); every lock's `fl_Task` and every handle's `fh_Type` already
-//! name it, and `dvp_Port` does too. ixemul.library resolves every path
+//! #186); every lock's `fl_Task` and every open file's `fh_Type` already
+//! name it, and `dvp_Port` does too. (The console's handles name a port
+//! of their own, [`crate::dosfile::DosState::console_port_addr`].) ixemul.library resolves every path
 //! that way (`__plock()`: `GetDeviceProc`, then `ACTION_LOCATE_OBJECT`
 //! and the action itself to `dvp_Port`), and gives up with
 //! `ERROR_OBJECT_NOT_FOUND` when `dvp_Port` is `NULL`.
@@ -125,7 +126,7 @@ fn get_device_proc(
     };
 
     let lock_bptr = dos.lock(heap, mem, &lock_path, SHARED_LOCK)?;
-    // The packet port every lock's fl_Task and handle's fh_Type name:
+    // The packet port every lock's fl_Task and file's fh_Type name:
     // see the module docs.
     let port = match dos.fs_port_addr(heap, mem) {
         Ok(port) => port,
@@ -269,8 +270,9 @@ mod tests {
         let addr = get_device_proc(&mut heap, &mut mem, &mut dos, "SYS:work/f.txt", 0).unwrap();
         assert_ne!(addr, 0);
         let port = mem.read_u32(addr + DVP_PORT_OFFSET);
-        assert!(
-            dos.is_fs_handler_port(port),
+        assert_eq!(
+            port,
+            dos.fs_port_addr(&mut heap, &mut mem).unwrap(),
             "dvp_Port should be the filesystem packet port"
         );
         let lock_addr = addr_from_bptr(mem.read_u32(addr + DVP_LOCK_OFFSET));

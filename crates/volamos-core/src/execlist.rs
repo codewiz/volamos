@@ -532,8 +532,8 @@ pub(crate) fn put_msg_impl<M: AddressSpace + ?Sized>(
 }
 
 /// `PutMsg`'s handler, with one interception: a message sent to the
-/// filesystem handler port (the port every non-`NIL:` `FileHandle`'s
-/// `fh_Type` names -- see `dosfile.rs`'s `FH_TYPE_OFFSET` doc) is a
+/// filesystem or console handler port (one of which every non-`NIL:`
+/// `FileHandle`'s `fh_Type` names -- see `dosfile.rs`'s `FH_TYPE_OFFSET` doc) is a
 /// `DosPacket` for a handler process this runtime doesn't have, so it's
 /// serviced synchronously host-side instead of queued: by the time this
 /// `PutMsg` returns, the packet's reply is already waiting on its
@@ -543,8 +543,8 @@ pub(crate) fn put_msg_impl<M: AddressSpace + ?Sized>(
 fn put_msg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let port = ctx.cpu.address_register(AddressRegister(0));
     let message = ctx.cpu.address_register(AddressRegister(1));
-    if ctx.dos.is_fs_handler_port(port) {
-        return crate::dospkt::handle_fs_packet(ctx, message);
+    if ctx.dos.is_host_handler_port(port) {
+        return crate::dospkt::handle_fs_packet(ctx, port, message);
     }
     put_msg_impl(ctx.mem, port, message, NT_MESSAGE);
     signal_port_task(ctx.mem, ctx.tasks, port);

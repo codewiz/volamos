@@ -155,14 +155,14 @@ impl GuestIo {
 impl DosState {
     /// The port of the guest handler behind the `FileHandle` at `addr`, if it
     /// has one: a handle this runtime does not manage, whose `fh_Type` is a
-    /// `MsgPort` that is not the host filesystem port.
+    /// `MsgPort` that is not one of the host-serviced ones.
     pub(crate) fn guest_handler_port(&self, mem: &dyn AddressSpace, addr: u32) -> Option<u32> {
         if addr == 0 || self.handles.contains_key(&addr) || !mem.is_mapped(addr, FILE_HANDLE_SIZE) {
             return None;
         }
         let port = mem.read_u32(addr.wrapping_add(FH_TYPE));
         if port == 0
-            || self.is_fs_handler_port(port)
+            || self.is_host_handler_port(port)
             || crate::dosdevlist::volume_for_task_id(self, port).is_some()
             || !mem.is_mapped(port, MSGPORT_SIZE)
             || mem.read_u8(port.wrapping_add(LN_TYPE)) != NT_MSGPORT

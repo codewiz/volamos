@@ -10903,7 +10903,7 @@ mod tests {
         // command-line buffer's address) no longer equals load_end
         // directly. And since the cli_StandardInput fix (issue #13),
         // the eagerly-allocated Input() file handle is the first heap
-        // use -- which itself first lazily creates the filesystem
+        // use -- which itself first lazily creates the console
         // handler MsgPort its fh_Type points at (issue #24) -- so the
         // task struct sits after both of those rather than at load_end
         // itself. The Output() handle follows, allocated just as eagerly so

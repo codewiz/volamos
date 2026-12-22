@@ -61,7 +61,7 @@
 //! offset 16  id_NumBlocksUsed  LONG
 //! offset 20  id_BytesPerBlock  LONG
 //! offset 24  id_DiskType       LONG  (ID_DOS_DISK)
-//! offset 28  id_VolumeNode     BPTR  (always 0 here -- see the module docs)
+//! offset 28  id_VolumeNode     BPTR  (a console's: its Window, 0 here)
 //! offset 32  id_InUse          LONG
 //! -- total 36 bytes
 //! ```
@@ -165,6 +165,12 @@ const ID_VALIDATED: u32 = 82;
 /// read-only volume reports (issue #455).
 const ID_WRITE_PROTECTED: u32 = 80;
 const ID_DOS_DISK: u32 = 0x444F_5300;
+/// `id_DiskType` from a console handler in cooked mode, `'CON\0'`, and in
+/// raw mode, `'RAW\0'` (RKRM `packet-documentation.md`).
+const ID_CON_CONSOLE: u32 = 0x434F_4E00;
+const ID_RAW_CONSOLE: u32 = 0x5241_5700;
+/// `sizeof(struct InfoData)`.
+const INFODATA_SIZE: u32 = 36;
 
 const ID_NUMSOFTERRORS_OFFSET: u32 = 0;
 const ID_UNITNUMBER_OFFSET: u32 = 4;
@@ -335,6 +341,22 @@ fn fill_info_data(
     mem.write_u32(addr + ID_INUSE_OFFSET, 0);
 }
 
+/// Fills the `struct InfoData` at `addr` as a console handler does.
+/// `id_DiskType` says what mode the console is in, `id_VolumeNode` is the
+/// `Window` it is in and `id_InUse` its `console.device` `IORequest`
+/// (both plain pointers); the rest is cleared. Measured on real Kickstart
+/// 3.1, from `pr_ConsoleTask` and from the handle of `*`. The console here
+/// is the host's terminal, so both pointers are `NULL`, as RKRM
+/// `packet-documentation.md` gives for the window of a console on a
+/// serial line.
+fn fill_console_info(mem: &mut dyn AddressSpace, addr: u32, raw: bool) {
+    for offset in (0..INFODATA_SIZE).step_by(4) {
+        mem.write_u32(addr + offset, 0);
+    }
+    let mode = if raw { ID_RAW_CONSOLE } else { ID_CON_CONSOLE };
+    mem.write_u32(addr + ID_DISKTYPE_OFFSET, mode);
+}
+
 /// A host directory on the volume named `name` (its root), for the
 /// capacity query.
 fn volume_host_dir(dos: &crate::dosfile::DosState, name: &str) -> Option<std::path::PathBuf> {
@@ -418,14 +440,14 @@ fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
         // above all, which is how clib2's lstat() takes a lock.
         //
         // Still gated on the port naming something that answers
-        // packets here -- a volume's dol_Task, or the filesystem
-        // handler port every lock's fl_Task and handle's fh_Type point
-        // at (what GetDeviceProc hands back in dvp_Port). A port this
-        // runtime has never heard of gets ERROR_ACTION_NOT_KNOWN
-        // rather than silent service, so a guest that passes a bogus
+        // packets here -- a volume's dol_Task, the filesystem handler
+        // port every lock's fl_Task and open file's fh_Type point at
+        // (what GetDeviceProc hands back in dvp_Port), or the console's.
+        // A port this runtime has never heard of gets
+        // ERROR_ACTION_NOT_KNOWN rather than silent service, so a guest that passes a bogus
         // port still learns something is wrong, as it would on real
         // hardware (where PutMsg to a non-port misbehaves outright).
-        _ if known_volume || ctx.dos.is_fs_handler_port(port) => {
+        _ if known_volume || ctx.dos.is_host_handler_port(port) => {
             // A packet addressed to a *particular* volume's task with
             // no lock means "relative to that volume's root" -- the
             // port is the only thing naming the volume, and
@@ -463,7 +485,7 @@ fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
             } else {
                 arg1
             };
-            let outcome = service_action(ctx, action, [arg1, arg2, arg3, arg4]);
+            let outcome = service_action(ctx, port, action, [arg1, arg2, arg3, arg4]);
             if let Some(addr) = root_lock {
                 ctx.dos.unlock(ctx.heap, addr);
             }
@@ -508,8 +530,12 @@ enum ActionOutcome {
 /// is a soft link, so every `lstat()` in a clib2 program failed. The
 /// dispatch it needed was already here, reachable only through the
 /// other door.
+///
+/// `port` is where the packet was sent. The console handler has a port of
+/// its own, and only `ACTION_DISK_INFO` answers differently there.
 fn service_action<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
+    port: u32,
     action: u32,
     args: [u32; 4],
 ) -> Result<ActionOutcome, DispatchError> {
@@ -748,6 +774,12 @@ fn service_action<C: Cpu>(
             Ok(size) => (size as u32, 0),
             Err(code) => (RESULT_ERROR, code as u32),
         },
+        // To the console handler, the same packet asks about the console.
+        ACTION_DISK_INFO if ctx.dos.is_console_port(port) => {
+            let raw = crate::hostterm::stdin_is_raw();
+            fill_console_info(ctx.mem, addr_from_bptr(arg1), raw);
+            (DOSTRUE, 0)
+        }
         // ACTION_DISK_INFO (25): Arg1 = BPTR to an InfoData. Res1 =
         // boolean. The same InfoData as DoPkt's (see the module docs);
         // the packet names no volume, so it describes the current
@@ -767,9 +799,8 @@ fn service_action<C: Cpu>(
         // ACTION_WAIT_CHAR (20): Arg1 = timeout in microseconds. Res1 =
         // whether a character arrived: the host terminal's answer when
         // stdin is one, never otherwise -- as for the WaitForChar call.
-        // Every file and console handle shares this one port, so the
-        // packet cannot say which console it means; there is only the
-        // host's.
+        // Not limited to the console's port: a program may send it to any
+        // handle's, and there is only the host's console to mean.
         ACTION_WAIT_CHAR => {
             let ready = crate::hostterm::stdin_is_tty()
                 && crate::hostterm::stdin_has_key(std::time::Duration::from_micros(u64::from(
@@ -779,7 +810,7 @@ fn service_action<C: Cpu>(
         }
         // ACTION_SCREEN_MODE (994): Arg1 = the mode, as for SetMode (issue
         // #315): 1 puts the host terminal in raw mode, 0 and 2 in cooked.
-        // As above, the packet cannot name its console. Without a
+        // As above, whichever port it was sent to. Without a
         // terminal there is none, so it is an action not known, as before.
         ACTION_SCREEN_MODE if crate::hostterm::stdin_is_tty() => {
             let raw = match arg1 {
@@ -804,9 +835,10 @@ fn service_action<C: Cpu>(
 /// Services one guest-sent file-I/O `DosPacket` and replies to it --
 /// the host-side stand-in for a real filesystem handler process's
 /// packet loop, called from [`crate::execlist`]'s `PutMsg` handler
-/// whenever the destination port is [`crate::dosfile::DosState`]'s
-/// filesystem handler port (the port every non-`NIL:` `FileHandle`'s
-/// `fh_Type` points at).
+/// whenever the destination `port` is one of
+/// [`crate::dosfile::DosState`]'s two handler ports, the filesystem's and
+/// the console's (one of which every non-`NIL:` `FileHandle`'s `fh_Type`
+/// points at).
 ///
 /// # Why `PutMsg`, not just `DoPkt`
 ///
@@ -850,6 +882,7 @@ fn service_action<C: Cpu>(
 /// to -1 -- *and not 0* -- and `dp_Res2` to `ERROR_ACTION_NOT_KNOWN`").
 pub fn handle_fs_packet<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
+    port: u32,
     msg: u32,
 ) -> Result<(), DispatchError> {
     let pkt = ctx.mem.read_u32(msg + crate::execlist::LN_NAME);
@@ -866,7 +899,7 @@ pub fn handle_fs_packet<C: Cpu>(
         },
     ];
     let arg1 = args[0];
-    let (res1, res2) = match service_action(ctx, action, args)? {
+    let (res1, res2) = match service_action(ctx, port, action, args)? {
         ActionOutcome::Done(res1, res2) => (res1, res2),
         ActionOutcome::Switched => return Ok(()),
     };
@@ -1631,6 +1664,16 @@ mod tests {
         action: u32,
         args: Vec<PktArg>,
     ) -> (u32, u32, Runtime<M68kCpu>, Vec<u32>) {
+        run_packet_to(dir, false, action, args)
+    }
+
+    /// [`run_path_packet`], sent to `pr_ConsoleTask` if `console`.
+    fn run_packet_to(
+        dir: &TempDir,
+        console: bool,
+        action: u32,
+        args: Vec<PktArg>,
+    ) -> (u32, u32, Runtime<M68kCpu>, Vec<u32>) {
         let mut words = Vec::new();
         let name_idx = words.len();
         push_move_imm_to_d(&mut words, 1, 0); // D1 = &"SYS:" (patched)
@@ -1645,17 +1688,26 @@ mod tests {
                 words.push(0);
             }
         }
-        words.push(0xE580); // ASL.L #2,D0 (BPTR -> address)
+        words.push(0x2C7C); // MOVEA.L #EXEC_LIBRARY_BASE,A6
+        words.push((crate::dispatch::EXEC_LIBRARY_BASE >> 16) as u16);
+        words.push(crate::dispatch::EXEC_LIBRARY_BASE as u16);
+        if console {
+            words.push(0x93C9); // SUBA.L A1,A1
+            push_jsr(&mut words, 6, -294); // FindTask(a6)
+        } else {
+            words.push(0xE580); // ASL.L #2,D0 (BPTR -> address)
+        }
         words.push(0x2640); // MOVEA.L D0,A3
-        words.push(0x206B); // MOVEA.L (12,A3),A0 -- A0 = fl_Task
-        words.push(12);
+        words.push(0x206B); // MOVEA.L (port,A3),A0
+        words.push(if console {
+            crate::exectask::PR_CONSOLE_TASK_OFFSET as u16
+        } else {
+            12 // fl_Task
+        });
         let msg_idx = words.len();
         words.push(0x227C); // MOVEA.L #MSG,A1 (patched)
         words.push(0);
         words.push(0);
-        words.push(0x2C7C); // MOVEA.L #EXEC_LIBRARY_BASE,A6
-        words.push((crate::dispatch::EXEC_LIBRARY_BASE >> 16) as u16);
-        words.push(crate::dispatch::EXEC_LIBRARY_BASE as u16);
         push_jsr(&mut words, 6, -366); // PutMsg(a6)
         let rport_idx = words.len();
         words.push(0x207C); // MOVEA.L #RPORT,A0 (patched)
@@ -1903,6 +1955,100 @@ mod tests {
             BYTES_PER_BLOCK
         );
         assert_eq!(rt.memory().read_u32(info + ID_DISKTYPE_OFFSET), ID_DOS_DISK);
+    }
+
+    #[test]
+    fn action_disk_info_putmsg_to_the_console_describes_the_console() {
+        let dir = TempDir::new("pkt-coninfo");
+        let args = vec![PktArg::BytesBptr(vec![0xAA; INFODATA_SIZE as usize])];
+        let (res1, res2, rt, addrs) = run_packet_to(&dir, true, ACTION_DISK_INFO, args);
+        assert_eq!((res1, res2), (DOSTRUE, 0));
+        let mem = rt.memory();
+        assert_eq!(mem.read_u32(addrs[0] + ID_DISKTYPE_OFFSET), ID_CON_CONSOLE);
+        assert_eq!(mem.read_u32(addrs[0] + ID_VOLUMENODE_OFFSET), 0);
+    }
+
+    /// Real Kickstart 3.1's console knows neither.
+    #[test]
+    fn the_console_refuses_action_info_and_undisk_info() {
+        const ACTION_UNDISK_INFO: u32 = 513;
+        let dir = TempDir::new("pkt-conundisk");
+        for action in [ACTION_INFO, ACTION_UNDISK_INFO] {
+            let args = vec![PktArg::Raw(0), PktArg::Raw(0)];
+            let (res1, res2, _, _) = run_packet_to(&dir, true, action, args);
+            assert_eq!(
+                (res1, res2),
+                (DOSFALSE, ERROR_ACTION_NOT_KNOWN as u32),
+                "{action}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_raw_console_reports_raw() {
+        let mut mem = FlatMemory::new(0x100);
+        fill_console_info(&mut mem, 0x40, true);
+        assert_eq!(mem.read_u32(0x40 + ID_DISKTYPE_OFFSET), ID_RAW_CONSOLE);
+    }
+
+    /// LhA 2.15 takes `id_VolumeNode` for the console's `Window` and
+    /// divides by its font height: it must not be a volume's node.
+    #[test]
+    fn action_disk_info_to_the_console_task_describes_the_console() {
+        let mut words = vec![0x2C7C]; // MOVEA.L #EXEC_LIBRARY_BASE,A6
+        words.push((crate::dispatch::EXEC_LIBRARY_BASE >> 16) as u16);
+        words.push(crate::dispatch::EXEC_LIBRARY_BASE as u16);
+        words.push(0x93C9); // SUBA.L A1,A1
+        push_jsr(&mut words, 6, -294); // FindTask(a6)
+        words.push(0x2040); // MOVEA.L D0,A0
+        words.push(0x2228); // MOVE.L (pr_ConsoleTask,A0),D1
+        words.push(crate::exectask::PR_CONSOLE_TASK_OFFSET as u16);
+        words.push(0x2C7C); // MOVEA.L #DOS_LIBRARY_BASE,A6
+        words.push((DOS_LIBRARY_BASE >> 16) as u16);
+        words.push(DOS_LIBRARY_BASE as u16);
+        push_move_imm_to_d(&mut words, 2, ACTION_DISK_INFO);
+        let info_idx = words.len();
+        push_move_imm_to_d(&mut words, 3, 0); // D3 = InfoData BPTR (patched)
+        push_jsr(&mut words, 6, -240); // DoPkt(a6)
+        words.push(RTS);
+
+        let info = (TRAP_TABLE_END + (words.len() as u32) * 2 + 3) & !3;
+        let bptr = bptr_from_addr(info);
+        words[info_idx + 1] = (bptr >> 16) as u16;
+        words[info_idx + 2] = bptr as u16;
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, TRAP_TABLE_END, &words);
+        for offset in (0..INFODATA_SIZE).step_by(4) {
+            mem.write_u32(info + offset, 0xAAAA_AAAA);
+        }
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry: TRAP_TABLE_END,
+                load_end: info + 64,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        // A current directory on a volume, whose node was the wrong answer.
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![("SYS".to_string(), PathBuf::from("/tmp"))],
+            cwd: "SYS:".to_string(),
+            ..Default::default()
+        })
+        .expect("build vfs");
+        rt.set_vfs(vfs);
+        let code = rt.run(&mut Vec::new(), None).expect("run should succeed");
+        assert_eq!(code, DOSTRUE as i32);
+        for offset in (0..INFODATA_SIZE).step_by(4) {
+            let expected = if offset == ID_DISKTYPE_OFFSET {
+                ID_CON_CONSOLE
+            } else {
+                0
+            };
+            assert_eq!(rt.memory().read_u32(info + offset), expected, "{offset}");
+        }
     }
 
     #[test]

@@ -59,8 +59,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   as it found it however it ends: a normal exit (even with the guest
   still raw), a failed run, or a host `SIGTERM` or second `Ctrl+C`. A
   guest that sends `ACTION_SCREEN_MODE` or `ACTION_WAIT_CHAR` to the
-  console as a raw packet gets the same: every handle shares one packet
-  port, so the packet cannot name its console and acts on the host's.
+  console as a raw packet gets the same: there is one console, the host's,
+  so the packet acts on that one whichever handle's port it was sent to.
   When stdin is not a terminal (a pipe, CI) nothing changes: `SetMode`
   succeeds and does nothing, `WaitForChar` answers `FALSE` at once, and
   `ACTION_SCREEN_MODE` is an action not known. On Windows there is no
@@ -267,9 +267,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `ACTION_SET_PROTECT`/`ACTION_SET_DATE`/`ACTION_SET_OWNER`/
   `ACTION_SET_FILE_SIZE`, `ACTION_WAIT_CHAR`, and
   `ACTION_DISK_INFO`/`ACTION_INFO`/`ACTION_IS_FILESYSTEM` sent to a
-  volume's own task. Every lock's `fl_Task` and `GetDeviceProc`'s
-  `dvp_Port` point at this same synthetic handler port, so a caller
-  that resolves it itself (as `ixemul.library`'s `__plock()` does)
+  volume's own task. Every open file's `fh_Type`, every lock's `fl_Task`
+  and `GetDeviceProc`'s `dvp_Port` point at the same synthetic
+  filesystem handler port, so a caller that resolves it itself (as `ixemul.library`'s `__plock()` does)
   reaches it too. `GetDeviceProc`'s `dvp_Lock` is what the name is
   relative to: the volume (or assign) root for a `Vol:`-qualified name,
   the current directory for a bare or relative one (checked against real
@@ -280,10 +280,18 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   not `-1`, matching real `dos.library` for callers that read it as a
   boolean.
 
+  The console handler (`pr_ConsoleTask`, and the `fh_Type` of the
+  default `Input()`/`Output()` handles) has a port of its own. It takes
+  the same packets, but `ACTION_DISK_INFO` describes the console, as on
+  real Kickstart 3.1: `id_DiskType` is `CON\0`, or `RAW\0` in raw mode.
+  Every other field is 0, including the `Window` pointer real Kickstart
+  puts in `id_VolumeNode`, since the console is the host's terminal and
+  has no window. LhA 2.15 asks for that window.
+
   `DoPkt` answers that same full set — it is just the library call
   that builds and sends the packet for you — provided the port names
-  something that answers packets here (a volume's task, or the handler
-  port above). A name carrying its own device part works with or
+  something that answers packets here (a volume's task, or one of the
+  two handler ports above). A name carrying its own device part works with or
   without it, as on real hardware, where `dos.library` passes the name
   through as written and the handler skips up to the first `:`. A port
   this runtime doesn't recognize still gets `ERROR_ACTION_NOT_KNOWN`
