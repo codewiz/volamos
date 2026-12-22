@@ -204,7 +204,7 @@ const FIB_DIRENTRYTYPE_OFFSET: u32 = 4;
 const FIB_FILENAME_OFFSET: u32 = 8;
 /// `fib_FileName` is a `NUL`-terminated `TEXT[108]` (NDK `dos/dos.h`) --
 /// 107 usable characters plus the terminator.
-const FIB_FILENAME_MAX_CHARS: usize = 107;
+pub(crate) const FIB_FILENAME_MAX_CHARS: usize = 107;
 const FIB_PROTECTION_OFFSET: u32 = 116;
 const FIB_ENTRYTYPE_OFFSET: u32 = 120;
 const FIB_SIZE_OFFSET: u32 = 124;

@@ -101,6 +101,19 @@ fn is_wildcard_char(c: u8) -> bool {
     )
 }
 
+/// `text`, a pattern with no wildcard, without its escapes: a `'` in front of
+/// a wildcard character goes, and any other is a character like the rest.
+pub(crate) fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let escaped =
+            chars.next_if(|&next| c == '\'' && u8::try_from(next).is_ok_and(is_wildcard_char));
+        out.push(escaped.unwrap_or(c));
+    }
+    out
+}
+
 struct Parser<'a> {
     buf: &'a [u8],
     pos: usize,

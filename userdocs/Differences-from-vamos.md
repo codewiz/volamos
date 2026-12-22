@@ -118,6 +118,18 @@ program that drives its behaviour off directory transitions — the real
 `List` command uses it to decide when to print a new `Directory "..."`
 header — has nothing to work from.
 
+### `APF_DODIR` set before `MatchFirst`
+
+With a plain name and `APF_DODIR` already set in `ap_Flags`, Kickstart
+3.1's `MatchFirst` starts inside the directory the name is in: `SYS:tree`
+lists everything in `SYS:`, not `SYS:tree`. The first entry reported is
+the first one in that directory, and the directory itself comes twice at
+the end, with flags `APF_DirChanged | APF_DIDDIR` and then `APF_DIDDIR`.
+Measured under Copperline with amitools' own `dos_match` program; volamos
+does the same. `vamos` reports the named object first and once at the end.
+To scan a directory, call `MatchFirst` with the flag clear and set it when
+the directory has been reported.
+
 ### Hardware probes of unmapped address space
 
 Programs that detect hardware — SysInfo-style tools, memory testers,

@@ -1,7 +1,7 @@
 ; matchflags.s -- issue #58 fixture for volamos (vasm mot / PhxAss syntax).
 ;
 ; Scans a directory tree via MatchFirst/MatchNext (AnchorPath, with
-; APF_DODIR set so the scan descends into subdirectories -- a *nested*,
+; APF_DODIR set on each directory so the scan descends -- a *nested*,
 ; multi-level scan, not a flat single-directory one) and prints, for
 ; every entry reported, three fields: ap_Flags (decimal), fib_FileName,
 ; and ap_Buf. This distinguishes two possibilities for how
@@ -36,13 +36,14 @@
 ;   ap_Flags   BYTE  at +16
 ;   ap_Strlen  WORD  at +18
 ;   ap_Info    FileInfoBlock (260 bytes) at +20
+;     fib_DirEntryType LONG at ap_Info+4 = AnchorPath+24 (>0: directory)
 ;     fib_FileName TEXT[108] at ap_Info+8 = AnchorPath+28
 ;   ap_Buf     TEXT[1]  at +280 (caller-allocated tail)
 ;
 ; This fixture AllocMem's 536 bytes (280 + 256, MEMF_CLEAR) for the
-; AnchorPath, sets ap_Strlen=256 (so ap_Buf gets filled in) and
-; ap_Flags=APF_DODIR (4) before MatchFirst, per the runtime's own
-; documented ap_Strlen/ap_Buf convention.
+; AnchorPath and sets ap_Strlen=256 (so ap_Buf gets filled in), with
+; ap_Flags 0 for MatchFirst: APF_DODIR there would enter the directory
+; the argument is *in* (issue #76).
 ;
 ; --- Regenerating fixtures/matchflags ---
 ;
@@ -58,11 +59,13 @@
 ; toolchain-free generator; keep the two in sync.
 
 APF_DODIR       equ 4
+APFB_DIDDIR     equ 3
 MEMF_CLEAR      equ $10000
 AP_SIZE         equ 536                 ; 280 (fixed AnchorPath header) + 256 (ap_Buf)
 AP_FLAGS_OFF    equ 16
 AP_STRLEN_OFF   equ 18
 AP_BUF_STRLEN   equ 256
+FIB_TYPE_OFF    equ 24                  ; ap_Info(+20) + fib_DirEntryType(+4)
 FIB_FILENAME_OFF equ 28                 ; ap_Info(+20) + fib_FileName(+8)
 AP_BUF_OFF      equ 280
 
@@ -112,7 +115,6 @@ copydone:
         move.l  d0,a5                    ; A5 = AnchorPath address (kept)
 
         move.w  #AP_BUF_STRLEN,AP_STRLEN_OFF(a5)   ; ap_Strlen = 256
-        move.b  #APF_DODIR,AP_FLAGS_OFF(a5)         ; ap_Flags = APF_DODIR
 
         ; --- MatchFirst(dirarg, ap) ---
         move.l  a3,a6
@@ -125,15 +127,25 @@ copydone:
 matchloop:
         bsr     print_entry
 
-        ; Re-set APF_DODIR before every MatchNext: MatchNext clears the
-        ; bit itself once consumed for a descent (see
-        ; crates/volamos-core/src/dosanchor.rs's module docs), so
-        ; descending into every level -- the whole point of this fixture
-        ; -- means re-requesting it every time, same as the NDK's own
-        ; ScanDirectories() worked example. A plain overwrite is fine:
-        ; ap_Flags was already read and printed by print_entry just above.
+        ; Set APF_DODIR for a directory that has just been found, and
+        ; clear all flags otherwise, as the NDK's own ScanDirectories()
+        ; worked example does. Setting it on the APF_DIDDIR return enters
+        ; the same directory again, for ever, and on a file it enters the
+        ; file (issue #76). A plain overwrite is fine: ap_Flags was
+        ; already printed by print_entry just above.
+        btst    #APFB_DIDDIR,AP_FLAGS_OFF(a5)
+        bne     nodescend
+        move.l  FIB_TYPE_OFF(a5),d0
+        cmpi.b  #2,d0                    ; ST_USERDIR
+        beq     descend
+        cmpi.b  #1,d0                    ; ST_ROOT
+        beq     descend
+nodescend:
+        move.b  #0,AP_FLAGS_OFF(a5)
+        bra     nextentry
+descend:
         move.b  #APF_DODIR,AP_FLAGS_OFF(a5)
-
+nextentry:
         move.l  a5,d1
         jsr     -828(a6)                 ; MatchNext
         tst.l   d0

@@ -26,13 +26,13 @@ filetest.s/dirtest.s/echoargs.s/memtest.s):
    AnchorPath header, up to and including ap_Info) + 256 (an ap_Buf
    tail). NULL result -> "AllocMem failed" + exit 20.
 5. ap_Strlen (word at +18) = 256 (so ap_Buf gets filled in);
-   ap_Flags (byte at +16) = APF_DODIR (4), so the scan descends into
-   subdirectories -- the whole point: a multi-level tree, not a flat
-   one.
+   ap_Flags stays 0 for MatchFirst, where APF_DODIR would enter the
+   directory the argument is *in* (issue #76).
 6. MatchFirst(dirarg, ap) (-822). Nonzero D0 -> "MatchFirst failed" +
    exit 10.
-7. Loop: print_entry (below), then MatchNext (-828) until it returns
-   nonzero. MatchEnd (-834), FreeMem the AnchorPath, exit 0.
+7. Loop: print_entry (below), ap_Flags = APF_DODIR (4) for a directory
+   that is not being left (APF_DIDDIR) and 0 for all else, then
+   MatchNext (-828) until it returns nonzero. MatchEnd (-834), FreeMem the AnchorPath, exit 0.
 
 print_entry prints "flags=%ld name='%s' buf='%s'\\n" via VPrintf (-954,
 D1=format, D2=argarray) for the AnchorPath's *current* entry:
@@ -73,11 +73,13 @@ LVO_MATCHNEXT = -828
 LVO_MATCHEND = -834
 
 APF_DODIR = 4
+APFB_DIDDIR = 3
 MEMF_CLEAR = 0x10000
 AP_SIZE = 536  # 280 (fixed AnchorPath header, through ap_Info) + 256 (ap_Buf tail)
 AP_FLAGS_OFF = 16
 AP_STRLEN_OFF = 18
 AP_BUF_STRLEN = 256
+FIB_TYPE_OFF = 24  # ap_Info(+20) + fib_DirEntryType(+4)
 FIB_FILENAME_OFF = 28  # ap_Info(+20) + fib_FileName(+8)
 AP_BUF_OFF = 280
 DIRARG_SIZE = 256
@@ -162,7 +164,6 @@ def build_program() -> bytes:
     code.move_l_d_to_a(A5, D0)  # A5 = AnchorPath address (kept)
 
     code.move_w_imm_to_disp_a(A5, AP_STRLEN_OFF, AP_BUF_STRLEN)  # ap_Strlen = 256
-    code.move_b_imm_to_disp_a(A5, AP_FLAGS_OFF, APF_DODIR)  # ap_Flags = APF_DODIR
 
     # --- MatchFirst(dirarg, ap) ---
     code.move_l_a_to_a(A6, A3)
@@ -175,19 +176,26 @@ def build_program() -> bytes:
     code.label("matchloop")
     code.branch(CodeBuilder.BSR, "print_entry")
 
-    # Re-set APF_DODIR before every MatchNext: per crates/volamos-core/
-    # src/dosanchor.rs's module docs, a directory descent only happens
-    # when "the previous return was a directory AND the caller has SINCE
-    # set APF_DODIR" -- MatchNext clears the bit itself once consumed for
-    # a descent, so a caller wanting to descend into *every* directory
-    # level (the whole point of this fixture -- a flat single-directory
-    # scan can't distinguish per-entry from per-transition APF_DirChanged)
-    # must re-request it before every call, exactly like the NDK's own
-    # ScanDirectories() worked example. Overwriting the whole byte (rather
-    # than a read-modify-write OR) is fine here: ap_Flags was already read
-    # and printed for this entry by print_entry just above, so there's no
-    # other bit left to preserve before the next call recomputes it.
+    # Set APF_DODIR for a directory that has just been found, and clear all
+    # flags otherwise, as the NDK's own ScanDirectories() worked example
+    # does. Setting it on the APF_DIDDIR return enters the same directory
+    # again, for ever, and on a file it enters the file (issue #76).
+    # Overwriting the whole byte is fine: print_entry has just printed it.
+    code.dc_w(0x082D)  # btst #APFB_DIDDIR,AP_FLAGS_OFF(a5)
+    code.dc_w(APFB_DIDDIR)
+    code.dc_w(AP_FLAGS_OFF)
+    code.branch(CodeBuilder.BNE, "nodescend")
+    code.move_l_disp_a_to_d(A5, FIB_TYPE_OFF, D0)
+    code.cmpi_b_imm_to_d(D0, 2)  # ST_USERDIR
+    code.branch(CodeBuilder.BEQ, "descend")
+    code.cmpi_b_imm_to_d(D0, 1)  # ST_ROOT
+    code.branch(CodeBuilder.BEQ, "descend")
+    code.label("nodescend")
+    code.move_b_imm_to_disp_a(A5, AP_FLAGS_OFF, 0)
+    code.branch(CodeBuilder.BRA, "nextentry")
+    code.label("descend")
     code.move_b_imm_to_disp_a(A5, AP_FLAGS_OFF, APF_DODIR)
+    code.label("nextentry")
 
     code.move_l_a_to_d(D1, A5)
     code.jsr_disp16_a(A6, LVO_MATCHNEXT)

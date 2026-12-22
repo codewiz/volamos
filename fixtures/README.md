@@ -998,8 +998,8 @@ previous call. Every earlier fixture that exercises `AnchorPath`
 directory, which can't distinguish "set once per real directory
 transition" (correct) from "set on every entry" (too eager) -- there's
 only one directory to have a flag about. `matchflags` scans a real
-**multi-level** tree (`APF_DODIR` set, re-requested before every
-`MatchNext` -- see below) specifically so the two possibilities produce
+**multi-level** tree (`APF_DODIR` set on every directory it is about to
+enter -- see below) specifically so the two possibilities produce
 visibly different output.
 
 ### What it does
@@ -1014,8 +1014,10 @@ argument prints a usage line and exits 0.
 `AllocMem(536, MEMF_CLEAR)` (536 = 280, the fixed `AnchorPath` header
 through `ap_Info`, plus a 256-byte `ap_Buf` tail) for the `AnchorPath`;
 NULL exits 20. `ap_Strlen` (word at `+18`) is set to 256 so `ap_Buf`
-gets filled in; `ap_Flags` (byte at `+16`) is set to `APF_DODIR` (4) so
-the scan descends into subdirectories. `MatchFirst(dirarg, ap)` (`-822`);
+gets filled in; `ap_Flags` (byte at `+16`) stays 0. Setting `APF_DODIR`
+here would not scan `dirarg`: on real Kickstart 3.1 it enters the
+directory `dirarg` is *in* (issue #76), which is what this fixture did
+before that was measured. `MatchFirst(dirarg, ap)` (`-822`);
 nonzero `D0` prints "MatchFirst failed" and exits 10.
 
 Loop: for the entry currently in `*ap`, print `flags=%ld name='%s'
@@ -1028,16 +1030,12 @@ computed with `lea` since they're a fixed displacement off the
 strings (`name='%s'`) matters: a blank `fib_FileName` is itself
 significant here (a volume-root `MatchFirst` report has one, per issue
 #58's own Finding 1), and an unquoted empty field would be invisible in
-a diff. Then re-sets `ap_Flags` to `APF_DODIR` (a plain overwrite, not a
-read-modify-write OR -- ap_Flags was already read and printed for this
-entry, so there's nothing else left to preserve) before calling
-`MatchNext` (`-828`) again: `MatchNext` clears `APF_DODIR` itself once
-consumed for a descent (see `crates/volamos-core/src/dosanchor.rs`'s
-module docs), so getting a *multi-level* scan -- the entire point of
-this fixture -- means re-requesting it before every call, exactly like
-the NDK's own `ScanDirectories()` worked example. Loops until
-`MatchNext` returns nonzero, then `MatchEnd` (`-834`), `FreeMem`s the
-`AnchorPath`, and exits 0.
+a diff. Then clears `ap_Flags` and, if the entry is a directory
+(`fib_DirEntryType`, `AnchorPath+24`, positive) and was not reported with
+`APF_DIDDIR`, sets `APF_DODIR` before calling `MatchNext` (`-828`) again,
+like the NDK's own `ScanDirectories()` worked example: `MatchNext` enters
+the directory and clears the flag itself. Loops until `MatchNext` returns
+nonzero, then `MatchEnd` (`-834`), `FreeMem`s the `AnchorPath`, and exits 0.
 
 ### Verbatim output
 
@@ -1052,46 +1050,39 @@ Test tree:
 
 ```
 $ ./target/debug/volamos -V TEST:/tmp/mftree fixtures/matchflags TEST:
-flags=4 name='' buf='TEST:'
+flags=64 name='' buf='TEST:'
 flags=64 name='a' buf='TEST:a'
 flags=64 name='aa' buf='TEST:a/aa'
 flags=64 name='file1' buf='TEST:a/aa/file1'
-flags=76 name='aa' buf='TEST:a/aa/'
-flags=4 name='ab' buf='TEST:a/ab'
+flags=72 name='aa' buf='TEST:a/aa'
+flags=0 name='ab' buf='TEST:a/ab'
 flags=64 name='file2' buf='TEST:a/ab/file2'
-flags=76 name='ab' buf='TEST:a/ab/'
-flags=76 name='a' buf='TEST:a/'
-flags=4 name='b' buf='TEST:b'
+flags=72 name='ab' buf='TEST:a/ab'
+flags=72 name='a' buf='TEST:a'
+flags=0 name='b' buf='TEST:b'
 flags=64 name='file3' buf='TEST:b/file3'
-flags=76 name='b' buf='TEST:b/'
-flags=4 name='file4' buf='TEST:file4'
-flags=76 name='' buf='TEST:'
+flags=72 name='b' buf='TEST:b'
+flags=0 name='file4' buf='TEST:file4'
+flags=72 name='' buf='TEST:'
 ```
 
-(exit `0`). `64` = `APF_DirChanged` alone; `76` = `64 | 8 | 4`
-(`APF_DirChanged | APF_DIDDIR`, plus this fixture's own literal
-`APF_DODIR` re-request still sitting in the byte, unconsumed by a pop).
-Under `volamos`, `APF_DirChanged` appears **exactly once per real
-directory transition** -- e.g. `b`'s three entries (only one here,
-`file3`) never repeat it, and stepping sideways from the exhausted `aa`
-back up and across into the sibling `ab` (`flags=4`, no `64`) does not
-set it either -- never once per *entry*. A flat directory can't show
-this at all (there's only one directory, so `APF_DirChanged` can only
-ever fire on the very first entry or never): run for comparison against
-a flat directory of three files:
+(exit `0`). `64` = `APF_DirChanged` alone; `72` = `64 | 8`
+(`APF_DirChanged | APF_DIDDIR`), a directory reported again on the way
+out. `APF_DirChanged` appears **once per directory transition**: on the
+first entry and on the first one inside each directory entered, and on
+each way out -- but not when stepping sideways from `aa` to its sibling
+`ab` (`flags=0`). A flat directory of three files, for comparison:
 
 ```
 $ ./target/debug/volamos -V TEST:/tmp/flatdir fixtures/matchflags TEST:
-flags=4 name='' buf='TEST:'
+flags=64 name='' buf='TEST:'
 flags=64 name='one' buf='TEST:one'
-flags=4 name='three' buf='TEST:three'
-flags=4 name='two' buf='TEST:two'
-flags=76 name='' buf='TEST:'
+flags=0 name='three' buf='TEST:three'
+flags=0 name='two' buf='TEST:two'
+flags=72 name='' buf='TEST:'
 ```
 
-(`/tmp/flatdir` containing `one`/`two`/`three`, no subdirectories --
-`APF_DirChanged` fires once, on the first real child, then never again
-for its two siblings, exactly as the nested tree's own siblings behave.)
+(`/tmp/flatdir` containing `one`/`two`/`three`, no subdirectories.)
 
 ```
 $ ./target/debug/volamos fixtures/matchflags
@@ -1100,10 +1091,10 @@ $ ./target/debug/volamos -V TEST:/tmp/mftree fixtures/matchflags TEST:doesnotexi
 MatchFirst failed
 ```
 
-(both exit `0` and `10` respectively). This says nothing about whether
-`volamos`'s "once per transition" behavior or `vamos`'s "never" is the
-one matching real `dos.library` -- that's what this fixture exists to
-let a real-Kickstart-hardware run (Copperline) settle.
+(both exit `0` and `10` respectively). **Verified against real Kickstart
+3.1** (Copperline, a genuine in-memory FFS volume): the same binary, given
+a directory, a path to a directory and a pattern, prints the same lines as
+under `volamos`, apart from the order in which FFS lists a directory.
 
 ### A real bug found while developing this fixture
 
@@ -1170,7 +1161,7 @@ cp /tmp/phxm/matchflags fixtures/matchflags
 ```
 
 PhxAss emits a hunk **executable** directly (no linker/`EXE/S` switch
-needed), reporting "Bytes gained by optimization: 20" for this source,
+needed), reporting "Bytes gained by optimization: 28" for this source,
 no errors.
 
 Since PhxAss isn't checked into this repo (Aminet freeware living
@@ -1188,8 +1179,8 @@ built and run through `volamos` against both the nested tree and the
 flat directory above, and produce byte-identical stdout and the same
 exit codes under both builds. The raw bytes differ for the same
 optimization-level reason as the other two fixtures: `fixtures/
-matchflags` (the toolchain-free build) is 760 bytes; PhxAss's own build
-is 744 bytes. Structurally identical
+matchflags` (the toolchain-free build) is 796 bytes; PhxAss's own build
+is 772 bytes. Structurally identical
 (`HUNK_HEADER`/`CODE`/`RELOC32`/`END`/`DATA`/`END`) -- only
 `amiga_asm.py`'s always-word-form branches (`CodeBuilder.branch` never
 emits PhxAss's short 8-bit-displacement forms) account for the size

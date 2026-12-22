@@ -86,9 +86,10 @@ fixing #46 (issue #58, `MatchFirst`'s volume-root `fib_FileName`/
 `APF_DirChanged` flags), and two divergences confirmed attributed to
 `vamos` itself via the same real-hardware verification (#49, `CheckDate`
 wday; #52, qNaN sign bit for domain-error results) -- concrete evidence
-this corpus finds things volamos's own ~6 fixtures don't. `dos_match`
-(#58) and `math_fast_trans` (#53's own residual 1-ULP transcendental
-noise) are the only entries still a tracked `FAIL` below.
+this corpus finds things volamos's own ~6 fixtures don't.
+`math_fast_trans` (#53's own residual 1-ULP transcendental noise) is the
+only entry still a tracked `FAIL` below; `dos_match` differs from vamos
+because volamos follows real Kickstart 3.1 (#76).
 
 - `dos_match`: `MatchFirst`/`MatchNext`/`ap_Buf` via a real `AnchorPath`
   scan of a scratch `SYS:` -- exercises `crate::dosanchor`.
@@ -142,9 +143,16 @@ FLAVOR = "gcc"
 # compare_vamos.py's KNOWN_DIVERGENCES -- reserved for divergences
 # attributed to vamos (or genuinely unresolved pending real-hardware
 # verification), never for volamos's own unfixed bugs, which should stay
-# visible FAILs until fixed (see dos_match/exec_rawdofmt below, each
-# with its own open volamos-side issue).
+# visible FAILs until fixed.
 KNOWN_DIVERGENCES: dict[str, tuple[str, str]] = {
+    "dos_match": (
+        "MatchFirst() with APF_DODIR already set: real Kickstart 3.1 "
+        "(Copperline, FFS, this same binary) reports no leading row for "
+        "the directory itself, reports it twice at the end (flags 73 "
+        "then 9), and sets APF_DirChanged on the first entry. volamos "
+        "matches that; vamos does none of the three.",
+        "https://github.com/sidick/volamos/issues/76",
+    ),
     "dos_seek": (
         "Seek()'s own NDK autodoc BUGS note: pre-V39 filesystems "
         "returned the *current* position instead of -1 when a Seek() "
@@ -297,32 +305,9 @@ CORPUS = [
         name="dos_match",
         guest_args=["sys:"],
         setup=setup_dos_match,
-        # Verbatim from test/suite/dos_match.py's own assertion -- the
-        # two "sys: sys:" rows (ap_Flags 5 then 9) are a real, subtle
-        # AnchorPath quirk (APF_DOWILD|APF_DODIR re-reports the scanned
-        # directory itself once more on the way back out of its
-        # descent), not a typo; this entry exists specifically to
-        # exercise that.
-        #
-        # ap_Buf's own device-prefix question (originally issue #46) is
-        # fixed and confirmed via real Kickstart 3.1 hardware -- every
-        # ap_Buf column now matches vamos's exactly. The volume-root
-        # rows' fib_FileName (issue #58, finding 1) is also fixed and
-        # confirmed blank via real hardware -- distinct from plain
-        # Lock()/Examine()'s own "SYS" on the very same root, verified
-        # separately before touching the shared own_display_name.
-        #
-        # Residual (issue #58, finding 2, refined via that same
-        # real-hardware run): the "c" entry's own ap_Flags (65 =
-        # APF_DIR_CHANGED|APF_DOWILD) already matches real hardware
-        # exactly -- vamos's own "1" (no DIR_CHANGED) is what diverges
-        # there, not volamos. The genuinely open question is narrower
-        # and structural: real hardware reported the root entry twice,
-        # both *after* all five children (flags 73 then 9 back to
-        # back), not framing them with one leading + one trailing
-        # report the way both vamos and volamos's current scan state
-        # machine assume -- a deeper change to AnchorPath's own event
-        # sequence, not a flag-value tweak. Left open, not attempted.
+        # Verbatim from test/suite/dos_match.py's own assertion, which
+        # is vamos's behaviour rather than real Kickstart's -- see
+        # KNOWN_DIVERGENCES.
         expected=[
             "sys: sys: 0 5",
             "c sys:c 0 1",
@@ -332,7 +317,7 @@ CORPUS = [
             "t sys:t 0 1",
             "sys: sys: 0 9",
         ],
-        tracking_issue="https://github.com/sidick/volamos/issues/58",
+        tracking_issue="https://github.com/sidick/volamos/issues/76",
     ),
     Entry(
         name="dos_seek",

@@ -1320,13 +1320,6 @@ impl DosState {
         self.dev.locks.contains_key(&addr)
     }
 
-    /// The current directory's Amiga path (`DH0:sub`), when it is on a device
-    /// volume.
-    pub(crate) fn dev_cwd_path(&self) -> Option<String> {
-        let cwd = self.dev.cwd?;
-        Some(self.dev_amiga_path(cwd.vol, cwd.handle))
-    }
-
     /// The Amiga path an open device file was opened by; `None` if `fh_addr`
     /// is not one.
     fn dev_fh_path(&self, fh_addr: u32) -> Option<String> {
