@@ -6419,9 +6419,15 @@ impl<C: Cpu + 'static> Runtime<C> {
                 | vector::UNIMPLEMENTED_INTEGER
         );
         if arithmetic && supervisor && fpcr & enable_mask != 0 {
+            // Not the user-mode arm's "has no trap handler for it": in
+            // supervisor mode [`Self::enter_trap_code`] is not reached
+            // whether the program installed a trap code or not, so the
+            // hint names that first, and then the reason a trap code is
+            // usually the thing raising it.
             reason.push_str(&format!(
-                "\nhint: the program enabled this exception in the FPCR (${fpcr:04x}); a trap \
-                 handler must clear it before executing other FPU instructions"
+                "\nhint: the program enabled this exception in the FPCR (${fpcr:04x}); an \
+                 exception raised in supervisor mode never reaches the trap code, and a trap \
+                 code must clear a pending exception before executing an FPU instruction itself"
             ));
         } else if arithmetic && fpcr & enable_mask != 0 {
             reason.push_str(&format!(
@@ -8808,6 +8814,43 @@ mod tests {
         assert!(
             reason.contains("address error") && reason.ends_with(", in supervisor mode"),
             "{reason}"
+        );
+    }
+
+    /// The hint for an enabled FPU exception in supervisor mode must not
+    /// point at a trap handler that need not exist: in supervisor mode the
+    /// trap code is not called whether the program installed one or not,
+    /// unlike the user-mode case, where reaching the default trap code
+    /// does mean there was no handler (PR #710's review).
+    #[test]
+    fn the_supervisor_mode_fpu_hint_does_not_assert_a_trap_handler() {
+        // No `tc_TrapCode` at all: movea.l 4.w,a6; lea routine(pc),a5;
+        // jsr Supervisor(a6); rts.
+        let mut words = vec![
+            0x2C78, 0x0004, // movea.l 4.w,a6
+            0x4BFA, 0x0008, // lea routine(pc),a5
+            0x4EAE, 0xFFE2, // jsr Supervisor(a6)
+            0x4E75, // rts
+        ];
+        assert_eq!(words.len() * 2, 14, "the lea displacement above");
+        // routine: divide by zero with the exception enabled in the FPCR.
+        words.extend_from_slice(&with_fpcr(
+            0x0400,
+            &[0x7001, 0xF200, 0x4000, 0xF23C, 0x4020, 0x0000, 0x0000],
+        ));
+        words.push(0x4E73); // rte
+        let (reason, _) = fpu_stop(CpuType::M68030, true, &words);
+        assert!(
+            reason.contains("divide by zero") && reason.contains(", in supervisor mode"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("never reaches the trap code"),
+            "the hint must say why no handler ran: {reason}"
+        );
+        assert!(
+            !reason.contains("has no trap handler for it"),
+            "the user-mode wording does not hold here: {reason}"
         );
     }
 

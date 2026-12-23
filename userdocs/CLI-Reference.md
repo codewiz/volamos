@@ -693,8 +693,9 @@ hint: the program enabled this exception in the FPCR ($0400) and has no trap han
 A program with its own trap code, or its own handler in the exception
 vector, gets the exception. The trap code is called only for exceptions
 in user mode. An exception in supervisor mode causes an alert on AmigaOS
-and stops the run in volamos: for example, when the trap code executes an
-FPU instruction before clearing the pending exception. An overflow
+and stops the run in volamos, whether the program installed a trap code or
+not: for example, when the trap code executes an FPU instruction before
+clearing the pending exception. An overflow
 or underflow on a 68040 or 68060 without `--fpsp` stops whether enabled
 or not; see [`--fpsp`](#-fpsp).
 
