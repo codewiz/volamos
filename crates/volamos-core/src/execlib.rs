@@ -786,6 +786,36 @@ pub enum LoadAttempt {
     StructuralFailure(String),
 }
 
+/// Runs a library's or device's own `Open`, `Close` or `Expunge` vector
+/// (`base - 6`/`-12`/`-18`) with task switching forbidden, as real exec
+/// calls them, and permits it again once the vector has returned.
+///
+/// Real `OpenLibrary`/`CloseLibrary`/`RemLibrary` hold `Forbid()` across
+/// the vector, which is what lets a library do `lib_OpenCnt` arithmetic,
+/// and decide from the result that it was the last open, without any
+/// locking of its own -- the single-threaded window is the library's
+/// mutual exclusion. Measured on real Kickstart 3.1 (A1200 ROM 40.68
+/// under Copperline, issue #711): a library built with `MakeLibrary` and
+/// `AddLibrary` that reads `SysBase->TDNestCnt` as its vectors are
+/// entered sees `0` (one level of `Forbid`) in `Open`, `Close` and
+/// `Expunge`, and `-1` (switchable) in a user vector.
+///
+/// A `Wait()` inside the vector still blocks and switches, as it does on
+/// real exec, where "any direct or indirect call to `Wait()`" breaks a
+/// `Forbid()` (RKRM "Exec Tasks"): the count is parked with the blocking
+/// task and comes back with it (`crate::taskswitch`).
+fn trampoline_forbidden<C: Cpu, F>(ctx: &mut HandlerContext<'_, C>, entry: u32, continuation: F)
+where
+    F: FnOnce(&mut HandlerContext<'_, C>) -> Result<(), DispatchError> + 'static,
+{
+    ctx.tasks.enter_forbid();
+    ctx.continuations
+        .trampoline(ctx.cpu, ctx.mem, entry, move |ctx| {
+            crate::exectask::permit(ctx);
+            continuation(ctx)
+        });
+}
+
 /// Phase 1 (`library-device-loading-plan.md` §2.1): `LoadSeg`s
 /// `search_path`, scans for a `struct Resident`, validates it's an
 /// `NT_LIBRARY` (a non-`RTF_AUTOINIT` one is handed to
@@ -1079,10 +1109,9 @@ fn after_init<C: Cpu>(
     ctx.cpu
         .set_data_register(DataRegister(0), pending.requested_version);
     ctx.cpu.set_address_register(AddressRegister(6), base);
-    ctx.continuations
-        .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(6), move |ctx| {
-            finish_open(ctx, &name, caller_a6)
-        });
+    trampoline_forbidden(ctx, base.wrapping_sub(6), move |ctx| {
+        finish_open(ctx, &name, caller_a6)
+    });
     Ok(())
 }
 
@@ -1107,10 +1136,9 @@ fn start_device_open<C: Cpu>(
     ctx.cpu.set_data_register(DataRegister(1), flags);
     ctx.cpu.set_address_register(AddressRegister(6), base);
     let name = name.to_string();
-    ctx.continuations
-        .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(6), move |ctx| {
-            finish_device_open(ctx, &name, unit, ioreq, caller_a6)
-        });
+    trampoline_forbidden(ctx, base.wrapping_sub(6), move |ctx| {
+        finish_device_open(ctx, &name, unit, ioreq, caller_a6)
+    });
     Ok(())
 }
 
@@ -1227,10 +1255,9 @@ pub fn reopen<C: Cpu>(
     ctx.cpu
         .set_data_register(DataRegister(0), requested_version);
     ctx.cpu.set_address_register(AddressRegister(6), base);
-    ctx.continuations
-        .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(6), move |ctx| {
-            finish_open(ctx, &name, caller_a6)
-        });
+    trampoline_forbidden(ctx, base.wrapping_sub(6), move |ctx| {
+        finish_open(ctx, &name, caller_a6)
+    });
     Ok(())
 }
 
@@ -1334,46 +1361,45 @@ fn rem_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
     let library = ctx.registry.loaded_library(&key).copied();
     let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
     ctx.cpu.set_address_register(AddressRegister(6), base);
-    ctx.continuations
-        .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(18), move |ctx| {
-            ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
-            let seglist = ctx.cpu.data_register(DataRegister(0));
-            let shown = key
-                .strip_prefix(DEVICE_KEY_PREFIX)
-                .unwrap_or(&key)
-                .to_string();
-            if seglist == 0 {
-                *ctx.call_detail = Some(format!("device {shown:?} refused to expunge"));
-                return Ok(());
-            }
-            if find_list_node(ctx.mem, DEVICELIST_ADDR, |_, node| node == base).is_some() {
-                crate::execlist::remove_impl(ctx.mem, base);
-            }
-            ctx.registry.unregister_loaded(&key);
-            ctx.dos
-                .unload_seg(ctx.heap, ctx.mem, seglist)
-                .map_err(|e| {
-                    handler_failed(
-                        -438,
-                        "RemDevice",
-                        format!(
-                            "Expunge of {shown:?} returned segList {seglist:#010x}, but UnLoadSeg \
+    trampoline_forbidden(ctx, base.wrapping_sub(18), move |ctx| {
+        ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
+        let seglist = ctx.cpu.data_register(DataRegister(0));
+        let shown = key
+            .strip_prefix(DEVICE_KEY_PREFIX)
+            .unwrap_or(&key)
+            .to_string();
+        if seglist == 0 {
+            *ctx.call_detail = Some(format!("device {shown:?} refused to expunge"));
+            return Ok(());
+        }
+        if find_list_node(ctx.mem, DEVICELIST_ADDR, |_, node| node == base).is_some() {
+            crate::execlist::remove_impl(ctx.mem, base);
+        }
+        ctx.registry.unregister_loaded(&key);
+        ctx.dos
+            .unload_seg(ctx.heap, ctx.mem, seglist)
+            .map_err(|e| {
+                handler_failed(
+                    -438,
+                    "RemDevice",
+                    format!(
+                        "Expunge of {shown:?} returned segList {seglist:#010x}, but UnLoadSeg \
                          rejected it: {e}"
-                        ),
-                    )
-                })?;
-            if let Some(alloc_addr) = library.and_then(|l| l.base_allocation(ctx.heap)) {
-                ctx.heap.free(alloc_addr).map_err(|e| {
-                    handler_failed(
-                        -438,
-                        "RemDevice",
-                        format!("freeing base {alloc_addr:#010x}: {e}"),
-                    )
-                })?;
-            }
-            *ctx.call_detail = Some(format!("device {shown:?} expunged"));
-            Ok(())
-        });
+                    ),
+                )
+            })?;
+        if let Some(alloc_addr) = library.and_then(|l| l.base_allocation(ctx.heap)) {
+            ctx.heap.free(alloc_addr).map_err(|e| {
+                handler_failed(
+                    -438,
+                    "RemDevice",
+                    format!("freeing base {alloc_addr:#010x}: {e}"),
+                )
+            })?;
+        }
+        *ctx.call_detail = Some(format!("device {shown:?} expunged"));
+        Ok(())
+    });
     Ok(())
 }
 
@@ -1399,10 +1425,9 @@ pub fn begin_close<C: Cpu>(
     let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
     let name = name.to_string();
     ctx.cpu.set_address_register(AddressRegister(6), base);
-    ctx.continuations
-        .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(12), move |ctx| {
-            finish_close(ctx, &name, caller_a6, OpenKind::Library)
-        });
+    trampoline_forbidden(ctx, base.wrapping_sub(12), move |ctx| {
+        finish_close(ctx, &name, caller_a6, OpenKind::Library)
+    });
     Ok(())
 }
 
@@ -1421,24 +1446,23 @@ pub fn begin_close_device<C: Cpu>(
     let key = key.to_string();
     ctx.cpu.set_address_register(AddressRegister(1), ioreq);
     ctx.cpu.set_address_register(AddressRegister(6), base);
-    ctx.continuations
-        .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(12), move |ctx| {
-            let result = finish_close(
-                ctx,
-                &key,
-                caller_a6,
-                OpenKind::Device {
-                    unit: 0,
-                    ioreq,
-                    flags: 0,
-                },
-            );
-            ctx.mem
-                .write_u32(ioreq + crate::execio::IO_DEVICE_OFFSET, u32::MAX);
-            ctx.mem
-                .write_u32(ioreq + crate::execio::IO_UNIT_OFFSET, u32::MAX);
-            result
-        });
+    trampoline_forbidden(ctx, base.wrapping_sub(12), move |ctx| {
+        let result = finish_close(
+            ctx,
+            &key,
+            caller_a6,
+            OpenKind::Device {
+                unit: 0,
+                ioreq,
+                flags: 0,
+            },
+        );
+        ctx.mem
+            .write_u32(ioreq + crate::execio::IO_DEVICE_OFFSET, u32::MAX);
+        ctx.mem
+            .write_u32(ioreq + crate::execio::IO_UNIT_OFFSET, u32::MAX);
+        result
+    });
     Ok(())
 }
 
@@ -1765,19 +1789,18 @@ fn rem_library_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let library = ctx.registry.loaded_library(&name).copied();
     let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
     ctx.cpu.set_address_register(AddressRegister(6), base);
-    ctx.continuations
-        .trampoline(ctx.cpu, ctx.mem, base.wrapping_sub(18), move |ctx| {
-            ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
-            let seglist = ctx.cpu.data_register(DataRegister(0));
-            if seglist == 0 {
-                *ctx.call_detail = Some(format!("library {name:?} refused to expunge"));
-                return Ok(());
-            }
-            if find_lib_node(ctx.mem, |_, node| node == base).is_some() {
-                crate::execlist::remove_impl(ctx.mem, base);
-            }
-            ctx.registry.unregister_loaded(&name);
-            ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist).map_err(|e| {
+    trampoline_forbidden(ctx, base.wrapping_sub(18), move |ctx| {
+        ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
+        let seglist = ctx.cpu.data_register(DataRegister(0));
+        if seglist == 0 {
+            *ctx.call_detail = Some(format!("library {name:?} refused to expunge"));
+            return Ok(());
+        }
+        if find_lib_node(ctx.mem, |_, node| node == base).is_some() {
+            crate::execlist::remove_impl(ctx.mem, base);
+        }
+        ctx.registry.unregister_loaded(&name);
+        ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist).map_err(|e| {
                 handler_failed(
                     -402,
                     "RemLibrary",
@@ -1786,19 +1809,19 @@ fn rem_library_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
                     ),
                 )
             })?;
-            // A conventional Expunge frees its own base: see finish_close.
-            if let Some(alloc_addr) = library.and_then(|l| l.base_allocation(ctx.heap)) {
-                ctx.heap.free(alloc_addr).map_err(|e| {
-                    handler_failed(
-                        -402,
-                        "RemLibrary",
-                        format!("freeing base {alloc_addr:#010x}: {e}"),
-                    )
-                })?;
-            }
-            *ctx.call_detail = Some(format!("library {name:?} expunged"));
-            Ok(())
-        });
+        // A conventional Expunge frees its own base: see finish_close.
+        if let Some(alloc_addr) = library.and_then(|l| l.base_allocation(ctx.heap)) {
+            ctx.heap.free(alloc_addr).map_err(|e| {
+                handler_failed(
+                    -402,
+                    "RemLibrary",
+                    format!("freeing base {alloc_addr:#010x}: {e}"),
+                )
+            })?;
+        }
+        *ctx.call_detail = Some(format!("library {name:?} expunged"));
+        Ok(())
+    });
     Ok(())
 }
 
@@ -4861,6 +4884,88 @@ mod loaded_library_e2e {
             9,
             "AddLibrary sets ln_Type = NT_LIBRARY"
         );
+    }
+
+    /// Real exec calls a library's `Open`, `Close` and `Expunge` vectors
+    /// with task switching forbidden, which is what lets a library do
+    /// `lib_OpenCnt` arithmetic with no locking of its own; a user vector
+    /// is called switchable. A guest-built library records
+    /// `SysBase->TDNestCnt` as each of its vectors is entered: `0` is one
+    /// level of `Forbid`, `-1` (`0xFF`) switchable, and the untouched
+    /// `0x7F` seeded below means the vector never ran at all. Measured on
+    /// real Kickstart 3.1 under Copperline (issue #711).
+    #[test]
+    fn open_close_and_expunge_vectors_run_with_task_switching_forbidden_711() {
+        let structure = DATA + 0x100; // InitStruct: INITLONG LN_NAME
+        let name = DATA + 0x180;
+        let code = DATA + 0x200; // Open, then Close, then Expunge
+        let seen = DATA + 0x300; // one byte per vector, in that order
+        let mut words = Vec::new();
+        make_library_call(&mut words, DATA, structure, 0, 34, 0);
+        words.push(movea_dn(1, 0)); // A1 = base
+        words.push(movea_dn(3, 0)); // A3 = base (kept across the calls)
+        movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+        jsr(&mut words, 6, -396); // AddLibrary(base)
+        movea_imm(&mut words, 1, name);
+        words.push(moveq(0, 0));
+        jsr(&mut words, 6, -552); // OpenLibrary("mine.library", 0)
+        words.push(movea_dn(1, 0)); // A1 = the base it returned
+        jsr(&mut words, 6, -414); // CloseLibrary
+        words.push(movea_an(1, 3));
+        jsr(&mut words, 6, -402); // RemLibrary -> the Expunge vector
+        words.push(RTS);
+        let (result, rt) = run_words(words, |mem| {
+            // `move.b (TDNestCnt).l,d1 ; move.b d1,(seen+n).l`, then each
+            // vector's own result: the base from Open, 0 from Close (stay
+            // resident) and 0 from Expunge (refuse, nothing to unload).
+            const READ_TDNESTCNT: u16 = 0x1239;
+            const WRITE_BYTE: u16 = 0x13C1;
+            let nest =
+                crate::dispatch::EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_TDNESTCNT_OFFSET;
+            let mut vectors = Vec::new();
+            for (i, tail) in [
+                vec![move_an_dn(6, 0), RTS],
+                vec![moveq(0, 0), RTS],
+                vec![moveq(0, 0), RTS],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let at = code + i as u32 * 0x20;
+                let slot = seen + i as u32;
+                let mut vector = vec![
+                    READ_TDNESTCNT,
+                    (nest >> 16) as u16,
+                    nest as u16,
+                    WRITE_BYTE,
+                    (slot >> 16) as u16,
+                    slot as u16,
+                ];
+                vector.extend(tail);
+                load_words(mem, at, &vector);
+                mem.write_u8(slot, 0x7F);
+                vectors.push(at);
+            }
+            vectors.push(0xFFFF_FFFF);
+            put_u32s(mem, DATA, &vectors);
+            for (i, b) in [0x80u8, 10].iter().enumerate() {
+                mem.write_u8(structure + i as u32, *b);
+            }
+            mem.write_u32(structure + 2, name);
+            mem.write_u16(structure + 6, 0);
+            crate::guestmem::write_c_string(mem, name, b"mine.library\0");
+        });
+        result.expect("run should succeed");
+        let mem = rt.memory();
+        for (i, vector) in ["Open", "Close", "Expunge"].iter().enumerate() {
+            assert_eq!(
+                mem.read_u8(seen + i as u32),
+                0,
+                "{vector} saw TDNestCnt {} -- 0x7F means it never ran, 0xFF that task \
+                 switching was still permitted",
+                mem.read_u8(seen + i as u32) as i8
+            );
+        }
     }
 
     // --- SumLibrary / RemLibrary / TypeOfMem / resources ---

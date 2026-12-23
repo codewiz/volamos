@@ -2976,8 +2976,16 @@ fn forbid_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
 /// action here: it is picked up by the generic post-dispatch epilogue
 /// right after this handler, now that the count is back to zero.
 fn permit_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    permit(ctx);
+    Ok(())
+}
+
+/// What [`permit_handler`] does, for the runtime's own `Forbid`ed windows
+/// to end with: the vectors `exec` itself calls with task switching off
+/// (`crate::execlib`'s [`crate::execlib::trampoline_forbidden`]).
+pub(crate) fn permit<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
     if !ctx.tasks.leave_forbid() {
-        return Ok(());
+        return;
     }
     let sys_flags_addr =
         crate::dispatch::EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_SYSFLAGS_OFFSET;
@@ -2986,7 +2994,6 @@ fn permit_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
         ctx.mem.write_u16(sys_flags_addr, sys_flags & !SFB_SAR);
         ctx.tasks.request_yield();
     }
-    Ok(())
 }
 
 /// `exec.library`'s `Disable`/`Enable` (LVO -120/-126, no args, no
