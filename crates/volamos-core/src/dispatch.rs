@@ -6166,7 +6166,10 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// of vector `vec_num` (see [`TRAP_ENTRY_STUBS_ADDR`]): pushes the
     /// vector number onto the frame the CPU left, and resumes at the
     /// running task's `tc_TrapCode`, or at `ExecBase.TaskTrapCode` if it
-    /// is NULL, as AROS's `M68KExceptionAction` falls back.
+    /// is NULL, as AROS's `M68KExceptionAction` falls back. For an
+    /// exception in supervisor mode, AmigaOS shows an alert instead
+    /// (8000 0023 for `trap #3` in a `Supervisor()` function); here it
+    /// resumes at [`DEFAULT_TRAP_CODE_ADDR`], which stops the run.
     fn enter_trap_code(&mut self, vec_num: u32) {
         let sp = self
             .cpu
@@ -6174,11 +6177,26 @@ impl<C: Cpu + 'static> Runtime<C> {
             .wrapping_sub(4);
         self.cpu.set_address_register(AddressRegister(7), sp);
         self.mem.write_u32(sp, vec_num);
-        let trap_code = match self.mem.read_u32(self.task + exectask::TC_TRAPCODE) {
-            0 => self
-                .mem
-                .read_u32(EXEC_LIBRARY_BASE + EXEC_BASE_TASKTRAPCODE_OFFSET),
-            trap_code => trap_code,
+        // A 68000 bus or address error frame has the SR after the access
+        // details.
+        let group0 = matches!(
+            vec_num,
+            m68k::core::exceptions::vector::BUS_ERROR
+                | m68k::core::exceptions::vector::ADDRESS_ERROR
+        );
+        let m68000 = self.cpu.cpu_type() == crate::backend::CpuType::M68000;
+        let sr = self
+            .mem
+            .read_u16(sp.wrapping_add(if m68000 && group0 { 12 } else { 4 }));
+        let trap_code = if sr & 0x2000 != 0 {
+            DEFAULT_TRAP_CODE_ADDR
+        } else {
+            match self.mem.read_u32(self.task + exectask::TC_TRAPCODE) {
+                0 => self
+                    .mem
+                    .read_u32(EXEC_LIBRARY_BASE + EXEC_BASE_TASKTRAPCODE_OFFSET),
+                trap_code => trap_code,
+            }
         };
         // A program that cleared TaskTrapCode as well would crash real
         // exec; here it gets the default's report rather than a run
@@ -6377,6 +6395,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         if let Some(address) = fault_address {
             reason.push_str(&format!(", accessing {address:#010x}"));
         }
+        let supervisor = sr & 0x2000 != 0;
+        if supervisor {
+            reason.push_str(", in supervisor mode");
+        }
         // An arithmetic exception whose FPCR enable bit is set is the
         // program's own. One whose bit is clear is an overflow or underflow
         // a 68040 or 68060 takes for the package, or one the program
@@ -6396,7 +6418,12 @@ impl<C: Cpu + 'static> Runtime<C> {
                 | vector::FP_UNIMPLEMENTED_EA
                 | vector::UNIMPLEMENTED_INTEGER
         );
-        if arithmetic && fpcr & enable_mask != 0 {
+        if arithmetic && supervisor && fpcr & enable_mask != 0 {
+            reason.push_str(&format!(
+                "\nhint: the program enabled this exception in the FPCR (${fpcr:04x}); a trap \
+                 handler must clear it before executing other FPU instructions"
+            ));
+        } else if arithmetic && fpcr & enable_mask != 0 {
             reason.push_str(&format!(
                 "\nhint: the program enabled this exception in the FPCR (${fpcr:04x}) \
                  and has no trap handler for it"
@@ -8742,6 +8769,46 @@ mod tests {
             let code = run_on(cpu_type, &words).unwrap_or_else(|e| panic!("{cpu_type:?}: {e:?}"));
             assert_eq!(code, 5, "{cpu_type:?}: the divide-by-zero vector");
         }
+    }
+
+    /// An exception in supervisor mode stops the run without calling
+    /// `tc_TrapCode`; if the handler were called, the program would exit
+    /// normally. The 68000 address error tests the group 0 frame, which
+    /// has the SR at a different offset.
+    #[test]
+    fn an_exception_in_supervisor_mode_does_not_reach_the_tasks_trap_code() {
+        let run_supervisor = |cpu_type, routine: &[u16]| {
+            let mut words = set_trap_code(30).to_vec();
+            words.extend_from_slice(&[
+                0x2149, 0x0032, // move.l a1,50(a0)  tc_TrapCode
+                0x4BFA, 0x000C, // lea routine(pc),a5
+                0x4EAE, 0xFFE2, // jsr Supervisor(a6)
+                0x4E75, // rts
+                0x588F, // handler: addq.l #4,sp
+                0x4E73, // rte
+            ]);
+            assert_eq!(words.len() * 2, 34);
+            words.extend_from_slice(routine);
+            words.push(0x4E73); // rte
+            match run_on(cpu_type, &words) {
+                Err(RuntimeError::UnexpectedStop { reason, pc }) => (reason, pc),
+                other => panic!("{cpu_type:?}: {other:?}"),
+            }
+        };
+        for cpu_type in [CpuType::M68000, CpuType::M68030, CpuType::M68060] {
+            let (reason, pc) = run_supervisor(cpu_type, &[0x4E43]); // trap #3
+            assert_eq!(pc, TRAP_TABLE_END + 34, "{cpu_type:?}: {reason}");
+            assert!(
+                reason.contains("TRAP #3") && reason.ends_with(", in supervisor mode"),
+                "{cpu_type:?}: {reason}"
+            );
+        }
+        // move.l $10001,d0
+        let (reason, _) = run_supervisor(CpuType::M68000, &[0x2039, 0x0001, 0x0001]);
+        assert!(
+            reason.contains("address error") && reason.ends_with(", in supervisor mode"),
+            "{reason}"
+        );
     }
 
     /// A trap code that does not handle an exception passes it on to the
