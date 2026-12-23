@@ -585,7 +585,20 @@ impl TaskScheduler {
     }
 
     /// Takes (and clears) a pending [`Self::request_yield`] request.
+    ///
+    /// Not inside `Forbid()`/`Disable()`, where the request waits for the
+    /// outermost `Permit()`/`Enable()` as [`Self::take_deferred_preempt`]
+    /// does: giving up the CPU is exactly what those hold off. That
+    /// matters for the windows the runtime itself forbids
+    /// (`crate::execlib::trampoline_forbidden`), where a vector that
+    /// completes a `TR_ADDREQUEST` already due, or `Delay(0)`s, requests
+    /// one (`crate::exectask`'s `timer_begin_io`). `Permit`'s own
+    /// `SFB_SAR` request is unaffected: it is made as the count reaches
+    /// zero.
     pub fn take_yield_request(&mut self) -> bool {
+        if self.forbid_nest > 0 || self.softints.disabled > 0 {
+            return false;
+        }
         std::mem::take(&mut self.yield_requested)
     }
 
@@ -1446,6 +1459,29 @@ mod tests {
         assert_eq!(tasks.take_deferred_preempt(), Some(false));
         assert!(tasks.preempt_if_ready_outranks_or_ties(&cpu, &mem, false));
         assert_eq!(tasks.take_pending_restore().map(|p| p.0), Some(other));
+    }
+
+    #[test]
+    fn a_yield_requested_inside_forbid_waits_for_the_outermost_permit_711() {
+        let mut tasks = TaskScheduler::new(0x1000);
+        tasks.enter_forbid();
+        tasks.enter_forbid();
+        tasks.request_yield();
+        assert!(
+            !tasks.take_yield_request(),
+            "a yield must not be taken inside Forbid()"
+        );
+        assert!(!tasks.leave_forbid(), "still nested");
+        assert!(
+            !tasks.take_yield_request(),
+            "still inside the outer Forbid()"
+        );
+        assert!(tasks.leave_forbid(), "outermost Permit()");
+        assert!(
+            tasks.take_yield_request(),
+            "the request must survive until task switching is permitted again"
+        );
+        assert!(!tasks.take_yield_request(), "and be taken only once");
     }
 
     #[test]

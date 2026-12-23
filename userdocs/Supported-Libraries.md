@@ -544,7 +544,10 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   quantum (exec's 4 ticks, 80 ms) ends while a task of equal or higher
   priority is ready, so equal-priority tasks are time-sliced
   round-robin. `Forbid`/`Disable` hold a preemption back until the
-  outermost `Permit`/`Enable`, as on real exec. The slice is coarse: it
+  outermost `Permit`/`Enable`, as on real exec; a library's or device's
+  own `Open`, `Close` and `Expunge` vectors are called under `Forbid` as
+  real exec calls them, so a library can keep `lib_OpenCnt` with no
+  locking of its own. The slice is coarse: it
   is checked between batches of instructions, never inside a library
   call, and nothing is preempted while only one task exists. `AddTask`/`RemTask` follow the NDK
   autodocs: a `struct Task` the program built itself — amiga.lib's
