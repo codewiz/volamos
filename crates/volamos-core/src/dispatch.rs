@@ -5045,7 +5045,10 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// no device behind. It is only a list node: `OpenDevice` never
     /// consults that list, so a guest opening `input.device` still fails as
     /// before. Added only here so nothing else sees a device that is not
-    /// there.
+    /// there. It has a jump table all the same, because MMULib's libraries
+    /// `SetFunction` its `BeginIO`: without one the `JMP` landed in whatever
+    /// was below the node, the end of the program's BSS (issue #705). The
+    /// vectors return 0, as nothing can have an I/O request to pass them.
     pub fn prepare_cpu_library(&mut self, open_name: &str) -> Result<(), String> {
         const NT_DEVICE: u8 = 3;
         if self.cpu_library_cell != 0 {
@@ -5053,22 +5056,32 @@ impl<C: Cpu + 'static> Runtime<C> {
         }
         let heap_full = || "the guest heap is full".to_string();
 
-        // The DeviceList node: a bare `struct Library` header and its name.
+        // The DeviceList node: a base with a device's six vectors, which all
+        // go to one routine, kept with the name in a block of its own.
+        const ROUTINE: u32 = 0x7000_4E75; // moveq #0,d0; rts
         let device_name = b"input.device\0";
-        let node = self
+        let routine = self
             .heap
-            .alloc(&mut self.mem, LIB_STRUCT_SIZE + device_name.len() as u32)
+            .alloc(&mut self.mem, 4 + device_name.len() as u32)
             .map_err(|_| heap_full())?;
-        for i in 0..LIB_STRUCT_SIZE + device_name.len() as u32 {
-            self.mem.write_u8(node + i, 0);
+        self.mem.write_u32(routine, ROUTINE);
+        for (i, &b) in device_name.iter().enumerate() {
+            self.mem.write_u8(routine + 4 + i as u32, b);
         }
+        let node = crate::execlib::build_library(
+            &mut self.mem,
+            &mut self.heap,
+            LIB_STRUCT_SIZE,
+            0,
+            &[routine; 6],
+            None,
+        )
+        .map_err(|_| heap_full())?
+        .base;
         self.mem
             .write_u8(node + crate::execlist::LN_TYPE, NT_DEVICE);
-        for (i, &b) in device_name.iter().enumerate() {
-            self.mem.write_u8(node + LIB_STRUCT_SIZE + i as u32, b);
-        }
         self.mem
-            .write_u32(node + crate::execlist::LN_NAME, node + LIB_STRUCT_SIZE);
+            .write_u32(node + crate::execlist::LN_NAME, routine + 4);
         crate::execlist::add_tail_impl(
             &mut self.mem,
             EXEC_LIBRARY_BASE + EXEC_BASE_DEVICELIST_OFFSET,
@@ -10774,6 +10787,76 @@ mod tests {
         );
         assert_eq!(rt.mem.read_u16(prologue + 42), 0x4EF9);
         assert_eq!(rt.mem.read_u32(prologue + 44), entry);
+    }
+
+    /// MMULib's libraries `SetFunction` the `BeginIO` of `input.device`. The
+    /// stand-in was a bare node, so the `JMP` was written over the memory
+    /// below it, the end of the program's BSS (issue #705).
+    #[test]
+    fn patching_the_stand_in_input_devices_begin_io_stays_in_its_own_jump_table_705() {
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        let load_end = entry + 0x400;
+        load_words(&mut mem, entry, &[RTS]);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.prepare_cpu_library("CPULIB:68040.library").unwrap();
+        let device_list = EXEC_LIBRARY_BASE + EXEC_BASE_DEVICELIST_OFFSET;
+        let node = crate::execlist::find_name_impl(&rt.mem, device_list, b"input.device");
+        assert_eq!(rt.mem.read_u16(node + LIB_NEGSIZE_OFFSET), 36);
+        assert!(
+            rt.heap.size_of_live_alloc(node - 36).is_some(),
+            "the vectors are part of the node's own block"
+        );
+        let routine = rt.mem.read_u32(node - 30 + 2);
+        assert_eq!(rt.mem.read_u32(routine), 0x7000_4E75, "moveq #0,d0; rts");
+
+        let new_begin_io = entry + 0x200;
+        load_words(
+            &mut rt.mem,
+            entry,
+            &[
+                0x2C7C, // movea.l #EXEC_LIBRARY_BASE,a6
+                (EXEC_LIBRARY_BASE >> 16) as u16,
+                EXEC_LIBRARY_BASE as u16,
+                0x227C, // movea.l #node,a1
+                (node >> 16) as u16,
+                node as u16,
+                0x307C, // movea.w #-30,a0
+                (-30i16) as u16,
+                0x203C, // move.l #new_begin_io,d0
+                (new_begin_io >> 16) as u16,
+                new_begin_io as u16,
+                0x4EAE, // jsr SetFunction(a6)
+                (-420i16) as u16,
+                0x23C0, // move.l d0,(load_end - 4).l
+                ((load_end - 4) >> 16) as u16,
+                (load_end - 4) as u16,
+                RTS,
+            ],
+        );
+        let snapshot = |rt: &Runtime<M68kCpu>| -> Vec<u8> {
+            (node - 100..node - 36).map(|a| rt.mem.read_u8(a)).collect()
+        };
+        let below = snapshot(&rt);
+        rt.cpu.set_pc(entry);
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(rt.mem.read_u32(load_end - 4), routine, "the old function");
+        assert_eq!(rt.mem.read_u16(node - 30), 0x4EF9);
+        assert_eq!(rt.mem.read_u32(node - 30 + 2), new_begin_io);
+        for lvo in [6, 12, 18, 24, 36] {
+            assert_eq!(rt.mem.read_u32(node - lvo + 2), routine, "-{lvo}");
+        }
+        assert!(snapshot(&rt) == below, "nothing below the table changed");
     }
 
     /// The Shell's reply is recognised by its startup packet's message

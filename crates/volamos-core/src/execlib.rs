@@ -472,7 +472,7 @@ pub fn make_library(
 /// (or the caller's own later stores). `structure` is applied after the
 /// defaults, so it can override them; `lib_NegSize`/`lib_PosSize` are
 /// written last, as real `MakeLibrary` does.
-fn build_library(
+pub(crate) fn build_library(
     mem: &mut dyn AddressSpace,
     heap: &mut GuestHeap,
     d_size: u32,

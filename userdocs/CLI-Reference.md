@@ -872,13 +872,26 @@ What it does, and needs:
   that test `AFF_68881` saw no FPU.
 - The libraries from MMULib need `mmu.library` too, found the ordinary
   way through `LIBS:` (`-V LIBS:DIR`, `-a LIBS:...`, or
-  [`--libs-dir`](Supported-Libraries.md)). A machine without an MMU is
-  fine: the library takes its no-MMU path.
+  [`--libs-dir`](Supported-Libraries.md)). On `--cpu 68040` and
+  `68060` they turn the MMU on, as they do on a real machine; on a model
+  without one they take their no-MMU path.
 - They also look for things a booted machine has: `input.device` on the
   device list, and `expansion.library` among the ROM modules
   (`mmu.library` asks where the ROM is), so stand-ins for both are added
-  for the run. They are only list entries: opening `input.device` still
+  for the run. Neither does anything: `input.device` is a list entry
+  whose functions are empty (the libraries patch one), opening it still
   fails as it always has, and there is still no ROM.
+- With the MMU on, its page-table walks are memory reads, so
+  [`--mem-wait`](#-mem-wait-spec) charges for them. A real CPU does them too,
+  but the emulated one probably does more: it has a single 64-entry,
+  direct-mapped translation cache for code and data together, where a 68040
+  or 68060 has two of 64 entries, each 4-way set-associative. Benchmarks
+  that need no FPSP took 2-3% longer than with `--fpsp`
+  ([issue #705](https://github.com/sidick/volamos/issues/705)).
+- The library's setup runs on the emulated CPU before the program, so it is
+  part of the totals that `--clock-mhz` prints at exit: about 0.7 s at 25 MHz
+  for MMULib's `68040.library` 47.1 with `--mem-wait a3640`. A program that
+  times itself does not see it.
 - A library that cannot be opened (its init refuses, or `mmu.library` is
   missing) ends the run with a `volamos:` error and exit `98` before the
   program starts, rather than leaving it to hit an unexplained FPU trap.
