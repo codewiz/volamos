@@ -1069,7 +1069,9 @@ struct Cli {
         long_help = "Load a real 68k library file from HOSTDIR instead of volamos's native \
                      implementation, for any library whose filename matches an Amiga library \
                      name exactly (e.g. HOSTDIR/utility.library). A library not found there \
-                     falls back to this runtime's normal resolution, unchanged. A library \
+                     falls back to this runtime's normal resolution, unchanged. dos.library \
+                     and exec.library are always volamos's own, with a warning if HOSTDIR has \
+                     one. A library \
                      found there but structurally invalid (no Resident/romtag, not \
                      RTF_AUTOINIT, ...) is a hard error, not a silent fallback -- useful for \
                      testing a program against a real library implementation, or validating a \
@@ -3166,6 +3168,22 @@ fn default_cwd(opts: &Options) -> String {
     "root:".to_string()
 }
 
+/// The files in a `--libs-dir` directory that stay unused, being libraries
+/// that only volamos itself provides
+/// ([`volamos_core::dispatch::is_built_in_only_library`]).
+fn libs_dir_ignored(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| volamos_core::dispatch::is_built_in_only_library(name))
+        .collect();
+    names.sort();
+    names
+}
+
 /// Builds the [`VfsConfig`] `opts` describes, or `None` if no VFS-related
 /// flag was given at all (see [`Options::wants_vfs`]). `run` builds a
 /// [`Vfs`] from this once for the top-level [`Runtime`], and clones it
@@ -4744,7 +4762,14 @@ fn build_runtime_with_vfs(
             eprintln!("volamos: warning: {warning}");
         }
     }
-    if opts.libs_dir.is_some() {
+    if let Some(dir) = &opts.libs_dir {
+        for name in libs_dir_ignored(dir) {
+            eprintln!(
+                "volamos: warning: --libs-dir: not using {}, volamos always uses its own {}",
+                dir.join(&name).display(),
+                name.to_ascii_lowercase()
+            );
+        }
         runtime.enable_libs_dir_override();
     }
     runtime.set_program_dir(&dir_of(Path::new(&opts.program)));

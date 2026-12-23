@@ -3687,6 +3687,46 @@ mod loaded_library_e2e {
         );
     }
 
+    /// A `dos.library` or `exec.library` on disk is never loaded, by the bare
+    /// name through `--libs-dir` or by a path: either gives the built-in one.
+    /// In another case the name is no library, as real Kickstart 3.1 has it
+    /// (issues #553, #707).
+    #[test]
+    fn a_dos_or_exec_library_on_disk_never_replaces_the_built_in_one_707() {
+        for (file, open, expected) in [
+            ("dos.library", "dos.library", crate::DOS_LIBRARY_BASE),
+            (
+                "dos.library",
+                "VOLAMOSLIBSOVERRIDE:dos.library",
+                crate::DOS_LIBRARY_BASE,
+            ),
+            ("dos.library", "DOS.library", 0),
+            ("dos.library", "VOLAMOSLIBSOVERRIDE:DOS.library", 0),
+            ("exec.library", "exec.library", EXEC_LIBRARY_BASE),
+            (
+                "exec.library",
+                "VOLAMOSLIBSOVERRIDE:exec.library",
+                EXEC_LIBRARY_BASE,
+            ),
+        ] {
+            let mut words = Vec::new();
+            movea_imm(&mut words, 1, 0);
+            movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+            words.push(moveq(0, 0));
+            jsr(&mut words, 6, -552); // OpenLibrary(open, 0) -> D0
+            words.push(RTS);
+            let mut name = open.as_bytes().to_vec();
+            name.push(0);
+            let (result, _rt) =
+                run_against_override_library("built-in-only", file, TESTLIB, &name, words);
+            assert_eq!(
+                result.expect("run should succeed") as u32,
+                expected,
+                "{open} with {file} on disk"
+            );
+        }
+    }
+
     /// `--libs-dir` override: a file present at the override's exact
     /// name but structurally invalid (no `Resident`/romtag -- the same
     /// `fixtures/hello` fixture [`library_with_no_resident_falls_back_to_fake_stub`]
