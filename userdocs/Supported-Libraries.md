@@ -35,7 +35,7 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   (`-D IMAGE,mount=NAME`) answers `Lock`/`UnLock`/`DupLock`/`ParentDir`/
   `SameLock`, `Examine`/`ExNext`, `Open`/`Read`/`Write`/`Seek`/`Close`,
   `CurrentDir`, `NameFromLock`, `Info`, `LoadSeg`, `CreateDir`, `DeleteFile`,
-  `Rename`, `SetProtection`, `SetComment` and `SetFileDate` from the image's OFS
+  `Rename`, `SetProtection`, `SetComment`, `SetFileDate` and `SetOwner` from the image's OFS
   or FFS, and `MatchFirst`/`MatchNext`, `ExAll`, `ExamineFH`, `ParentOfFH` and
   `DupLockFromFH` scan and describe it. `Inhibit`, `Format` and `Relabel` act
   on the whole volume (and fail with 209 on a host one). `MakeLink` and
@@ -191,6 +191,15 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `SYS:orig.txt`, and one outside every volume as the host stored it), `LockRecord`/`LockRecords`/`UnLockRecord`/
   `UnLockRecords` (always-succeeds stubs — this runtime models no real
   concurrency).
+- File owners: `SetOwner` on a disk-image volume stores the user and group id,
+  and `Examine`, `ExNext` and `ExAll` return them. A host directory has nowhere
+  to keep one, so there the owner always reads as 0, `SetOwner` to 0 succeeds,
+  and to anything else fails with `ERROR_ACTION_NOT_KNOWN` (209), as on
+  AmigaOS's own `RAM:`. An `ACTION_SET_OWNER` packet sent straight to a host
+  volume succeeds without storing anything.
+  Through a hard or soft link on a disk-image volume, `SetOwner`,
+  `SetProtection` and `SetFileDate` change what the link names, as Kickstart
+  3.1's FFS does.
 - File comments and `Open` on directories: `SetComment` refuses a comment
   longer than 79 characters (`ERROR_COMMENT_TOO_BIG`, the size of
   `fib_Comment`), and `Open(…, MODE_OLDFILE)` of a

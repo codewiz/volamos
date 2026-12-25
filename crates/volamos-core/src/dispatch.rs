@@ -3713,6 +3713,8 @@ impl<C: Cpu + 'static> Runtime<C> {
 
         // dos.library SetComment -- see crate::dosnote's module docs.
         crate::dosnote::register_dosnote_handlers(&mut table, &mut mem);
+        // dos.library SetOwner -- see crate::dosowner's module docs.
+        crate::dosowner::register_dosowner_handlers(&mut table, &mut mem);
 
         // dos.library SetFileDate -- see crate::dossetfiledate's module
         // docs.
@@ -9922,10 +9924,10 @@ mod tests {
         use crate::lvos::dos::DOS_LVOS;
 
         // Register PutStr by name (populates the base -> table map), then
-        // jsr an unrelated, unregistered LVO on the same base: -996 is
-        // SetOwner's real offset, but no handler is registered for it.
+        // jsr an unrelated, unregistered LVO on the same base: -978 is the
+        // private DosGetString's offset, and no handler is registered for it.
         let entry = TRAP_TABLE_END;
-        let words = [0x4EAE, (-996i16) as u16, 0x4E75]; // jsr -996(a6) ; rts
+        let words = [0x4EAE, (-978i16) as u16, 0x4E75]; // jsr -978(a6) ; rts
         let mut mem = FlatMemory::new(0x2_0000);
         load_words(&mut mem, entry, &words);
         let mut rt = Runtime::new(
@@ -9960,13 +9962,13 @@ mod tests {
                 // base; only the one whose table names it is listed (#538).
                 assert_eq!(
                     candidates,
-                    &[("dos.library/SetOwner".to_string(), -996)],
-                    "expected only the dos.library/SetOwner (-996) candidate"
+                    &[("dos.library/DosGetString".to_string(), -978)],
+                    "expected only the dos.library/DosGetString (-978) candidate"
                 );
                 let message = call.to_string();
                 assert!(
                     message.starts_with(
-                        "unhandled library call: dos.library/SetOwner (-996) is not implemented"
+                        "unhandled library call: dos.library/DosGetString (-978) is not implemented"
                     ),
                     "got {message}"
                 );

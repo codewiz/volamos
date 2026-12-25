@@ -372,7 +372,9 @@ keeps, so `SetProtection`, `SetComment` and `SetFileDate` (`Protect`,
 `<name>.uaem` file beside the object, the convention FS-UAE, Amiberry and
 Copperline share. `Examine`, `ExNext`, `ExAll` and `MatchFirst` read it back,
 `Delete` removes it and `Rename` moves it. The program never sees the `.uaem`
-files in a directory listing.
+files in a directory listing. The format has no field for a file's owner, so
+`SetOwner` to anything but 0 [fails](Supported-Libraries.md#doslibrary) on a host
+volume.
 
 They end up in the host directory, which a project or a git tree may not want.
 `--no-sidecars NAME` turns them off for the volume or assign `NAME` (given

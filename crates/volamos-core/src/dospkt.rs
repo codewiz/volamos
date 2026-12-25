@@ -156,6 +156,7 @@ fn action_reads_arg4(action: u32) -> bool {
             | ACTION_RENAME_OBJECT
             | ACTION_SET_PROTECT
             | ACTION_SET_DATE
+            | ACTION_SET_OWNER
             | ACTION_MAKE_LINK
     )
 }
@@ -460,32 +461,33 @@ fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
             //
             // Handled by taking a real lock on that volume's root and
             // passing it as dp_Arg1, which is exactly what the caller
-            // means; released again below, since the action's own
+            // means (dp_Arg2 for the ACTION_SET_* packets, whose lock is
+            // there and whose dp_Arg1 is unused); released again below, since the action's own
             // result (a new lock, for ACTION_LOCATE_OBJECT) is
             // independent of it.
             let mut root_lock = None;
-            let arg1 = if arg1 == 0
+            let mut args = [arg1, arg2, arg3, arg4];
+            let lock_arg = match action {
+                ACTION_SET_PROTECT | ACTION_SET_DATE | ACTION_SET_OWNER => 1,
+                _ => 0,
+            };
+            if args[lock_arg] == 0
                 && let Some(volume) = crate::dosdevlist::volume_for_task_id(ctx.dos, port)
             {
-                match ctx.dos.lock(
+                // With no lock to be had on the volume root (it vanished
+                // from under us), leave the argument alone and let the
+                // action report its own failure.
+                if let Ok(bptr) = ctx.dos.lock(
                     ctx.heap,
                     ctx.mem,
                     &format!("{volume}:"),
                     crate::doslock::SHARED_LOCK,
                 ) {
-                    Ok(bptr) => {
-                        root_lock = Some(addr_from_bptr(bptr));
-                        bptr
-                    }
-                    // No lock to be had on the volume root (it vanished
-                    // from under us): leave arg1 alone and let the
-                    // action report its own failure.
-                    Err(_) => arg1,
+                    root_lock = Some(addr_from_bptr(bptr));
+                    args[lock_arg] = bptr;
                 }
-            } else {
-                arg1
-            };
-            let outcome = service_action(ctx, port, action, [arg1, arg2, arg3, arg4]);
+            }
+            let outcome = service_action(ctx, port, action, args);
             if let Some(addr) = root_lock {
                 ctx.dos.unlock(ctx.heap, addr);
             }
@@ -745,12 +747,16 @@ fn service_action<C: Cpu>(
         }
         // ACTION_SET_OWNER (1036): Arg1 unused, Arg2 = parent lock, Arg3
         // = BSTR name, Arg4 = owner (UID << 16 | GID). Res1 = boolean.
-        // Host volumes have no Amiga owner to set, so this succeeds for
-        // any object that exists, as on a filesystem without
-        // multi-user support.
+        // A disk-image volume stores it. Host volumes have no Amiga owner
+        // to set, so there this succeeds for any object that exists (issue
+        // #196, for ixemul.library), unlike the SetOwner() call, which
+        // refuses an owner it can't keep (crate::dosowner).
         // A read-only volume (issue #455) refuses it, as it refuses every
         // other change.
         ACTION_SET_OWNER => bool_result(path_arg(ctx.dos, ctx.mem, arg2, arg3).and_then(|path| {
+            if let Some(done) = ctx.dos.dev_set_owner(&path, arg4) {
+                return done;
+            }
             object_exists(ctx.dos, &path)?;
             object_writable(ctx.dos, &path)
         })),
@@ -1266,6 +1272,25 @@ mod tests {
     /// set to `cwd` -- so a test can tell "resolved at the volume root"
     /// apart from "resolved at the current directory".
     fn run_do_pkt_locate_in(root: &std::path::Path, cwd: &str, name: &[u8]) -> (i32, i32) {
+        let access = crate::doslock::SHARED_LOCK as u32;
+        run_do_pkt_in(
+            root,
+            cwd,
+            ACTION_LOCATE_OBJECT,
+            [Some(0), None, Some(access), Some(0)],
+            name,
+        )
+    }
+
+    /// `DoPkt(SYS:'s port, action, args...)`, with the BSTR `name` for the
+    /// argument that is `None`: `dp_Res1` and `IoErr()`.
+    fn run_do_pkt_in(
+        root: &std::path::Path,
+        cwd: &str,
+        action: u32,
+        args: [Option<u32>; 4],
+        name: &[u8],
+    ) -> (i32, i32) {
         let mut words = Vec::new();
         // D1 = the volume handler's port, via the DosList (same walk
         // the ACTION_DISK_INFO test above uses).
@@ -1278,11 +1303,14 @@ mod tests {
         words.push(0x2228); // MOVE.L (8,A0),D1  -- dol_Task
         words.push(8);
 
-        push_move_imm_to_d(&mut words, 2, ACTION_LOCATE_OBJECT);
-        push_move_imm_to_d(&mut words, 3, 0); // D3 = parent lock (0 = root)
-        let name_idx = words.len();
-        push_move_imm_to_d(&mut words, 4, 0); // D4 = BPTR to the BSTR (patched)
-        push_move_imm_to_d(&mut words, 5, crate::doslock::SHARED_LOCK as u32);
+        push_move_imm_to_d(&mut words, 2, action);
+        let mut name_idx = 0;
+        for (reg, arg) in (3..).zip(args) {
+            if arg.is_none() {
+                name_idx = words.len(); // the BPTR to the BSTR (patched)
+            }
+            push_move_imm_to_d(&mut words, reg, arg.unwrap_or(0));
+        }
         push_jsr(&mut words, 6, -240); // DoPkt(a6)
         // Stash the lock, then IoErr, in two known cells: there is no
         // host-side accessor for the guest's registers after the run.
@@ -1393,6 +1421,27 @@ mod tests {
             cwd_lock, 0,
             "...and so a file that only exists in the current dir is not found"
         );
+    }
+
+    #[test]
+    fn do_pkt_set_protect_with_a_zero_lock_is_relative_to_the_ports_volume() {
+        // The ACTION_SET_* packets have their lock in dp_Arg2, so a zero
+        // one there means the root too, not the current directory.
+        let dir = TempDir::new("dopkt-set-zero-lock");
+        std::fs::create_dir(dir.path.join("work")).unwrap();
+        std::fs::write(dir.path.join("f.txt"), b"x").unwrap();
+        std::fs::write(dir.path.join("work/f.txt"), b"x").unwrap();
+        let (res1, _) = run_do_pkt_in(
+            &dir.path,
+            "SYS:work",
+            ACTION_SET_PROTECT,
+            [Some(0), Some(0), None, Some(0x10)],
+            b"f.txt",
+        );
+        assert_eq!(res1 as u32, DOSTRUE);
+        let at_root = crate::dosmeta::read_sidecar(&dir.path.join("f.txt"));
+        assert_eq!(at_root.map(|m| m.prot), Some(0x10));
+        assert!(crate::dosmeta::read_sidecar(&dir.path.join("work/f.txt")).is_none());
     }
 
     #[test]

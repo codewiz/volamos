@@ -97,9 +97,8 @@
 //! `Examine`/`ExNext` would report ([`crate::doslock`]'s `fill_fib`
 //! defaults: sidecar values if present, else protection `0`, the
 //! AmigaOS epoch, empty comment). `ed_OwnerUID`/`ed_OwnerGID` are
-//! always `0` -- this runtime has no notion of multiuser ownership
-//! (neither does `fill_fib`, whose `FileInfoBlock` owner fields stay
-//! zeroed the same way).
+//! `0` for a host file, as `fill_fib` reports them, and the stored owner
+//! for one on a disk-image volume ([`crate::dosowner`]).
 //!
 //! `ExAllEnd` terminates a scan early. With the scan state living
 //! entirely in `eac_LastKey` there's nothing host-side to free, so it
@@ -177,6 +176,8 @@ struct EntryInfo {
     protection: u32,
     date: (u32, u32, u32),
     comment: Vec<u8>,
+    /// The user id over the group id.
+    owner: u32,
 }
 
 /// The entries of the directory being scanned, in the order `eac_LastKey`
@@ -236,6 +237,8 @@ impl Listing {
                         sidecar.date.2 as u32,
                     ),
                     comment: sidecar.comment.unwrap_or_default(),
+                    // Nowhere to keep one: see crate::dosowner.
+                    owner: 0,
                 })
             }
             Listing::Device(entries) => {
@@ -246,6 +249,7 @@ impl Listing {
                     protection: e.protection,
                     date: e.date,
                     comment: e.comment.clone(),
+                    owner: e.owner,
                 })
             }
         }
@@ -429,8 +433,8 @@ impl Scan {
                 write_c_string(mem, str_addr, comment);
             }
             if data_type >= ED_OWNER {
-                mem.write_u16(ead + ED_OWNERUID_OFFSET, 0);
-                mem.write_u16(ead + ED_OWNERGID_OFFSET, 0);
+                mem.write_u16(ead + ED_OWNERUID_OFFSET, (info.owner >> 16) as u16);
+                mem.write_u16(ead + ED_OWNERGID_OFFSET, info.owner as u16);
             }
             // The entry is filled in first and then shown to the hook (the
             // autodoc's order); a rejected one is overwritten by the next.
@@ -812,6 +816,10 @@ mod tests {
     // --- volumes held in disk images (issue #461) ---
 
     fn setup_device() -> (DosState, GuestHeap, FlatMemory, u32) {
+        setup_device_with(false)
+    }
+
+    fn setup_device_with(writable: bool) -> (DosState, GuestHeap, FlatMemory, u32) {
         let tmp = std::env::temp_dir();
         let mut heap = GuestHeap::new(0x1000, 0x2000);
         let mut mem = FlatMemory::new(0x8000);
@@ -822,7 +830,7 @@ mod tests {
         );
         let vol = crate::ffsvol::FfsVolume::open(
             std::rc::Rc::new(std::cell::RefCell::new(disk)),
-            false,
+            writable,
             None,
         )
         .unwrap();
@@ -875,6 +883,28 @@ mod tests {
                 b"\xE9dit.txt".to_vec(), // Latin-1, as on the disk
             ]
         );
+    }
+
+    #[test]
+    fn a_device_directory_is_listed_with_the_owners_set_on_it() {
+        let (mut dos, _heap, mut mem, lock) = setup_device_with(true);
+        dos.dev_set_owner("DH0:readme.txt", 0x0123_4567)
+            .unwrap()
+            .unwrap();
+        dos.ex_all(&mut mem, lock, BUFFER_ADDR, 0x800, ED_OWNER, CONTROL_ADDR)
+            .expect("ex_all should succeed");
+        let mut owned = Vec::new();
+        let mut ead = BUFFER_ADDR;
+        while ead != 0 {
+            let uid = mem.read_u16(ead + ED_OWNERUID_OFFSET);
+            let gid = mem.read_u16(ead + ED_OWNERGID_OFFSET);
+            if (uid, gid) != (0, 0) {
+                let name = read_c_string(&mem, mem.read_u32(ead + ED_NAME_OFFSET));
+                owned.push((name, uid, gid));
+            }
+            ead = mem.read_u32(ead + ED_NEXT_OFFSET);
+        }
+        assert_eq!(owned, vec![(b"readme.txt".to_vec(), 0x0123, 0x4567)]);
     }
 
     #[test]

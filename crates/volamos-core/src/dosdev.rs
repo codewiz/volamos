@@ -315,6 +315,8 @@ pub(crate) struct DevEntry {
     /// Days, minutes and ticks since 1-Jan-1978.
     pub date: (u32, u32, u32),
     pub comment: Vec<u8>,
+    /// The user id over the group id.
+    pub owner: u32,
 }
 
 fn fib_u32(s: &Scratch, at: usize) -> u32 {
@@ -337,6 +339,7 @@ fn dev_entry_of(s: &Scratch) -> DevEntry {
         protection: fib_u32(s, 116),
         date: (fib_u32(s, 132), fib_u32(s, 136), fib_u32(s, 140)),
         comment: fib_bstr(s, 144, 79).to_vec(),
+        owner: fib_u32(s, 224),
     }
 }
 
@@ -1198,6 +1201,20 @@ impl DosState {
         }))
     }
 
+    /// `SetOwner(name, owner)`; `None` if `name` is not on a device volume.
+    pub(crate) fn dev_set_owner(&self, name: &str, owner: u32) -> Option<Result<(), i32>> {
+        let (vol, base, rest) = self.dev_target(name)?;
+        let mut s = Scratch::new(0);
+        Some(s.put_name(&latin1_bytes(&rest)).and_then(|bptr| {
+            done(self.dev_call(
+                vol,
+                action::SET_OWNER,
+                [0, base, bptr, owner, 0, 0, 0],
+                &mut s,
+            ))
+        }))
+    }
+
     /// `SetComment(name, comment)`; `None` if `name` is not on a device volume.
     pub(crate) fn dev_set_comment(&self, name: &str, comment: &[u8]) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
@@ -1884,6 +1901,28 @@ mod tests {
     }
 
     #[test]
+    fn the_owner_is_kept_on_the_disk_and_read_back_through_examine() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        dos.dev_set_owner("DH0:readme.txt", 0x0123_4567)
+            .unwrap()
+            .unwrap();
+        examined(&mut dos, &mut heap, &mut mem, "DH0:readme.txt");
+        assert_eq!(mem.read_u16(FIB + 224), 0x0123, "fib_OwnerUID");
+        assert_eq!(mem.read_u16(FIB + 226), 0x4567, "fib_OwnerGID");
+        assert_eq!(
+            dos.dev_set_owner("DH0:nothing", 1),
+            Some(Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND))
+        );
+        assert_eq!(dos.dev_set_owner("SYS:readme.txt", 1), None);
+
+        let (dos, _, _, _) = mounted(false);
+        assert_eq!(
+            dos.dev_set_owner("DH0:readme.txt", 1),
+            Some(Err(crate::dosfile::ERROR_DISK_WRITE_PROTECTED))
+        );
+    }
+
+    #[test]
     fn a_refused_current_dir_leaves_the_device_current_directory_alone() {
         let (mut dos, mut heap, mut mem, _) = mounted(false);
         let sub = dos
@@ -2502,6 +2541,38 @@ mod tests {
             dos.make_link_hard("SYS:volamos-link-test", target),
             Err(crate::dosfile::ERROR_OBJECT_WRONG_TYPE)
         );
+    }
+
+    #[test]
+    fn metadata_set_through_a_link_is_the_targets() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let target = dos
+            .lock(&mut heap, &mut mem, "DH0:readme.txt", SHARED_LOCK)
+            .unwrap();
+        dos.make_link_hard("DH0:sub/hard", addr_from_bptr(target))
+            .unwrap();
+        dos.make_link_soft("DH0:soft", "readme.txt").unwrap();
+        for (link, owner, prot) in [
+            ("DH0:sub/hard", 0x0001_0002, 0x10),
+            ("DH0:soft", 0x0003_0004, 0x20),
+        ] {
+            dos.dev_set_owner(link, owner).unwrap().unwrap();
+            crate::dosprotect::set_protection(&dos, link, prot).unwrap();
+            for name in ["DH0:readme.txt", "DH0:sub/hard", "DH0:soft"] {
+                examined(&mut dos, &mut heap, &mut mem, name);
+                assert_eq!(mem.read_u32(FIB + 224), owner, "{name} via {link}");
+                assert_eq!(mem.read_u32(FIB + 116), prot, "{name} via {link}");
+            }
+            // The hard link's entry in its directory agrees.
+            let sub = addr_from_bptr(
+                dos.lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+                    .unwrap(),
+            );
+            let entries = dos.dev_list_dir(sub).unwrap().unwrap();
+            let hard = entries.iter().find(|e| e.name == "hard").unwrap();
+            assert_eq!((hard.owner, hard.protection), (owner, prot));
+            dos.unlock(&mut heap, sub);
+        }
     }
 
     #[test]

@@ -158,6 +158,9 @@ pub(crate) mod action {
     pub const SET_PROTECT: u32 = 21;
     pub const SET_COMMENT: u32 = 28;
     pub const SET_DATE: u32 = 34;
+    /// `ACTION_SET_OWNER`: Arg2 the directory lock, Arg3 the name (a BSTR),
+    /// Arg4 the owner, user id over group id.
+    pub const SET_OWNER: u32 = 1036;
     /// `dos/dosextens.h`'s `ACTION_RENAME_DISK`: Arg1 is the new volume name
     /// (a BSTR), what `Relabel()` sends.
     pub const RENAME_DISK: u32 = 9;
@@ -1227,6 +1230,7 @@ impl FfsVolume {
             action::SET_PROTECT => self.set_protect(args, mem),
             action::SET_COMMENT => self.set_comment(args, mem),
             action::SET_DATE => self.set_date(args, mem),
+            action::SET_OWNER => self.set_owner(args, mem),
             action::RENAME_DISK => self.rename_disk(args, mem),
             action::MAKE_LINK => self.make_link(args, mem),
             action::READ_LINK => self.read_link(args, mem),
@@ -1403,13 +1407,21 @@ impl FfsVolume {
             Ok(c) => c,
             Err(e) => return (DOSFALSE, map_read_error(&e)),
         };
+        // A hard link is listed under its own name and type, but with its
+        // target's protection, date and owner, which real FFS keeps in step
+        // (see `resolve_meta_target`). One that leads nowhere shows its own.
+        let shown = match entry.kind {
+            EntryKind::LinkFile | EntryKind::LinkDir => self.volume().resolve_link(entry).ok(),
+            _ => None,
+        };
+        let shown = shown.as_ref().unwrap_or(entry);
         let (dir_entry_type, name, protection, size, date, owner) = (
             entry.kind.secondary_type(),
             entry.name.clone(),
-            entry.protection,
+            shown.protection,
             entry.byte_size,
-            entry.date,
-            entry.owner,
+            shown.date,
+            shown.owner,
         );
         let num_blocks = self.count_blocks(size, is_dir);
         if !mem.is_mapped(fib_addr, FIB_SIZE) {
@@ -1923,19 +1935,28 @@ impl FfsVolume {
         }
     }
 
-    /// Resolve the target of `SET_PROTECT`/`SET_COMMENT`/`SET_DATE`: an
-    /// empty name means "the lock itself" (real AmigaDOS's convention
-    /// for these three actions), anything else is a path relative to it.
-    fn resolve_meta_target(&mut self, dir_lba: u64, name: &[u8]) -> Result<u64, u32> {
+    /// Resolve the target of `SET_PROTECT`/`SET_COMMENT`/`SET_DATE`/
+    /// `SET_OWNER`: an empty name means "the lock itself" (real AmigaDOS's
+    /// convention for these actions), anything else is a path relative to it.
+    ///
+    /// `follow` is for all but `SET_COMMENT`: a link then stands for what it
+    /// names. On Kickstart 3.1 `SetOwner` and `SetProtection` through a hard
+    /// or a soft link change the target (measured under Copperline), and the
+    /// AmigaDOS Manual says the same of `SET_DATE`, but that a comment is
+    /// the link's own.
+    fn resolve_meta_target(&mut self, dir_lba: u64, name: &[u8], follow: bool) -> Result<u64, u32> {
         if name.is_empty() {
             return Ok(dir_lba);
         }
         let (parent, leaf) = self.split_parent(dir_lba, name)?;
-        match self.volume().lookup(parent, &leaf) {
-            Ok(Some(e)) => Ok(e.lba),
-            Ok(None) => Err(err::OBJECT_NOT_FOUND),
-            Err(e) => Err(map_read_error(&e)),
-        }
+        let entry = if follow {
+            self.lookup_followed(parent, leaf)?.2
+        } else {
+            self.volume()
+                .lookup(parent, &leaf)
+                .map_err(|e| map_read_error(&e))?
+        };
+        entry.map(|e| e.lba).ok_or(err::OBJECT_NOT_FOUND)
     }
 
     fn set_protect(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
@@ -1950,13 +1971,37 @@ impl FfsVolume {
             Some(n) => n,
             None => return (DOSFALSE, err::INVALID_COMPONENT_NAME),
         };
-        let target = match self.resolve_meta_target(dir_lba, &name) {
+        let target = match self.resolve_meta_target(dir_lba, &name, true) {
             Ok(t) => t,
             Err(code) => return (DOSFALSE, code),
         };
         let mask = args[3];
         let mutator = self.mutator_mut().expect("writable checked above");
         match mutator.set_metadata(target, &MetaUpdate::new().protection(mask)) {
+            Ok(()) => (DOSTRUE, 0),
+            Err(e) => (DOSFALSE, map_mutate_error(&e)),
+        }
+    }
+
+    fn set_owner(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
+        if !self.writable {
+            return (DOSFALSE, err::WRITE_PROTECTED);
+        }
+        let dir_lba = match self.resolve_lock(args[1]) {
+            Some(l) => l,
+            None => return (DOSFALSE, err::OBJECT_NOT_FOUND),
+        };
+        let name = match read_bstr(mem, args[2]) {
+            Some(n) => n,
+            None => return (DOSFALSE, err::INVALID_COMPONENT_NAME),
+        };
+        let target = match self.resolve_meta_target(dir_lba, &name, true) {
+            Ok(t) => t,
+            Err(code) => return (DOSFALSE, code),
+        };
+        let owner = args[3];
+        let mutator = self.mutator_mut().expect("writable checked above");
+        match mutator.set_metadata(target, &MetaUpdate::new().owner(owner)) {
             Ok(()) => (DOSTRUE, 0),
             Err(e) => (DOSFALSE, map_mutate_error(&e)),
         }
@@ -1974,7 +2019,7 @@ impl FfsVolume {
             Some(n) => n,
             None => return (DOSFALSE, err::INVALID_COMPONENT_NAME),
         };
-        let target = match self.resolve_meta_target(dir_lba, &name) {
+        let target = match self.resolve_meta_target(dir_lba, &name, false) {
             Ok(t) => t,
             Err(code) => return (DOSFALSE, code),
         };
@@ -2019,7 +2064,7 @@ impl FfsVolume {
             Some(n) => n,
             None => return (DOSFALSE, err::INVALID_COMPONENT_NAME),
         };
-        let target = match self.resolve_meta_target(dir_lba, &name) {
+        let target = match self.resolve_meta_target(dir_lba, &name, true) {
             Ok(t) => t,
             Err(code) => return (DOSFALSE, code),
         };

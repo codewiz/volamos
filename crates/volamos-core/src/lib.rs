@@ -38,6 +38,7 @@ pub mod doslock;
 pub mod dosmeta;
 pub mod dosnote;
 pub mod dosnotify;
+pub mod dosowner;
 pub mod dospath;
 pub mod dospattern;
 pub mod dospipe;

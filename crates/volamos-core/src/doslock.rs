@@ -211,6 +211,8 @@ const FIB_SIZE_OFFSET: u32 = 124;
 const FIB_NUMBLOCKS_OFFSET: u32 = 128;
 const FIB_DATE_OFFSET: u32 = 132;
 const FIB_COMMENT_OFFSET: u32 = 144;
+/// `fib_OwnerUID` and, in the low word, `fib_OwnerGID`.
+const FIB_OWNER_OFFSET: u32 = 224;
 
 /// `fib_DirEntryType`/`fib_EntryType` for a directory (positive; the
 /// exact positive value is only ever compared `> 0` by real callers, `2`
@@ -1551,6 +1553,10 @@ pub(crate) fn fill_fib(
             &comment[..comment.len().min(crate::dosfile::MAX_COMMENT_LEN)]
         },
     );
+    // fib_OwnerUID/fib_OwnerGID: a host file has no Amiga owner (see
+    // crate::dosowner). Written, not left alone: the block is the guest's,
+    // and one on its stack holds whatever was there.
+    mem.write_u32(fib_addr.wrapping_add(FIB_OWNER_OFFSET), 0);
 }
 
 // --- LVO handlers ---
@@ -3164,6 +3170,23 @@ mod tests {
             ],
             "each entry carries its own date, 24 years apart"
         );
+    }
+
+    #[test]
+    fn examine_clears_the_owner_fields_of_a_reused_file_info_block() {
+        let tmp = TempDir::new("examine-owner");
+        fs::write(tmp.path().join("f.txt"), b"hi").unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let bptr = dos
+            .lock(&mut heap, &mut mem, "SYS:f.txt", SHARED_LOCK)
+            .unwrap();
+        let fib_addr = 0x2000;
+        mem.write_u32(fib_addr + FIB_OWNER_OFFSET, 0xDEAD_BEEF);
+        dos.examine(&mut mem, addr_from_bptr(bptr), fib_addr)
+            .expect("examine file");
+        assert_eq!(mem.read_u32(fib_addr + FIB_OWNER_OFFSET), 0);
     }
 
     #[test]
