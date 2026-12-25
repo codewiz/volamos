@@ -510,8 +510,14 @@ fn supervisor_handler<C: Cpu + 'static>(
 /// guest's *stdout* (`Output()`): a real machine keeps debug chatter on
 /// a separate wire from console output, and mixing them would corrupt
 /// output-comparison tests against the real-Kickstart oracle.
+///
+/// A NUL is not sent, as in the ROM: `kprintf` passes this function to
+/// `RawDoFmt`, which ends its output with one.
 fn raw_put_char_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let ch = ctx.cpu.data_register(DataRegister(0)) as u8;
+    if ch == 0 {
+        return Ok(());
+    }
     use std::io::Write as _;
     let _ = std::io::stderr().write_all(&[ch]);
     Ok(())
