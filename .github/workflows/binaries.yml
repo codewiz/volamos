@@ -87,6 +87,9 @@ jobs:
         env:
           # Checked by tools/smoke_test.py; not left to Zig's own default.
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          # Set here, not in Cargo.toml, so local release builds keep their
+          # symbols for profiling.
+          CARGO_PROFILE_RELEASE_STRIP: symbols
         run: >
           cargo zigbuild --release --locked -p volamos
           --target x86_64-unknown-linux-musl
@@ -96,6 +99,7 @@ jobs:
       - name: Build Windows
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          CARGO_PROFILE_RELEASE_STRIP: symbols
         run: cargo build --release --locked -p volamos --target x86_64-pc-windows-gnu
 
       - name: Package
