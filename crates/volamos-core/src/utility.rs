@@ -684,6 +684,25 @@ fn mult32_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     Ok(())
 }
 
+/// Offset of `h_Entry` in `struct Hook` (`utility/hooks.h`), after the
+/// `MinNode`.
+const HOOK_ENTRY_OFFSET: u32 = 8;
+
+/// `CallHookPkt` (LVO -102): `A0` = hook, `A2` = object, `A1` = parameter
+/// packet. `D0` = the hook's own result.
+///
+/// The call "effectively performs a JMP to Hook->h_Entry" (NDK 3.2
+/// `utility.doc`): the post-dispatch `rts` enters the hook with the caller's
+/// registers, and the hook's own `rts` returns straight to the caller.
+fn call_hook_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let hook = ctx.cpu.address_register(AddressRegister(0));
+    let entry = ctx.mem.read_u32(hook.wrapping_add(HOOK_ENTRY_OFFSET));
+    let sp = ctx.cpu.address_register(AddressRegister(7)).wrapping_sub(4);
+    ctx.mem.write_u32(sp, entry);
+    ctx.cpu.set_address_register(AddressRegister(7), sp);
+    Ok(())
+}
+
 /// `UMult64`/`SMult64` (LVO -204/-198, V39: `D0` = `arg1`, `D1` =
 /// `arg2`): the exact 64-bit product, unsigned or signed, with the low
 /// longword in `D0` and the high one in `D1` -- on every `--cpu`.
@@ -782,6 +801,7 @@ pub fn register_utility_handlers<C: Cpu + 'static>(
     reg!("NextTagItem", next_tag_item_handler::<C>);
     reg!("AllocateTagItems", allocate_tag_items_handler::<C>);
     reg!("FreeTagItems", free_tag_items_handler::<C>);
+    reg!("CallHookPkt", call_hook_pkt_handler::<C>);
     reg!("Stricmp", stricmp_handler::<C>);
     reg!("Strnicmp", strnicmp_handler::<C>);
     reg!("ToUpper", to_upper_handler::<C>);
@@ -1030,6 +1050,39 @@ mod tests {
             code, 0x1,
             "bit 0 set, bit 4 cleared, bit 1 set then cleared"
         );
+    }
+
+    /// The hook adds up `ToUpper(message)`, the object and its own `h_Data`:
+    /// the sum is right only if `A0`-`A2` and `A6` reached it, and if it could
+    /// make a library call and return to the caller of `CallHookPkt`.
+    #[test]
+    fn call_hook_pkt_enters_the_hook_with_the_callers_registers() {
+        // `program` puts the 3-word A6 setup first; the hook follows these words.
+        const CALLER_WORDS: u32 = 13;
+        let hook = TRAP_TABLE_END + (3 + CALLER_WORDS) * 2;
+        let hook_code = hook + 20;
+        let mut words = Vec::new();
+        words.extend([move_imm_to_a(0), (hook >> 16) as u16, hook as u16]);
+        words.extend([move_imm_to_a(1), 0, u16::from(b'a')]);
+        words.extend([move_imm_to_a(2), 0, 0x200]);
+        words.extend_from_slice(&jsr_disp16_a6(-102)); // CallHookPkt
+        words.extend([0x5280, RTS]); // addq.l #1,d0: the caller goes on
+        assert_eq!(words.len() as u32, CALLER_WORDS);
+
+        words.extend([0; 4]); // h_MinNode
+        words.extend([(hook_code >> 16) as u16, hook_code as u16]); // h_Entry
+        words.extend([0; 2]); // h_SubEntry
+        words.extend([0, 0x1000]); // h_Data
+        words.push(0x2009); // move.l a1,d0
+        words.extend_from_slice(&jsr_disp16_a6(-174)); // ToUpper
+        words.push(0xD08A); // add.l a2,d0
+        words.extend([0xD0A8, 16]); // add.l 16(a0),d0
+        words.push(RTS);
+
+        let mut rt = program(&words);
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(code, 0x1200 + i32::from(b'A') + 1);
     }
 
     #[test]
